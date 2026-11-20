@@ -1,6 +1,7 @@
 const std = @import("std");
 const filesystems = @import("features/storage/filesystem.zig");
 const drives = @import("features/storage/drives.zig");
+const storage = @import("features/storage/service.zig");
 
 pub fn main(init: std.process.Init) !void {
     var args = init.minimal.args.iterate();
@@ -46,4 +47,5 @@ pub fn main(init: std.process.Init) !void {
 test {
     _ = filesystems;
     _ = drives;
+    _ = storage;
 }
