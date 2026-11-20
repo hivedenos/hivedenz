@@ -5,17 +5,21 @@ const c = @import("linux_c.zig");
 pub const Capacity = struct {
     total_bytes: u64,
     free_bytes: u64,
+    available_bytes: u64,
+};
+
+pub const CapacityResult = union(enum) {
+    not_queried,
+    available: Capacity,
+    failed: c_int,
+    overflow,
 };
 
 pub const Mount = struct {
     device: []const u8,
-    mount_point: []const u8,
+    mount_point: [:0]const u8,
     fs_type: []const u8,
-    capacity: union(enum) {
-        available: Capacity,
-        failed: c_int,
-        overflow,
-    },
+    capacity: CapacityResult,
 
     pub fn deinit(self: Mount, allocator: std.mem.Allocator) void {
         allocator.free(self.device);
@@ -35,6 +39,25 @@ pub const Listing = struct {
         self.* = undefined;
     }
 };
+
+fn readCapacity(mount_point: [:0]const u8) CapacityResult {
+    var stats: c.struct_statvfs = undefined;
+
+    if (c.statvfs(mount_point.ptr, &stats) != 0) {
+        return .{ .failed = c.__errno_location().* };
+    }
+
+    const unit: u64 = @intCast(stats.f_frsize);
+    const total = std.math.mul(u64, @intCast(stats.f_blocks), unit) catch return .overflow;
+    const free = std.math.mul(u64, @intCast(stats.f_bfree), unit) catch return .overflow;
+    const available = std.math.mul(u64, @intCast(stats.f_bavail), unit) catch return .overflow;
+
+    return .{ .available = .{
+        .available_bytes = available,
+        .free_bytes = free,
+        .total_bytes = total,
+    } };
+}
 
 fn isStorage(
     name: []const u8,
@@ -89,13 +112,7 @@ fn parseMount(allocator: std.mem.Allocator, mount_line: []u8) !Mount {
     errdefer allocator.free(fs_type);
 
     return .{
-        .capacity = .{
-            .available = .{
-                .total_bytes = 0,
-                .free_bytes = 0,
-            },
-        },
-        .device = device,
+        .capacity = .not_queried,
         .mount_point = mount_point,
         .fs_type = fs_type,
     };
@@ -141,8 +158,14 @@ pub fn list(allocator: std.mem.Allocator, io: std.Io) !Listing {
     const buffer = try readMounts(allocator, io);
     defer allocator.free(buffer);
 
+    const items = try parseMounts(allocator, buffer);
+
+    for (items) |*mount| {
+        mount.capacity = readCapacity(mount.mount_point);
+    }
+
     return .{
-        .items = try parseMounts(allocator, buffer),
+        .items = items,
     };
 }
 
