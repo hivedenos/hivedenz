@@ -7,6 +7,24 @@ pub fn main(init: std.process.Init) !void {
     var args = init.minimal.args.iterate();
     _ = args.next();
     const command = args.next() orelse "filesystems";
+
+    if (std.mem.eql(u8, command, "serve")) {
+        const config_path = args.next() orelse "/etc/hivedenz/config.json";
+        if (args.next() != null) return error.InvalidArgument;
+
+        const config = try @import("config.zig").load(
+            init.io,
+            init.gpa,
+            config_path,
+        );
+        defer config.deinit();
+
+        var app = try @import("app.zig").App.init(init.gpa, init.io, config.value);
+        defer app.deinit();
+
+        return @import("api/server.zig").run(init.gpa, &app);
+    }
+
     if (args.next() != null) return error.InvalidArguments;
     const list_drives = std.mem.eql(u8, command, "drives");
     if (!list_drives and !std.mem.eql(u8, command, "filesystems"))

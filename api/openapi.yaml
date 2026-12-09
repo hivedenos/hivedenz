@@ -1,0 +1,198 @@
+openapi: 3.1.0
+info:
+  title: Hivedenz API
+  version: 1.0.0
+
+servers:
+  - url: /api/v1
+
+security:
+  - apiToken: []
+
+paths:
+  /storage/drives:
+    get:
+      operationId: listDrives
+      description: >
+        Lists whole block devices, including virtual and mounted devices.
+        Excludes partitions. Results are sorted by kernel name.
+        Presence does not imply that a device is unused or safe to modify.
+        device_path is conventional and does not guarantee a device node exists.
+      responses:
+        "200":
+          description: Non-atomic snapshot of present whole devices.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Drive"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /storage/filesystem-types:
+    get:
+      operationId: listFilesystemTypes
+      description: >
+        Reports /proc/filesystems. This is not a list of formatting tools
+        or an authorization to mount every reported filesystem.
+      responses:
+        "200":
+          description: Filesystem types reported by the kernel.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, requires_device]
+                      properties:
+                        name:
+                          type: string
+                        requires_device:
+                          type: boolean
+        default:
+          $ref: "#/components/responses/Error"
+
+  /storage/mounts:
+    post:
+      operationId: mountDevice
+      description: >
+        Mounts a currently present whole block device in a newly created
+        directory beneath the configured mount root. Uses nodev, nosuid,
+        noexec and relatime. Mounts are not restored after reboot.
+        Retrying an accepted request can return 409 rather than repeating it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [device_name, name, fs_type]
+              properties:
+                device_name:
+                  $ref: "#/components/schemas/Name"
+                name:
+                  $ref: "#/components/schemas/Name"
+                fs_type:
+                  $ref: "#/components/schemas/Name"
+                read_only:
+                  type: boolean
+                  default: true
+      responses:
+        "201":
+          description: Mount completed and ownership recorded.
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - name
+                  - device_path
+                  - mount_path
+                  - fs_type
+                  - read_only
+                properties:
+                  name:
+                    type: string
+                  device_path:
+                    type: string
+                  mount_path:
+                    type: string
+                  fs_type:
+                    type: string
+                  read_only:
+                    type: boolean
+        default:
+          $ref: "#/components/responses/Error"
+
+  /storage/mounts/{name}:
+    delete:
+      operationId: unmountDevice
+      description: >
+        Unmounts only a verified Hivedenz-owned mount. Does not force or
+        lazily detach busy mounts. An existing unowned target returns 409.
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            $ref: "#/components/schemas/Name"
+      responses:
+        "204":
+          description: Unmounted, or the target is already absent.
+        default:
+          $ref: "#/components/responses/Error"
+
+components:
+  securitySchemes:
+    apiToken:
+      type: http
+      scheme: bearer
+
+  schemas:
+    Name:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: "^[A-Za-z0-9_-]+$"
+
+    Drive:
+      type: object
+      required:
+        - name
+        - device_path
+        - size_bytes
+        - removable
+        - read_only
+      properties:
+        name:
+          type: string
+        device_path:
+          type: string
+        size_bytes:
+          type: integer
+          minimum: 0
+          maximum: 18446744073709551615
+        removable:
+          type: boolean
+        read_only:
+          type: boolean
+
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+            request_id:
+              type: integer
+              minimum: 0
+
+  responses:
+    Error:
+      description: >
+        Application errors use JSON: 400 invalid request, 401 invalid token,
+        404 missing resource or route, 409 conflict or unverified ownership,
+        415 unsupported media type, 422 invalid mount, 500 host failure,
+        or 503 exhausted capacity. HTTP parser/transport rejections may
+        occur before application error handling.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
