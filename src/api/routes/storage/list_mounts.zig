@@ -1,7 +1,7 @@
 const std = @import("std");
 const httpz = @import("httpz");
 const App = @import("../../../app.zig").App;
-const mounts = @import("../../../features/storage/mounts.zig");
+const mounts = @import("../../../platform/linux/storage/mounts.zig");
 
 pub fn handle(app: *App, _: *httpz.Request, res: *httpz.Response) !void {
     var listing = try mounts.list(res.arena, app.io);

@@ -1,7 +1,7 @@
 const std = @import("std");
 const httpz = @import("httpz");
 const App = @import("../../../app.zig").App;
-const drives = @import("../../../features/storage/drives.zig");
+const drives = @import("../../../platform/linux/storage/drives.zig");
 
 pub fn handle(app: *App, _: *httpz.Request, res: *httpz.Response) !void {
     var listing = try drives.list(res.arena, app.io);

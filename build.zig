@@ -9,6 +9,13 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    const linux_libc = b.addTranslateC(.{
+        .root_source_file = b.path("src/platform/linux/bindings/libc.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+
     const exe = b.addExecutable(.{
         .name = "hivedenz",
         .root_module = b.createModule(.{
@@ -21,11 +28,15 @@ pub fn build(b: *std.Build) void {
                     .name = "httpz",
                     .module = httpz.module("httpz"),
                 },
+                .{
+                    .name = "linux_libc",
+                    .module = linux_libc.createModule(),
+                },
             },
         }),
     });
     exe.root_module.addCSourceFile(.{
-        .file = b.path("src/linux/fstab.c"),
+        .file = b.path("src/platform/linux/storage/fstab.c"),
         .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
     });
     b.installArtifact(exe);

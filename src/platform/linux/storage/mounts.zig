@@ -1,6 +1,6 @@
 const std = @import("std");
 const filesystems = @import("filesystem.zig");
-const c = @import("linux_c.zig");
+const c = @import("linux_libc");
 
 pub const Capacity = struct {
     total_bytes: u64,

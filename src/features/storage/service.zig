@@ -1,8 +1,8 @@
 const std = @import("std");
-const mounts = @import("../../linux/mounts.zig");
+const mounts = @import("../../platform/linux/mounts.zig");
 const types = @import("types.zig");
 const Config = @import("../../config.zig").Config;
-const fstab = @import("fstab.zig");
+const fstab = @import("../../platform/linux/storage/fstab.zig");
 
 const linux = std.os.linux;
 
