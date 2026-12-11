@@ -19,6 +19,12 @@ pub fn register(
         .{},
     );
 
+    try router.tryGet(
+        "/api/v1/storage/mounts",
+        @import("routes/storage/list_mounts.zig").handle,
+        .{},
+    );
+
     try router.tryPost(
         "/api/v1/storage/mounts",
         mount.handle,

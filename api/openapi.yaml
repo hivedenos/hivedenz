@@ -63,13 +63,73 @@ paths:
           $ref: "#/components/responses/Error"
 
   /storage/mounts:
+    get:
+      operationId: listMountedFilesystems
+      description: >
+        Lists mounts visible in the daemon's mount namespace, including virtual
+        filesystems. This is a non-atomic observation, not an ownership record
+        or authorization to unmount. Capacity failures are reported per mount.
+      responses:
+        "200":
+          description: Mounted filesystems and their observed capacity.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required:
+                        - device
+                        - mount_path
+                        - fs_type
+                        - capacity
+                        - capacity_error
+                        - capacity_errno
+                      properties:
+                        device:
+                          type: string
+                        mount_path:
+                          type: string
+                        fs_type:
+                          type: string
+                        capacity:
+                          type: [object, "null"]
+                          required:
+                            - total_bytes
+                            - free_bytes
+                            - available_bytes
+                          properties:
+                            total_bytes:
+                              type: integer
+                              minimum: 0
+                            free_bytes:
+                              type: integer
+                              minimum: 0
+                            available_bytes:
+                              type: integer
+                              minimum: 0
+                        capacity_error:
+                          enum: [null, statvfs_failed, capacity_overflow]
+                        capacity_errno:
+                          type: [integer, "null"]
+        default:
+          $ref: "#/components/responses/Error"
+
     post:
       operationId: mountDevice
       description: >
-        Mounts a currently present whole block device in a newly created
-        directory beneath the configured mount root. Uses nodev, nosuid,
-        noexec and relatime. Mounts are not restored after reboot.
-        Retrying an accepted request can return 409 rather than repeating it.
+        Mounts a currently present whole block device beneath the configured
+        mount root. Uses nodev, nosuid, noexec and relatime. With persistent=true,
+        adds a Hivedenz-owned fstab entry using /dev/<device_name>, with nofail
+        and fsck pass 2. Device names can change across boots; UUID discovery
+        and automatic migration of existing entries are not performed.
+        A retained, matching persistent mount directory can be reused if empty.
+        Runtime mounting and fstab updates are not atomic; partial failures
+        return explicit errors. Retrying an accepted request can return 409.
       requestBody:
         required: true
         content:
@@ -88,6 +148,9 @@ paths:
                 read_only:
                   type: boolean
                   default: true
+                persistent:
+                  type: boolean
+                  default: false
       responses:
         "201":
           description: Mount completed and ownership recorded.
@@ -101,6 +164,7 @@ paths:
                   - mount_path
                   - fs_type
                   - read_only
+                  - persistent
                 properties:
                   name:
                     type: string
@@ -112,6 +176,8 @@ paths:
                     type: string
                   read_only:
                     type: boolean
+                  persistent:
+                    type: boolean
         default:
           $ref: "#/components/responses/Error"
 
@@ -121,12 +187,23 @@ paths:
       description: >
         Unmounts only a verified Hivedenz-owned mount. Does not force or
         lazily detach busy mounts. An existing unowned target returns 409.
+        Persistent entries are retained unless remove_persistent=true.
+        A busy mount is never removed from fstab. Runtime mount ownership is
+        tracked only for this daemon's lifetime; mounts from an earlier run
+        or boot are not adopted. Partial failures distinguish completed
+        unmounts from failed persistence updates. On systemd hosts, run
+        systemctl daemon-reload manually after changing persistent entries.
       parameters:
         - name: name
           in: path
           required: true
           schema:
             $ref: "#/components/schemas/Name"
+        - name: remove_persistent
+          in: query
+          schema:
+            type: boolean
+            default: false
       responses:
         "204":
           description: Unmounted, or the target is already absent.

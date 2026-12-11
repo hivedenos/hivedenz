@@ -2,6 +2,7 @@ const std = @import("std");
 const mounts = @import("../../linux/mounts.zig");
 const types = @import("types.zig");
 const Config = @import("../../config.zig").Config;
+const fstab = @import("fstab.zig");
 
 const linux = std.os.linux;
 
@@ -13,6 +14,7 @@ pub const MountResult = struct {
     mount_path: []const u8,
     fs_type: []const u8,
     read_only: bool,
+    persistent: bool,
 };
 
 pub const Service = struct {
@@ -102,17 +104,45 @@ pub const Service = struct {
         );
 
         try self.validateDevice(allocator, options, source);
+        const existing = try fstab.system.find(options.name, target);
+        const already_persistent = existing != null;
+        const is_persistent = already_persistent or options.persistent;
+        const requested = if (is_persistent) try fstab.createEntry(.{
+            .name = options.name,
+            .source = source,
+            .target = target,
+            .fs_type = options.fs_type,
+            .read_only = options.read_only,
+        }) else null;
+        if (existing) |*entry| {
+            const desired = &requested.?;
+            if (entry.read_only != desired.read_only or
+                !std.mem.eql(u8, fstab.text(&entry.source), fstab.text(&desired.source)) or
+                !std.mem.eql(u8, fstab.text(&entry.fs_type), fstab.text(&desired.fs_type)))
+                return error.Conflict;
+        }
         // Reserve ownership storage before changing host state.
         const key = try self.allocator.dupe(u8, options.name);
         var registered = false;
         errdefer if (!registered) self.allocator.free(key);
 
         try self.owned.ensureUnusedCapacity(self.allocator, 1);
-        try std.Io.Dir.createDirAbsolute(
-            self.io,
-            target,
-            .default_dir,
-        );
+        var created_directory = true;
+        std.Io.Dir.createDirAbsolute(self.io, target, .default_dir) catch |err| switch (err) {
+            error.PathAlreadyExists => {
+                if (!already_persistent) return error.Conflict;
+                const stat = try mounts.inspect(target);
+                if ((stat.mode & linux.S.IFMT) != linux.S.IFDIR or
+                    stat.mnt_id != (try mounts.inspect(self.root)).mnt_id)
+                    return error.Conflict;
+                const dir = try std.Io.Dir.openDirAbsolute(self.io, target, .{ .iterate = true });
+                defer dir.close(self.io);
+                var iterator = dir.iterate();
+                if (try iterator.next(self.io) != null) return error.Conflict;
+                created_directory = false;
+            },
+            else => return err,
+        };
 
         mounts.mount(
             source,
@@ -120,12 +150,11 @@ pub const Service = struct {
             fs_type,
             options.read_only,
         ) catch |err| {
-            std.Io.Dir.deleteDirAbsolute(self.io, target) catch |cleanup_error| {
-                std.log.warn(
-                    "Mount directory cleanup failed: {s}",
-                    .{@errorName(cleanup_error)},
-                );
-            };
+            if (created_directory) {
+                std.Io.Dir.deleteDirAbsolute(self.io, target) catch |cleanup_error| {
+                    std.log.warn("Mount directory cleanup failed: {s}", .{@errorName(cleanup_error)});
+                };
+            }
 
             return err;
         };
@@ -140,6 +169,12 @@ pub const Service = struct {
         }
 
         self.owned.getPtr(key).?.* = stat.mnt_id;
+        if (options.persistent) {
+            fstab.system.add(&requested.?) catch |err| {
+                std.log.err("Mounted, but fstab update failed: {s}", .{@errorName(err)});
+                return error.MountedButPersistenceFailed;
+            };
+        }
 
         return .{
             .name = options.name,
@@ -147,6 +182,7 @@ pub const Service = struct {
             .mount_path = target,
             .fs_type = options.fs_type,
             .read_only = options.read_only,
+            .persistent = is_persistent,
         };
     }
 
@@ -154,45 +190,53 @@ pub const Service = struct {
         self: *Service,
         scratch: std.mem.Allocator,
         name: []const u8,
+        remove_persistent: bool,
     ) !void {
         try types.validateName(name);
-
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        const target = try scratch.printSentinel(
-            "{s}/{s}",
-            .{ self.root, name },
-            0,
-        );
-
+        const target = try scratch.printSentinel("{s}/{s}", .{ self.root, name }, 0);
+        const persistent = try fstab.system.find(name, target);
         const current = mounts.inspect(target) catch |err| switch (err) {
             error.FileNotFound => {
                 self.forget(name);
+                if (remove_persistent) {
+                    if (persistent) |*entry| try self.removePersistent(entry);
+                }
                 return;
             },
             else => return err,
         };
-
-        const record = self.owned.get(name) orelse
-            return error.Conflict;
-        const mount_id = record orelse return error.Conflict;
-
-        if ((current.mode & linux.S.IFMT) != linux.S.IFDIR or
-            current.mnt_id != mount_id)
-        {
-            return error.Conflict;
+        if ((current.mode & linux.S.IFMT) != linux.S.IFDIR) return error.Conflict;
+        const is_mounted = current.mnt_id != (try mounts.inspect(self.root)).mnt_id;
+        if (is_mounted) {
+            if (self.owned.get(name)) |record| {
+                const mount_id = record orelse return error.Conflict;
+                if (current.mnt_id != mount_id) return error.Conflict;
+            } else {
+                return error.Conflict;
+            }
+            try mounts.unmount(target);
+            self.forget(name);
+        } else {
+            if (persistent == null) return error.Conflict;
+            self.forget(name);
         }
 
-        try mounts.unmount(target);
-        self.forget(name);
-
-        // Directory cleanup cannot undo a completed unmount.
+        if (remove_persistent) {
+            if (persistent) |*entry| try self.removePersistent(entry);
+        }
+        if (persistent != null and !remove_persistent) return;
         std.Io.Dir.deleteDirAbsolute(self.io, target) catch |err| {
-            std.log.warn(
-                "Unmount directory cleanup failed: {s}",
-                .{@errorName(err)},
-            );
+            std.log.warn("Unmount directory cleanup failed: {s}", .{@errorName(err)});
+        };
+    }
+
+    fn removePersistent(_: *Service, entry: *const fstab.Entry) !void {
+        fstab.system.remove(entry) catch |err| {
+            std.log.err("Unmounted, but fstab removal failed: {s}", .{@errorName(err)});
+            return error.UnmountedButPersistenceFailed;
         };
     }
 

@@ -16,6 +16,18 @@ pub fn send(
 
 pub fn from(res: *httpz.Response, err: anyerror) void {
     switch (err) {
+        error.MountedButPersistenceFailed => send(
+            res,
+            500,
+            "mounted_but_persistence_failed",
+            "Mounted, but fstab update failed or durability is uncertain. Inspect fstab before retrying.",
+        ),
+        error.UnmountedButPersistenceFailed => send(
+            res,
+            500,
+            "unmounted_but_persistence_failed",
+            "Unmounted, but fstab removal failed or durability is uncertain. Inspect fstab before retrying.",
+        ),
         error.InvalidName, error.InvalidRequest => send(
             res,
             400,

@@ -66,4 +66,5 @@ test {
     _ = filesystems;
     _ = drives;
     _ = storage;
+    _ = @import("features/storage/mounts.zig");
 }

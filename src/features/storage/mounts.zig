@@ -105,13 +105,14 @@ fn parseMount(allocator: std.mem.Allocator, mount_line: []u8) !Mount {
     const device = try allocator.dupe(u8, fields[0]);
     errdefer allocator.free(device);
 
-    const mount_point = try allocator.dupe(u8, fields[1]);
+    const mount_point = try allocator.dupeSentinel(u8, fields[1], 0);
     errdefer allocator.free(mount_point);
 
     const fs_type = try allocator.dupe(u8, fields[2]);
     errdefer allocator.free(fs_type);
 
     return .{
+        .device = device,
         .capacity = .not_queried,
         .mount_point = mount_point,
         .fs_type = fs_type,
@@ -120,7 +121,7 @@ fn parseMount(allocator: std.mem.Allocator, mount_line: []u8) !Mount {
 
 fn parseMounts(
     allocator: std.mem.Allocator,
-    content: []const u8,
+    content: []u8,
 ) ![]Mount {
     var mounts: std.ArrayList(Mount) = .empty;
     errdefer {

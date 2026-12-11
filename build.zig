@@ -15,6 +15,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
             .imports = &.{
                 .{
                     .name = "httpz",
@@ -22,6 +23,10 @@ pub fn build(b: *std.Build) void {
                 },
             },
         }),
+    });
+    exe.root_module.addCSourceFile(.{
+        .file = b.path("src/linux/fstab.c"),
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
     });
     b.installArtifact(exe);
 

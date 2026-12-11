@@ -5,6 +5,7 @@ pub const MountOptions = struct {
     name: []const u8,
     fs_type: []const u8,
     read_only: bool = true,
+    persistent: bool = false,
 };
 
 pub fn validateName(name: []const u8) !void {

@@ -7,6 +7,7 @@ const Request = struct {
     name: []const u8,
     fs_type: []const u8,
     read_only: bool = true,
+    persistent: bool = false,
 };
 
 pub fn handle(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
@@ -30,6 +31,7 @@ pub fn handle(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         .name = input.name,
         .fs_type = input.fs_type,
         .read_only = input.read_only,
+        .persistent = input.persistent,
     });
 
     try res.json(result, .{});
