@@ -2,6 +2,7 @@ const httpz = @import("httpz");
 const App = @import("../app.zig").App;
 
 const listDrives = @import("routes/storage/list_drives.zig");
+const loops = @import("routes/storage/loops.zig");
 const mount = @import("routes/storage/mount.zig");
 
 pub fn register(
@@ -18,6 +19,10 @@ pub fn register(
         @import("routes/storage/list_filesystem_types.zig").handle,
         .{},
     );
+
+    try router.tryGet("/api/v1/storage/loops", loops.list, .{});
+    try router.tryPost("/api/v1/storage/loops", loops.attach, .{});
+    try router.tryDelete("/api/v1/storage/loops/:id", loops.release, .{});
 
     try router.tryGet(
         "/api/v1/storage/mounts",

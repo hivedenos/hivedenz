@@ -67,4 +67,5 @@ test {
     _ = drives;
     _ = storage;
     _ = @import("platform/linux/storage/mounts.zig");
+    _ = @import("platform/linux/storage/loop.zig");
 }

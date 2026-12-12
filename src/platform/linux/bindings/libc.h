@@ -4,3 +4,4 @@
 #include <stdlib.h>
 #include <errno.h>
 #include <sys/statvfs.h>
+#include <linux/loop.h>

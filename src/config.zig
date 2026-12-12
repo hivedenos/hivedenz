@@ -6,6 +6,7 @@ pub const Config = struct {
     token_file: [:0]const u8,
     mount_root: [:0]const u8 = "/mnt/hivedenz",
     state_root: [:0]const u8 = "/run/hivedenz",
+    loop_image_root: ?[:0]const u8 = null,
     allowed_filesystems: []const []const u8 = &.{
         "ext4",
     },
@@ -40,6 +41,14 @@ pub fn load(
         config.allowed_filesystems.len == 0)
     {
         return error.InvalidConfiguration;
+    }
+
+    if (config.loop_image_root) |root| {
+        if (!std.fs.path.isAbsolute(root) or
+            std.mem.indexOfScalar(u8, root, 0) != null)
+        {
+            return error.InvalidConfiguration;
+        }
     }
 
     for (config.allowed_filesystems) |fs| {

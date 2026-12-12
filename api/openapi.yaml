@@ -62,6 +62,104 @@ paths:
         default:
           $ref: "#/components/responses/Error"
 
+  /storage/loops:
+    get:
+      operationId: listLoopAttachments
+      description: >
+        Lists only the current daemon's managed loop attachments.
+        Requires the daemon's loop_image_root setting.
+      responses:
+        "200":
+          description: Managed attachments, excluding released or unrelated loop devices.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/LoopAttachment"
+        "503":
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+    post:
+      operationId: attachLoopImage
+      description: >
+        Attaches an existing regular image from the administrator-controlled
+        loop_image_root. Does not create, truncate, or format the image.
+        Attachments belong to the running daemon; loop device numbers can be reused.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [image, read_only]
+              properties:
+                image:
+                  $ref: "#/components/schemas/LoopImage"
+                read_only:
+                  type: boolean
+            example: { image: ext4.img, read_only: false }
+      responses:
+        "201":
+          description: Attached and verified.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LoopAttachment"
+        "400":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "415":
+          $ref: "#/components/responses/Error"
+        "501":
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /storage/loops/{id}:
+    delete:
+      operationId: releaseLoopAttachment
+      description: >
+        Releases a managed attachment by its opaque ID without deleting the image.
+        Unmount Hivedenz-managed mounts first. Other open references can keep
+        the loop device attached after this operation returns.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            $ref: "#/components/schemas/LoopId"
+      responses:
+        "202":
+          description: Release accepted; this does not confirm final detachment.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [state]
+                properties:
+                  state:
+                    const: detach_requested
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+
   /storage/mounts:
     get:
       operationId: listMountedFilesystems
@@ -242,6 +340,35 @@ components:
           maximum: 18446744073709551615
         removable:
           type: boolean
+        read_only:
+          type: boolean
+
+    LoopImage:
+      type: string
+      minLength: 1
+      maxLength: 255
+      pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+      description: Bare image filename relative to the configured directory.
+
+    LoopId:
+      type: string
+      pattern: "^[0-9a-f]{32}$"
+      description: Opaque attachment ID scoped to the current daemon.
+
+    LoopAttachment:
+      type: object
+      required: [id, image, device_name, device_path, read_only]
+      properties:
+        id:
+          $ref: "#/components/schemas/LoopId"
+        image:
+          $ref: "#/components/schemas/LoopImage"
+        device_name:
+          type: string
+          example: loop0
+        device_path:
+          type: string
+          example: /dev/loop0
         read_only:
           type: boolean
 

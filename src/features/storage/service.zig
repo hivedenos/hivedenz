@@ -3,6 +3,7 @@ const mounts = @import("../../platform/linux/mounts.zig");
 const types = @import("types.zig");
 const Config = @import("../../config.zig").Config;
 const fstab = @import("../../platform/linux/storage/fstab.zig");
+const loop = @import("../../platform/linux/storage/loop.zig");
 
 const linux = std.os.linux;
 
@@ -17,13 +18,56 @@ pub const MountResult = struct {
     persistent: bool,
 };
 
+const LoopId = [32]u8;
+
+pub const LoopView = struct {
+    id: LoopId,
+    image: []const u8,
+    index: u32,
+    read_only: bool,
+
+    pub fn write(self: LoopView, json: *std.json.Stringify) !void {
+        var path: ["/dev/".len + loop.name_max]u8 = undefined;
+        path[0.."/dev/".len].* = "/dev/".*;
+        const device_name = loop.name(self.index, path["/dev/".len..]);
+        try json.write(.{
+            .id = @as([]const u8, &self.id),
+            .image = self.image,
+            .device_name = device_name,
+            .device_path = path[0 .. "/dev/".len + device_name.len],
+            .read_only = self.read_only,
+        });
+    }
+};
+
+const LoopRecord = struct {
+    image: [:0]u8,
+    attachment: loop.Attachment,
+
+    fn view(self: LoopRecord, id: LoopId, image: []const u8) LoopView {
+        return .{
+            .id = id,
+            .image = image,
+            .index = self.attachment.index,
+            .read_only = self.attachment.read_only,
+        };
+    }
+};
+
+const OwnedMount = struct {
+    mount_id: ?u64 = null,
+    loop_id: ?LoopId = null,
+};
+
 pub const Service = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     root: [:0]u8,
     allowed_filesystems: []const []const u8,
     mutex: std.Io.Mutex = .init,
-    owned: std.StringHashMapUnmanaged(?u64) = .empty,
+    owned: std.StringHashMapUnmanaged(OwnedMount) = .empty,
+    loop_root: ?linux.fd_t,
+    loops: std.AutoHashMapUnmanaged(LoopId, LoopRecord) = .empty,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -45,7 +89,10 @@ pub const Service = struct {
 
         // _ = try mounts.inspect(root);
 
+        const loop_root = if (config.loop_image_root) |path| try loop.openRoot(path) else null;
+
         return .{
+            .loop_root = loop_root,
             .allocator = allocator,
             .io = io,
             .root = root,
@@ -59,7 +106,105 @@ pub const Service = struct {
         }
 
         self.owned.deinit(self.allocator);
+
+        var records = self.loops.valueIterator();
+        while (records.next()) |record| {
+            record.attachment.deinit();
+            self.allocator.free(record.image);
+        }
+        self.loops.deinit(self.allocator);
+        if (self.loop_root) |root| loop.close(root);
         self.allocator.free(self.root);
+    }
+
+    pub fn attachLoop(self: *Service, filename: []const u8, read_only: bool) !LoopView {
+        try loop.validateImageName(filename);
+        const root = self.loop_root orelse return error.LoopDisabled;
+
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const stored_name = try self.allocator.dupeSentinel(u8, filename, 0);
+        errdefer self.allocator.free(stored_name);
+        const image = try loop.Image.open(root, stored_name, read_only);
+        defer image.deinit();
+        try self.checkDuplicateLoop(image.identity);
+
+        var random: [16]u8 = undefined;
+        try self.io.randomSecure(&random);
+        const id = std.fmt.bytesToHex(random, .lower);
+        const entry = try self.loops.getOrPut(self.allocator, id);
+        if (entry.found_existing) return error.SystemResources;
+        errdefer _ = self.loops.remove(id);
+
+        const attachment = try loop.attach(self.io, image, read_only);
+        const record: LoopRecord = .{ .image = stored_name, .attachment = attachment };
+        entry.value_ptr.* = record;
+        return record.view(id, filename);
+    }
+
+    pub fn listLoops(self: *Service, scratch: std.mem.Allocator) ![]LoopView {
+        if (self.loop_root == null) return error.LoopDisabled;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const result = try scratch.alloc(LoopView, self.loops.count());
+        var count: usize = 0;
+        errdefer {
+            for (result[0..count]) |item| scratch.free(item.image);
+            scratch.free(result);
+        }
+        var entries = self.loops.iterator();
+        while (entries.next()) |entry| {
+            const record = entry.value_ptr.*;
+            result[count] = record.view(entry.key_ptr.*, try scratch.dupe(u8, record.image));
+            count += 1;
+        }
+        return result;
+    }
+
+    pub fn releaseLoop(self: *Service, text: []const u8) !void {
+        if (text.len != @sizeOf(LoopId)) return error.FileNotFound;
+        if (self.loop_root == null) return error.LoopDisabled;
+        const id: LoopId = text[0..@sizeOf(LoopId)].*;
+
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const record = self.loops.get(id) orelse return error.FileNotFound;
+        try self.checkLoopMounts(id);
+        try record.attachment.release();
+        _ = self.loops.remove(id);
+        self.allocator.free(record.image);
+    }
+
+    fn checkDuplicateLoop(self: *Service, identity: loop.Identity) !void {
+        var records = self.loops.valueIterator();
+        while (records.next()) |record| {
+            if (record.attachment.identity.eql(identity)) return error.DuplicateLoopImage;
+        }
+    }
+
+    fn checkLoopMounts(self: *Service, id: LoopId) !void {
+        var mounts_owned = self.owned.valueIterator();
+        while (mounts_owned.next()) |record| {
+            if (record.loop_id) |mounted| {
+                if (std.mem.eql(u8, &id, &mounted)) return error.LoopMounted;
+            }
+        }
+    }
+
+    fn loopForDevice(self: *Service, device_name: []const u8) !?LoopId {
+        var records = self.loops.iterator();
+        while (records.next()) |record| {
+            const attachment = record.value_ptr.attachment;
+            var buffer: [loop.name_max]u8 = undefined;
+            if (std.mem.eql(u8, device_name, loop.name(attachment.index, &buffer))) {
+                try attachment.verify();
+                return record.key_ptr.*;
+            }
+        }
+        return null;
     }
 
     pub fn mount(
@@ -103,10 +248,12 @@ pub const Service = struct {
             0,
         );
 
+        const loop_id = try self.loopForDevice(options.device_name);
         try self.validateDevice(allocator, options, source);
         const existing = try fstab.system.find(options.name, target);
         const already_persistent = existing != null;
         const is_persistent = already_persistent or options.persistent;
+        if (loop_id != null and is_persistent) return error.PersistentLoopMount;
         const requested = if (is_persistent) try fstab.createEntry(.{
             .name = options.name,
             .source = source,
@@ -158,7 +305,7 @@ pub const Service = struct {
 
             return err;
         };
-        self.owned.putAssumeCapacity(key, null);
+        self.owned.putAssumeCapacity(key, .{ .loop_id = loop_id });
         registered = true;
 
         const stat = try mounts.inspect(target);
@@ -168,7 +315,7 @@ pub const Service = struct {
             return error.Conflict;
         }
 
-        self.owned.getPtr(key).?.* = stat.mnt_id;
+        self.owned.getPtr(key).?.mount_id = stat.mnt_id;
         if (options.persistent) {
             fstab.system.add(&requested.?) catch |err| {
                 std.log.err("Mounted, but fstab update failed: {s}", .{@errorName(err)});
@@ -212,7 +359,7 @@ pub const Service = struct {
         const is_mounted = current.mnt_id != (try mounts.inspect(self.root)).mnt_id;
         if (is_mounted) {
             if (self.owned.get(name)) |record| {
-                const mount_id = record orelse return error.Conflict;
+                const mount_id = record.mount_id orelse return error.Conflict;
                 if (current.mnt_id != mount_id) return error.Conflict;
             } else {
                 return error.Conflict;
@@ -347,3 +494,21 @@ pub const Service = struct {
         return false;
     }
 };
+
+test "loop REST response includes a string ID and canonical device path" {
+    const view: LoopView = .{
+        .id = "0123456789abcdef0123456789abcdef".*,
+        .image = "fixture.img",
+        .index = 42,
+        .read_only = false,
+    };
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+    var json: std.json.Stringify = .{ .writer = &output.writer };
+    try view.write(&json);
+    try std.testing.expectEqualStrings(
+        "{\"id\":\"0123456789abcdef0123456789abcdef\",\"image\":\"fixture.img\"," ++
+            "\"device_name\":\"loop42\",\"device_path\":\"/dev/loop42\",\"read_only\":false}",
+        output.written(),
+    );
+}

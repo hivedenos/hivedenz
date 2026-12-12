@@ -49,6 +49,69 @@ pub fn from(res: *httpz.Response, err: anyerror) void {
             "Target is busy, occupied, or not owned by this daemon.",
         ),
 
+        error.InvalidLoopImage => send(
+            res,
+            400,
+            "invalid_loop_image",
+            "Expected the filename of a regular image in the configured loop directory.",
+        ),
+
+        error.DuplicateLoopImage => send(
+            res,
+            409,
+            "duplicate_loop_image",
+            "The backing image already has a managed loop attachment.",
+        ),
+
+        error.LoopMounted => send(
+            res,
+            409,
+            "loop_mounted",
+            "Unmount the Hivedenz-managed filesystem before releasing its loop attachment.",
+        ),
+
+        error.LoopIdentityChanged, error.LoopConflict => send(
+            res,
+            409,
+            "loop_conflict",
+            "The loop device is busy or no longer matches the expected attachment.",
+        ),
+
+        error.PersistentLoopMount => send(
+            res,
+            422,
+            "persistent_loop_mount",
+            "Managed loop devices cannot use persistent mount entries.",
+        ),
+
+        error.LoopDisabled => send(
+            res,
+            503,
+            "loop_disabled",
+            "Configure loop_image_root to enable loop attachments.",
+        ),
+
+        error.LoopUnavailable => send(
+            res,
+            503,
+            "loop_unavailable",
+            "The host loop devices or required kernel interfaces are unavailable.",
+        ),
+
+        error.LoopPermissionDenied => send(
+            res,
+            503,
+            "loop_permission_denied",
+            "The daemon lacks access to the image or loop devices.",
+        ),
+
+        error.LoopUnsupported => send(
+            res,
+            501,
+            "loop_unsupported",
+            "The host kernel does not support the required loop ioctl.",
+        ),
+
         error.UnsupportedMediaType => send(
             res,
             415,
