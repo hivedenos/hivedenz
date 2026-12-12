@@ -84,9 +84,12 @@ pub const Target = struct {
         }
     }
 
-    pub fn overlapsMount(self: *const Target, device_name: []const u8) bool {
-        return same(std.mem.sliceTo(&self.name, 0), device_name) or
-            same(std.mem.sliceTo(&self.parent_name, 0), device_name);
+    pub fn overlapsMount(self: *const Target, device_name: []const u8, parent: ?[]const u8) bool {
+        const name = std.mem.sliceTo(&self.name, 0);
+        if (same(name, device_name) or same(std.mem.sliceTo(&self.parent_name, 0), device_name)) {
+            return true;
+        }
+        return self.kind == .disk and same(name, parent orelse return false);
     }
 };
 
@@ -1058,9 +1061,12 @@ test "selection identity changes on hotplug, partition recreation, resize or ren
         try std.testing.expect(!target.eql(changed.*));
         try std.testing.expect(!same(&fingerprint, &testFingerprint(changed)));
     }
-    try std.testing.expect(target.overlapsMount("nvme0n1"));
-    try std.testing.expect(target.overlapsMount("nvme0n1p7"));
-    try std.testing.expect(!target.overlapsMount("nvme0n1p8"));
+    try std.testing.expect(target.overlapsMount("nvme0n1", null));
+    try std.testing.expect(target.overlapsMount("nvme0n1p7", "nvme0n1"));
+    try std.testing.expect(!target.overlapsMount("nvme0n1p8", "nvme0n1"));
+    const whole: Target = .{ .name = target.parent_name, .parent_name = target.parent_name };
+    try std.testing.expect(whole.overlapsMount("nvme0n1p7", "nvme0n1"));
+    try std.testing.expect(!whole.overlapsMount("nvme1n1p7", "nvme1n1"));
 }
 
 test "authorization rejects an ID shared with a different disk's serial" {

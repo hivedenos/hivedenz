@@ -93,6 +93,8 @@ if [[ $mode == api ]]; then
     json 400 '{"confirmation_token":"00000000000000000000000000000000","erase_confirmed":false}' "$base/format-jobs"
     json 503 '{"confirmation_token":"00000000000000000000000000000000","erase_confirmed":true}' "$base/format-jobs"
     api 503 "$base/format-jobs/00000000000000000000000000000000"
+    json 400 '{"device_name":"/dev/sdb1","name":"test","fs_type":"ext4"}' "$base/mounts"
+    json 404 '{"device_name":"hivedenz-missing-partition","name":"test","fs_type":"ext4"}' "$base/mounts"
     kill "$pid" && wait "$pid" || true
     pid=
     start true '["no-test-disk-authorized"]'
@@ -203,42 +205,45 @@ job_for "$part"
 check_fs "$part_path"
 [[ $(sfdisk --dump "$parent_path") == "$base_layout" && $(sha256sum "$sibling_path") == "$base_sibling" ]]
 
-mkdir "$work/partition"
 for path in "$whole_path" "$part_path"; do
-    if [[ $path == "$whole_path" ]]; then
-        point="$work/mounts/whole"
-        payload=$(jq -nc --arg name "${path##*/}" '{name:"whole",device_name:$name,fs_type:"ext4",read_only:false}')
-        json 201 "$payload" "$base/mounts"
-    else
-        point="$work/partition"
-        mount -t ext4 "$path" "$point"
-    fi
+    mount_name=${path##*/}
+    point="$work/mounts/$mount_name"
+    payload=$(jq -nc --arg name "$mount_name" \
+        '{name:$name,device_name:$name,fs_type:"ext4",read_only:false}')
+    json 201 "$payload" "$base/mounts"
+    jq -e --arg dev "$path" --arg point "$point" \
+        '.device_path == $dev and .mount_path == $point and .read_only == false' "$work/body" >/dev/null
+    api 200 "$base/mounts"
+    jq -e --arg dev "$path" --arg point "$point" \
+        '.items | any(.device == $dev and .mount_path == $point)' "$work/body" >/dev/null
+    json 409 "$(jq -c '.name = "duplicate"' <<<"$payload")" "$base/mounts"
     printf 'hivedenz-ext4\n' >"$point/sentinel"
     if [[ $path == "$whole_path" ]]; then
         preview_target "$(find_target hv-ext4-whole disk)" 409
-        jq -e '.error.code == "format_busy"' "$work/body" >/dev/null
-        api 204 -X DELETE "$base/mounts/whole"
-        json 201 "$(jq -c '.read_only = true' <<<"$payload")" "$base/mounts"
     else
-        umount "$point"
-        mount -t ext4 -o ro "$path" "$point"
+        preview_target "$(find_target hv-ext4-parts partition 1)" 409
     fi
+    jq -e '.error.code == "format_busy"' "$work/body" >/dev/null
+    api 204 -X DELETE "$base/mounts/$mount_name"
+    json 201 "$(jq -c 'del(.read_only)' <<<"$payload")" "$base/mounts"
+    jq -e '.read_only == true' "$work/body" >/dev/null
     [[ $(<"$point/sentinel") == hivedenz-ext4 ]]
     if (printf 'unexpected write\n' >"$point/readonly") 2>/dev/null; then
         echo 'Read-only mount accepted a write.' >&2
         exit 1
     fi
-    if [[ $path == "$whole_path" ]]; then api 204 -X DELETE "$base/mounts/whole"
-    else umount "$point"; fi
+    api 204 -X DELETE "$base/mounts/$mount_name"
 done
-# Persist a mount, unmount it without removing its entry, then test the fstab guard.
-persistent=$(jq -nc --arg name "${whole_path##*/}" \
+# A persistent partition mount keeps its partition source and blocks formatting.
+persistent=$(jq -nc --arg name "${part_path##*/}" \
     '{name:"persisted",device_name:$name,fs_type:"ext4",persistent:true}')
 json 201 "$persistent" "$base/mounts"
 api 204 -X DELETE "$base/mounts/persisted"
-preview_target "$(find_target hv-ext4-whole disk)" 409
+preview_target "$(find_target hv-ext4-parts partition 1)" 409
 jq -e '.error.code == "format_persistent_mount"' "$work/body" >/dev/null
+json 201 "$persistent" "$base/mounts"
 api 204 -X DELETE "$base/mounts/persisted?remove_persistent=true"
+preview_target "$(find_target hv-ext4-parts partition 1)" 200
 
 # Mount after preview in a different namespace. The daemon must lose the
 # exclusive kernel claim even though /proc/self/mountinfo cannot see that mount.
@@ -307,4 +312,4 @@ first_uuid=$(blkid -p -s UUID -o value "$whole_path")
 job_for "$(find_target hv-ext4-whole disk)"
 check_fs "$whole_path"
 [[ $(blkid -p -s UUID -o value "$whole_path") != "$first_uuid" ]]
-echo 'Ext4 whole-disk, partition and reformat jobs, isolation, busy/protected rejection, fsck and mount round trips passed.'
+echo 'Ext4 format jobs, isolation, fsck and whole-disk and partition REST mount round trips passed.'

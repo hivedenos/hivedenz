@@ -198,10 +198,10 @@ pub const State = struct {
         return error.FormatConfirmationInvalid;
     }
 
-    pub fn overlapsMount(self: *State, device_name: []const u8) bool {
+    pub fn overlapsMount(self: *State, device_name: []const u8, parent: ?[]const u8) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        return if (self.active) |*work| work.target.overlapsMount(device_name) else false;
+        return if (self.active) |*work| work.target.overlapsMount(device_name, parent) else false;
     }
 
     pub fn status(self: *State, id: Id) !Job {

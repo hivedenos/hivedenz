@@ -252,9 +252,6 @@ pub const Service = struct {
         if (self.owned.contains(options.name)) {
             return error.Conflict;
         }
-        if (self.formatter) |formatter| {
-            if (formatter.overlapsMount(options.device_name)) return error.FormatTargetBusy;
-        }
 
         const source = try allocator.printSentinel(
             "/dev/{s}",
@@ -272,8 +269,12 @@ pub const Service = struct {
             0,
         );
 
-        const loop_id = try self.loopForDevice(options.device_name);
-        try self.validateDevice(allocator, options, source);
+        var parent_buffer: [linux.PATH_MAX]u8 = undefined;
+        const parent = try self.validateDevice(options, source, &parent_buffer);
+        if (self.formatter) |formatter| {
+            if (formatter.overlapsMount(options.device_name, parent)) return error.FormatTargetBusy;
+        }
+        const loop_id = try self.loopForDevice(parent orelse options.device_name);
         const existing = try fstab.system.find(options.name, target);
         const already_persistent = existing != null;
         const is_persistent = already_persistent or options.persistent;
@@ -419,15 +420,13 @@ pub const Service = struct {
 
     fn validateDevice(
         self: *Service,
-        scratch: std.mem.Allocator,
         options: types.MountOptions,
         source: [:0]const u8,
-    ) !void {
-        const sys_path = try scratch.printSentinel(
-            "/sys/block/{s}",
-            .{options.device_name},
-            0,
-        );
+        parent_buffer: []u8,
+    ) !?[]const u8 {
+        const prefix = "/sys/class/block/";
+        var sys_path_buffer: [prefix.len + 64]u8 = undefined;
+        const sys_path = try std.fmt.bufPrint(&sys_path_buffer, prefix ++ "{s}", .{options.device_name});
         const dir = try std.Io.Dir.openDirAbsolute(
             self.io,
             sys_path,
@@ -474,6 +473,19 @@ pub const Service = struct {
         if (try self.deviceMounted(major, minor)) {
             return error.Conflict;
         }
+
+        // A partition's sysfs directory is a child of its whole block device.
+        const number = dir.readFile(self.io, "partition", &buffer) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        if ((std.fmt.parseInt(u32, std.mem.trim(u8, number, " \t\r\n"), 10) catch 0) == 0) {
+            return error.IoFailure;
+        }
+        const parent = try dir.openDir(self.io, "..", .{});
+        defer parent.close(self.io);
+        const length = try parent.realPath(self.io, parent_buffer);
+        return std.fs.path.basename(parent_buffer[0..length]);
     }
 
     fn deviceMounted(

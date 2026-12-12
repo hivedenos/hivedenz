@@ -368,12 +368,13 @@ paths:
     post:
       operationId: mountDevice
       description: >
-        Mounts a currently present whole block device beneath the configured
-        mount root. Uses nodev, nosuid, noexec and relatime. With persistent=true,
+        Mounts a currently present whole block device or partition beneath the
+        configured mount root. Uses nodev, nosuid, noexec and relatime. With persistent=true,
         adds a Hivedenz-owned fstab entry using /dev/<device_name>, with nofail
         and fsck pass 2. Device names can change across boots; UUID discovery
         and automatic migration of existing entries are not performed.
         A retained, matching persistent mount directory can be reused if empty.
+        Hivedenz-managed loop devices and their partitions cannot be persisted.
         Runtime mounting and fstab updates are not atomic; partial failures
         return explicit errors. Retrying an accepted request can return 409.
       requestBody:
@@ -387,6 +388,7 @@ paths:
               properties:
                 device_name:
                   $ref: "#/components/schemas/Name"
+                  description: Kernel block-device or partition name, such as sdb1 or nvme0n1p2.
                 name:
                   $ref: "#/components/schemas/Name"
                 fs_type:

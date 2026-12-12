@@ -81,7 +81,7 @@ pub fn from(res: *httpz.Response, err: anyerror) void {
             res,
             422,
             "persistent_loop_mount",
-            "Managed loop devices cannot use persistent mount entries.",
+            "Managed loop devices and their partitions cannot use persistent mount entries.",
         ),
 
         error.LoopDisabled => send(

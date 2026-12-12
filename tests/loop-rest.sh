@@ -162,4 +162,28 @@ jq -e '.read_only == true' "$body" >/dev/null
 api 202 -X DELETE "$base/loops/$readonly_id"
 associated=$(losetup --associated "$image")
 [[ -z $associated ]]
+if [[ ${HIVEDENZ_DISPOSABLE_EXT4_VM:-} == yes ]]; then
+    # The disposable guest loads loop with max_part=8 to expose partition nodes.
+    partitioned="$work/images/partitioned.img"
+    truncate -s 80M -- "$partitioned"
+    printf 'label: gpt\nunit: sectors\n\nstart=2048, size=131072, type=L\n' | sfdisk --quiet "$partitioned"
+    mkfs.ext4 -q -b 4096 -E offset=1048576 "$partitioned" 16384
+    json 201 '{"image":"partitioned.img","read_only":false}' "$base/loops"
+    part_loop_id=$(jq -er '.id' "$body")
+    part_device=$(jq -er '.device_path | select(test("^/dev/loop[0-9]+$"))' "$body")
+    backing=$(losetup --noheadings --raw --output BACK-FILE -- "$part_device")
+    [[ $backing -ef $partitioned && -b ${part_device}p1 ]]
+    part_payload=$(jq -nc --arg dev "${part_device##*/}p1" \
+        '{name:"loop-partition",device_name:$dev,fs_type:"ext4"}')
+    json 422 "$(jq -c '.persistent = true' <<<"$part_payload")" "$base/mounts"
+    jq -e '.error.code == "persistent_loop_mount"' "$body" >/dev/null
+    mount_cleanup=loop-partition
+    json 201 "$part_payload" "$base/mounts"
+    api 409 -X DELETE "$base/loops/$part_loop_id"
+    jq -e '.error.code == "loop_mounted"' "$body" >/dev/null
+    api 204 -X DELETE "$base/mounts/loop-partition"
+    mount_cleanup=
+    api 202 -X DELETE "$base/loops/$part_loop_id"
+    echo "Managed loop partition lifecycle and persistence guard passed."
+fi
 echo "Loop REST writable and read-only attach, ext4 mount cycle and deferred release passed."
