@@ -1,6 +1,6 @@
 const std = @import("std");
-const c = @import("linux_libc");
 const blkid = @import("ext4_native");
+const btrfs = @import("btrfs.zig");
 const linux = std.os.linux;
 const Dir = std.Io.Dir;
 const Allocator = std.mem.Allocator;
@@ -787,27 +787,16 @@ const System = struct {
     }
 
     fn readBtrfsBusy(self: *System) !void {
-        const root = Dir.openDirAbsolute(self.io, "/sys/fs/btrfs", .{ .iterate = true }) catch |err|
-            switch (err) {
-                error.FileNotFound => return, // Kernel module is not loaded.
-                else => return err,
-            };
-        defer root.close(self.io);
-        var filesystems = root.iterate();
-        while (try filesystems.next(self.io)) |entry| {
-            if (entry.kind != .directory or !isUuid(entry.name)) continue;
-            // Btrfs reports an anonymous dev_t for subvolumes in mountinfo.
-            const dir = try root.openDir(self.io, entry.name, .{});
-            defer dir.close(self.io);
-            const devices = try dir.openDir(self.io, "devices", .{ .iterate = true });
-            defer devices.close(self.io);
-            var iterator = devices.iterate();
-            while (try iterator.next(self.io)) |device| {
-                const node = try devices.openDir(self.io, device.name, .{});
-                defer node.close(self.io);
-                try self.busy.put(self.allocator, try readDevice(self.io, node), {});
-            }
+        // Btrfs reports an anonymous dev_t for subvolumes in mountinfo.
+        if (try btrfs.readMembers(self.io, null, self, addBtrfsBusy) != 0) return;
+        var lines = std.mem.tokenizeScalar(u8, self.mounts, '\n');
+        while (lines.next()) |line| {
+            if (same((try Mount.parse(line)).fs, "btrfs")) return error.TargetMetadataUnavailable;
         }
+    }
+
+    fn addBtrfsBusy(self: *System, _: []const u8, member: btrfs.Device) !void {
+        try self.busy.put(self.allocator, .{ .major = member.major, .minor = member.minor }, {});
     }
 
     fn protectPath(self: *System, path: [:0]const u8) !void {
@@ -882,27 +871,13 @@ const System = struct {
         const path = try std.mem.printSentinel(&proc_path, "/proc/self/fd/{d}", .{path_fd}, 0);
         const fd = try openAt(linux.AT.FDCWD, path, .{ .NONBLOCK = true });
         defer close(fd);
-        var info: c.struct_btrfs_ioctl_fs_info_args = std.mem.zeroes(c.struct_btrfs_ioctl_fs_info_args);
-        const request = linux.IOCTL.IOR(0x94, 31, @TypeOf(info)); // BTRFS_IOC_FS_INFO
-        _ = try checked(linux.ioctl(fd, request, @intFromPtr(&info)));
-        const hex = std.fmt.bytesToHex(info.fsid, .lower);
-        var buffer: [128]u8 = undefined;
-        const devices_path = try std.mem.print(
-            &buffer,
-            "/sys/fs/btrfs/{s}-{s}-{s}-{s}-{s}/devices",
-            .{ hex[0..8], hex[8..12], hex[12..16], hex[16..20], hex[20..] },
-        );
-        const devices = try Dir.openDirAbsolute(self.io, devices_path, .{ .iterate = true });
-        defer devices.close(self.io);
-        var iterator = devices.iterate();
-        var count: u64 = 0;
-        while (try iterator.next(self.io)) |entry| {
-            const node = try devices.openDir(self.io, entry.name, .{});
-            defer node.close(self.io);
-            try self.protectDevice(try readDevice(self.io, node), 0);
-            count += 1;
-        }
-        if (count == 0 or count != info.num_devices) return error.TargetMetadataUnavailable;
+        const info = btrfs.filesystem(fd) catch return error.TargetMetadataUnavailable;
+        const count = try btrfs.readMembers(self.io, &info.uuid, self, addBtrfsProtected);
+        if (count != info.device_count) return error.TargetMetadataUnavailable;
+    }
+
+    fn addBtrfsProtected(self: *System, _: []const u8, member: btrfs.Device) !void {
+        try self.protectDevice(.{ .major = member.major, .minor = member.minor }, 0);
     }
 
     fn protectDevice(self: *System, device: Device, depth: u8) !void {

@@ -8,15 +8,9 @@ pub fn handle(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         error.InvalidEscapeSequence => return error.InvalidRequest,
         else => return err,
     };
-    const flag = query.get("include_xfs_geometry") orelse "false";
-    const include_xfs_geometry = if (std.mem.eql(u8, flag, "true"))
-        true
-    else if (std.mem.eql(u8, flag, "false"))
-        false
-    else
-        return error.InvalidRequest;
     var listing = try mounts.list(res.arena, app.io, .{
-        .include_xfs_geometry = include_xfs_geometry,
+        .include_xfs_geometry = try parseFlag(query.get("include_xfs_geometry")),
+        .include_btrfs_info = try parseFlag(query.get("include_btrfs_info")),
     });
     defer listing.deinit(res.arena);
 
@@ -59,10 +53,23 @@ pub fn handle(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
             try json.objectField("xfs_geometry_error");
             try json.write(if (result == .failed) @as(?[]const u8, @errorName(result.failed)) else null);
         }
+        if (item.btrfs_info) |result| {
+            try json.objectField("btrfs_info");
+            try json.write(if (result == .available) result.available else null);
+            try json.objectField("btrfs_info_error");
+            try json.write(if (result == .failed) @as(?[]const u8, @errorName(result.failed)) else null);
+        }
         try json.endObject();
     }
 
     try json.endArray();
     try json.endObject();
     res.content_type = .JSON;
+}
+
+fn parseFlag(value: ?[]const u8) !bool {
+    const flag = value orelse return false;
+    if (std.mem.eql(u8, flag, "true")) return true;
+    if (std.mem.eql(u8, flag, "false")) return false;
+    return error.InvalidRequest;
 }

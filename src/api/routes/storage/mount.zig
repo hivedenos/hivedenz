@@ -8,6 +8,29 @@ const Request = struct {
     fs_type: []const u8,
     read_only: bool = true,
     persistent: bool = false,
+    subvolume_id: SubvolumeId = .{},
+};
+
+const SubvolumeId = struct {
+    value: ?u64 = null,
+
+    pub fn jsonParse(
+        allocator: std.mem.Allocator,
+        source: anytype,
+        options: std.json.ParseOptions,
+    ) std.json.ParseError(@TypeOf(source.*))!SubvolumeId {
+        const value = try std.json.innerParse(std.json.Value, allocator, source, .{
+            .allocate = options.allocate,
+            .max_value_len = options.max_value_len,
+            .parse_numbers = false,
+        });
+        const text = switch (value) {
+            .number_string => |text| text,
+            else => return error.UnexpectedToken,
+        };
+        for (text) |byte| if (!std.ascii.isDigit(byte)) return error.InvalidNumber;
+        return .{ .value = std.fmt.parseUnsigned(u64, text, 10) catch return error.InvalidNumber };
+    }
 };
 
 pub fn handle(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
@@ -32,6 +55,7 @@ pub fn handle(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         .fs_type = input.fs_type,
         .read_only = input.read_only,
         .persistent = input.persistent,
+        .subvolume_id = input.subvolume_id.value,
     });
 
     try res.json(result, .{});

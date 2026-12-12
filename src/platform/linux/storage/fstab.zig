@@ -6,6 +6,7 @@ pub const Entry = extern struct {
     target: [4096]u8 = @splat(0),
     fs_type: [65]u8 = @splat(0),
     read_only: c_int = 0,
+    subvolume_id: u64 = 0,
 };
 
 const Operation = enum(c_int) { lookup, add, remove, has_source };
@@ -75,8 +76,12 @@ pub fn createEntry(options: struct {
     target: []const u8,
     fs_type: []const u8,
     read_only: bool,
+    subvolume_id: ?u64 = null,
 }) !Entry {
-    var entry: Entry = .{ .read_only = @intFromBool(options.read_only) };
+    var entry: Entry = .{
+        .read_only = @intFromBool(options.read_only),
+        .subvolume_id = options.subvolume_id orelse 0,
+    };
     try copy(&entry.name, options.name);
     try copy(&entry.source, options.source);
     try copy(&entry.target, options.target);
@@ -178,7 +183,8 @@ test "XFS persistence skips boot fsck and does not rewrite an older managed entr
     var fixture = try TestTable.init();
     defer fixture.deinit();
     const table = fixture.table();
-    const original = "/dev/old /mnt/old xfs ro,relatime,nodev,nosuid,noexec,nofail,x-hivedenz.name=old 0 2\n";
+    const original = "/dev/old /mnt/old xfs " ++
+        "ro,nodev,nosuid,noexec,relatime,nofail,x-hivedenz.name=old 0 2\n";
     try fixture.replace(original);
     const old = (try table.find("old", "/mnt/old")) orelse return error.EntryNotFound;
     try table.add(&old);
@@ -198,6 +204,75 @@ test "XFS persistence skips boot fsck and does not rewrite an older managed entr
     const removed = try fixture.read();
     defer std.testing.allocator.free(removed);
     try std.testing.expectEqualStrings(original, removed);
+}
+
+test "Btrfs persistence round-trips the selector and conflicts on stale identity" {
+    var fixture = try TestTable.init();
+    defer fixture.deinit();
+    const table = fixture.table();
+    const original = "# retained\n";
+    try fixture.replace(original);
+
+    const wanted = try createEntry(.{
+        .name = "media",
+        .source = "/dev/sdb",
+        .target = "/mnt/media",
+        .fs_type = "btrfs",
+        .read_only = true,
+        .subvolume_id = std.math.maxInt(u64),
+    });
+    try table.add(&wanted);
+    const added = try fixture.read();
+    defer std.testing.allocator.free(added);
+    try std.testing.expectEqualStrings(original ++ "/dev/sdb /mnt/media btrfs " ++
+        "ro,nodev,nosuid,noexec,relatime,nofail,norecovery," ++
+        "subvolid=18446744073709551615,x-hivedenz.name=media 0 0\n", added);
+
+    const loaded = (try table.find("media", "/mnt/media")) orelse return error.EntryNotFound;
+    try std.testing.expectEqual(wanted.subvolume_id, loaded.subvolume_id);
+    try table.add(&loaded);
+
+    var stale = wanted;
+    stale.subvolume_id = 0;
+    try std.testing.expectError(error.Conflict, table.add(&stale));
+    stale.subvolume_id = 5;
+    try std.testing.expectError(error.Conflict, table.remove(&stale));
+    const retained = try fixture.read();
+    defer std.testing.allocator.free(retained);
+    try std.testing.expectEqualStrings(added, retained);
+
+    try table.remove(&loaded);
+    const removed = try fixture.read();
+    defer std.testing.allocator.free(removed);
+    try std.testing.expectEqualStrings(original, removed);
+}
+
+test "Btrfs persistence reuses legacy default-subvolume entries without rewriting" {
+    var fixture = try TestTable.init();
+    defer fixture.deinit();
+    const table = fixture.table();
+    const original = "/dev/old /mnt/old btrfs " ++
+        "ro,nodev,nosuid,noexec,relatime,nofail,x-hivedenz.name=old 0 2\n";
+    try fixture.replace(original);
+
+    const loaded = (try table.find("old", "/mnt/old")) orelse return error.EntryNotFound;
+    try std.testing.expectEqual(@as(u64, 0), loaded.subvolume_id);
+    try table.add(&loaded);
+    var selected = loaded;
+    selected.subvolume_id = 5;
+    try std.testing.expectError(error.Conflict, table.add(&selected));
+    const retained = try fixture.read();
+    defer std.testing.allocator.free(retained);
+    try std.testing.expectEqualStrings(original, retained);
+
+    try table.remove(&loaded);
+    var writable = loaded;
+    writable.read_only = 0;
+    try table.add(&writable);
+    const replaced = try fixture.read();
+    defer std.testing.allocator.free(replaced);
+    try std.testing.expectEqualStrings("/dev/old /mnt/old btrfs " ++
+        "rw,nodev,nosuid,noexec,relatime,nofail,x-hivedenz.name=old 0 0\n", replaced);
 }
 
 test "formatting detects Hivedenz persistent sources without matching unmanaged mounts" {

@@ -1,6 +1,7 @@
 const std = @import("std");
 const c = @import("linux_libc");
 const xfs = @import("xfs.zig");
+const btrfs = @import("btrfs.zig");
 const linux = std.os.linux;
 
 pub const Capacity = struct {
@@ -21,6 +22,13 @@ pub const XfsGeometryResult = union(enum) {
     failed: xfs.GeometryError,
 };
 
+pub const BtrfsInfoResult = union(enum) {
+    available: btrfs.Info,
+    failed: btrfs.ProbeError,
+};
+
+const ProbeError = error{ mount_changed, access_denied, unsupported, io_failed };
+
 pub const Mount = struct {
     device: []const u8,
     mount_point: [:0]const u8,
@@ -28,6 +36,7 @@ pub const Mount = struct {
     capacity: CapacityResult,
     mount_id: ?u64 = null,
     xfs_geometry: ?XfsGeometryResult = null,
+    btrfs_info: ?BtrfsInfoResult = null,
 
     pub fn deinit(self: Mount, allocator: std.mem.Allocator) void {
         allocator.free(self.device);
@@ -67,7 +76,7 @@ fn readCapacity(mount_point: [:0]const u8) CapacityResult {
     } };
 }
 
-fn readXfsGeometry(path: [:0]const u8, mount_id: u64) xfs.GeometryError!xfs.Geometry {
+fn openVerifiedMount(path: [:0]const u8, mount_id: u64) ProbeError!linux.fd_t {
     const result = linux.openat(linux.AT.FDCWD, path, .{
         .ACCMODE = .RDONLY,
         .CLOEXEC = true,
@@ -81,7 +90,7 @@ fn readXfsGeometry(path: [:0]const u8, mount_id: u64) xfs.GeometryError!xfs.Geom
         else => return error.io_failed,
     }
     const fd: linux.fd_t = @intCast(result);
-    defer _ = linux.close(fd);
+    errdefer _ = linux.close(fd);
 
     var stat: linux.Statx = undefined;
     switch (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .MNT_ID = true }, &stat))) {
@@ -94,7 +103,19 @@ fn readXfsGeometry(path: [:0]const u8, mount_id: u64) xfs.GeometryError!xfs.Geom
     if (!stat.mask.MNT_ID) return error.unsupported;
     if (stat.mnt_id != mount_id) return error.mount_changed;
 
+    return fd;
+}
+
+fn readXfsGeometry(path: [:0]const u8, mount_id: u64) xfs.GeometryError!xfs.Geometry {
+    const fd = try openVerifiedMount(path, mount_id);
+    defer _ = linux.close(fd);
     return xfs.readGeometry(fd);
+}
+
+fn readBtrfsInfo(path: [:0]const u8, mount_id: u64) btrfs.ProbeError!btrfs.Info {
+    const fd = try openVerifiedMount(path, mount_id);
+    defer _ = linux.close(fd);
+    return btrfs.inspect(fd);
 }
 
 fn decodeMountField(token: []const u8) ![]const u8 {
@@ -183,8 +204,8 @@ fn parseMounts(
     return mounts.toOwnedSlice(allocator);
 }
 
-fn readMounts(allocator: std.mem.Allocator, io: std.Io, include_xfs_geometry: bool) ![]u8 {
-    const path = if (include_xfs_geometry) "/proc/self/mountinfo" else "/proc/self/mounts";
+fn readMounts(allocator: std.mem.Allocator, io: std.Io, with_mount_ids: bool) ![]u8 {
+    const path = if (with_mount_ids) "/proc/self/mountinfo" else "/proc/self/mounts";
     const file = try std.Io.Dir.openFileAbsolute(io, path, .{});
     defer file.close(io);
 
@@ -196,12 +217,13 @@ fn readMounts(allocator: std.mem.Allocator, io: std.Io, include_xfs_geometry: bo
 pub fn list(
     allocator: std.mem.Allocator,
     io: std.Io,
-    options: struct { include_xfs_geometry: bool = false },
+    options: struct { include_xfs_geometry: bool = false, include_btrfs_info: bool = false },
 ) !Listing {
-    const buffer = try readMounts(allocator, io, options.include_xfs_geometry);
+    const with_mount_ids = options.include_xfs_geometry or options.include_btrfs_info;
+    const buffer = try readMounts(allocator, io, with_mount_ids);
     defer allocator.free(buffer);
 
-    const items = if (options.include_xfs_geometry)
+    const items = if (with_mount_ids)
         try parseMounts(allocator, buffer, parseMountInfo)
     else
         try parseMounts(allocator, buffer, parseMount);
@@ -209,12 +231,17 @@ pub fn list(
     for (items) |*mount| {
         mount.capacity = readCapacity(mount.mount_point);
         if (mount.mount_id) |id| {
-            if (!std.mem.eql(u8, mount.fs_type, "xfs")) continue;
-            const geometry = readXfsGeometry(mount.mount_point, id) catch |err| {
-                mount.xfs_geometry = .{ .failed = err };
-                continue;
-            };
-            mount.xfs_geometry = .{ .available = geometry };
+            if (options.include_xfs_geometry and std.mem.eql(u8, mount.fs_type, "xfs")) {
+                mount.xfs_geometry = if (readXfsGeometry(mount.mount_point, id)) |geometry|
+                    .{ .available = geometry }
+                else |err|
+                    .{ .failed = err };
+            } else if (options.include_btrfs_info and std.mem.eql(u8, mount.fs_type, "btrfs")) {
+                mount.btrfs_info = if (readBtrfsInfo(mount.mount_point, id)) |info|
+                    .{ .available = info }
+                else |err|
+                    .{ .failed = err };
+            }
         }
     }
 

@@ -67,7 +67,7 @@ pub fn from(res: *httpz.Response, err: anyerror) void {
             res,
             409,
             "loop_mounted",
-            "Unmount the Hivedenz-managed filesystem before releasing its loop attachment.",
+            "Unmount the filesystem using this loop device before releasing its attachment.",
         ),
 
         error.LoopIdentityChanged, error.LoopConflict => send(
@@ -110,6 +110,20 @@ pub fn from(res: *httpz.Response, err: anyerror) void {
             501,
             "loop_unsupported",
             "The host kernel does not support the required loop ioctl.",
+        ),
+
+        error.UnsupportedBtrfsSource => send(
+            res,
+            422,
+            "unsupported_btrfs_source",
+            "The source is not a verified standalone Btrfs filesystem.",
+        ),
+
+        error.BtrfsTopologyUnavailable => send(
+            res,
+            503,
+            "btrfs_topology_unavailable",
+            "Cannot verify the Btrfs source or its active block-device membership.",
         ),
 
         error.FormatDisabled => send(

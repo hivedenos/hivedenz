@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <mntent.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -14,13 +15,40 @@
 struct hv_fstab_entry {
     char name[65], source[128], target[4096], type[65];
     int read_only;
+    uint64_t subvolume_id;
 };
 
-static int options(char *buf, size_t size, const struct hv_fstab_entry *e) {
+static int is_btrfs(const struct hv_fstab_entry *e) {
+    return strcmp(e->type, "btrfs") == 0;
+}
+
+static int options(char *buf, size_t size, const struct hv_fstab_entry *e, int legacy) {
+    const int btrfs = is_btrfs(e);
+    const char *replay = btrfs && e->read_only && !legacy ? ",norecovery" : "";
+    const char selector_prefix[] = ",subvolid=";
+    char selector[sizeof selector_prefix + 20] = "";
+    if (e->subvolume_id) {
+        if (!btrfs) return -EINVAL;
+        snprintf(selector, sizeof selector, "%s%" PRIu64, selector_prefix, e->subvolume_id);
+    }
     int n = snprintf(buf, size,
-        "%s,nodev,nosuid,noexec,relatime,nofail,x-hivedenz.name=%s",
-        e->read_only ? "ro" : "rw", e->name);
+        "%s,nodev,nosuid,noexec,relatime,nofail%s%s,x-hivedenz.name=%s",
+        e->read_only ? "ro" : "rw", replay, selector, e->name);
     return n >= 0 && (size_t)n < size ? 0 : -EINVAL;
+}
+
+static int parse_subvolume_id(const char *opts, uint64_t *id) {
+    const char prefix[] = ",subvolid=";
+    const char *option = strstr(opts, prefix);
+    if (!option) return 0;
+    const char *value = option + sizeof prefix - 1;
+    if (*value < '1' || *value > '9') return -EEXIST;
+    char *end;
+    errno = 0;
+    uintmax_t parsed = strtoumax(value, &end, 10);
+    if (errno || parsed > UINT64_MAX || *end != ',') return -EEXIST;
+    *id = (uint64_t)parsed;
+    return 0;
 }
 
 static int copy_attrs(int source, int target) {
@@ -171,14 +199,26 @@ static int scan_table(
             if (!rc) rc = copy_string(actual->target, sizeof actual->target, mnt->mnt_dir);
             if (!rc) rc = copy_string(actual->type, sizeof actual->type, mnt->mnt_type);
             if (rc) break;
+            const int btrfs = is_btrfs(actual);
+            if (btrfs) {
+                rc = parse_subvolume_id(mnt->mnt_opts, &actual->subvolume_id);
+                if (rc) break;
+            }
             char canonical[256];
-            rc = options(canonical, sizeof canonical, actual);
+            rc = options(canonical, sizeof canonical, actual, 0);
             if (rc) break;
+            if (strcmp(mnt->mnt_opts, canonical) && btrfs &&
+                actual->read_only && !actual->subvolume_id) {
+                /* Recognize the old default-subvolume line without rewriting it. */
+                rc = options(canonical, sizeof canonical, actual, 1);
+                if (rc) break;
+            }
             if (strcmp(mnt->mnt_opts, canonical) != 0 ||
                 (operation != HV_FSTAB_LOOKUP &&
                  (strcmp(actual->source, expected->source) ||
                   strcmp(actual->type, expected->type) ||
-                  actual->read_only != expected->read_only))) {
+                  actual->read_only != expected->read_only ||
+                  actual->subvolume_id != expected->subvolume_id))) {
                 rc = -EEXIST; break;
             }
             match->found = 1;
@@ -223,12 +263,12 @@ static int commit_table(
         if (image->length && image->bytes[image->length - 1] != '\n' &&
             fputc('\n', output) == EOF) { rc = -EIO; goto done; }
         char mount_options[256];
-        rc = options(mount_options, sizeof mount_options, entry);
+        rc = options(mount_options, sizeof mount_options, entry, 0);
         if (rc) goto done;
         struct mntent mnt = {
             .mnt_fsname = (char *)entry->source, .mnt_dir = (char *)entry->target,
             .mnt_type = (char *)entry->type, .mnt_opts = mount_options,
-            .mnt_freq = 0, .mnt_passno = strcmp(entry->type, "xfs") == 0 ? 0 : 2,
+            .mnt_freq = 0, .mnt_passno = is_btrfs(entry) || strcmp(entry->type, "xfs") == 0 ? 0 : 2,
         };
         if (addmntent(output, &mnt)) { rc = -EIO; goto done; }
     } else {

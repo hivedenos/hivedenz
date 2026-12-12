@@ -26,18 +26,42 @@ pub fn mount(
     target: [:0]const u8,
     fs_type: [:0]const u8,
     read_only: bool,
+    subvolume_id: ?u64,
 ) !void {
     var flags: u32 = linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC | linux.MS.RELATIME;
 
     if (read_only) flags |= linux.MS.RDONLY;
+    var buffer: ["norecovery,subvolid=".len + 20 + 1]u8 = undefined;
+    const data = if (std.mem.eql(u8, fs_type, "btrfs"))
+        btrfsOptions(&buffer, read_only, subvolume_id)
+    else
+        null;
 
     try check(linux.mount(
         source.ptr,
         target.ptr,
         fs_type.ptr,
         flags,
-        0,
+        if (data) |options| @intFromPtr(options.ptr) else 0,
     ));
+}
+
+fn btrfsOptions(buffer: []u8, read_only: bool, subvolume_id: ?u64) ?[:0]const u8 {
+    if (subvolume_id) |id| {
+        const prefix = if (read_only) "norecovery," else "";
+        return std.fmt.bufPrintSentinel(buffer, "{s}subvolid={d}", .{ prefix, id }, 0) catch unreachable;
+    }
+    return if (read_only) "norecovery" else null;
+}
+
+test "Btrfs mount options keep recovery and subvolume selection independent" {
+    var buffer: ["norecovery,subvolid=".len + 20 + 1]u8 = undefined;
+    try std.testing.expectEqualStrings("norecovery", btrfsOptions(&buffer, true, null).?);
+    try std.testing.expectEqualStrings("subvolid=5", btrfsOptions(&buffer, false, 5).?);
+    try std.testing.expectEqualStrings(
+        "norecovery,subvolid=18446744073709551615",
+        btrfsOptions(&buffer, true, std.math.maxInt(u64)).?,
+    );
 }
 
 pub fn unmount(target: [:0]const u8) !void {

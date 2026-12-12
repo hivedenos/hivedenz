@@ -142,7 +142,7 @@ paths:
       description: >
         Reports kernel filesystem types from /proc/filesystems, the daemon's
         separate mount allowlist, and its supported and enabled formatter targets.
-        Formatting is ext4-only, even if XFS is available for mounting.
+        Formatting is ext4-only, even if XFS or Btrfs is available for mounting.
         These lists do not establish that any particular device is eligible.
       responses:
         "200":
@@ -418,12 +418,18 @@ paths:
         Lists mounts visible in the daemon's mount namespace, including virtual
         filesystems. This is a non-atomic observation, not an ownership record
         or authorization to unmount. Capacity failures are reported per mount.
-        Opt in to XFS geometry for existing XFS mounts. A geometry failure
-        does not affect capacity reporting or remove the mount from the list.
+        Opt in to XFS geometry or Btrfs information for the corresponding mounts.
+        A probe failure does not affect capacity reporting or remove the item.
       parameters:
         - name: include_xfs_geometry
           in: query
           description: Include geometry fields only on items with fs_type xfs.
+          schema:
+            type: boolean
+            default: false
+        - name: include_btrfs_info
+          in: query
+          description: Include filesystem and containing subvolume information only on Btrfs items.
           schema:
             type: boolean
             default: false
@@ -487,6 +493,22 @@ paths:
                         xfs_geometry_error:
                           description: Present on opt-in XFS items; null on success.
                           enum: [null, mount_changed, access_denied, unsupported, io_failed]
+                        btrfs_info:
+                          type: [object, "null"]
+                          description: >
+                            Present on opt-in Btrfs items; null if the probe failed.
+                            Device count is reported by the kernel, not a count of healthy
+                            devices. Capacity is separate and is not exclusive to the subvolume.
+                          required: [uuid, device_count, sector_size_bytes, node_size_bytes, subvolume_id]
+                          properties:
+                            uuid: {type: string, format: uuid}
+                            device_count: {type: integer, minimum: 1}
+                            sector_size_bytes: {type: integer, minimum: 1}
+                            node_size_bytes: {type: integer, minimum: 1}
+                            subvolume_id: {type: integer, minimum: 1, maximum: 18446744073709551615}
+                        btrfs_info_error:
+                          description: Present on opt-in Btrfs items; null on success.
+                          enum: [null, mount_changed, access_denied, unsupported, io_failed]
         default:
           $ref: "#/components/responses/Error"
 
@@ -496,9 +518,12 @@ paths:
         Mounts a currently present whole block device or partition beneath the
         configured mount root. Uses nodev, nosuid, noexec and relatime. With persistent=true,
         adds a Hivedenz-owned fstab entry using /dev/<device_name>, with nofail
-        and fsck pass 0 for XFS or 2 otherwise. Existing entries are not rewritten.
-        XFS mounting requires the daemon allowlist and kernel support. A
-        read-only XFS mount can still replay the journal at mount time.
+        and fsck pass 0 for XFS and Btrfs or 2 otherwise. Existing entries are not rewritten.
+        XFS and Btrfs mounting require the daemon allowlist and kernel support.
+        A read-only XFS mount can still replay its journal. New read-only Btrfs
+        mounts use norecovery and do not replay the tree log; pending changes may
+        not be visible. The daemon mounts only verified standalone Btrfs filesystems,
+        not multi-device, degraded, or active Btrfs sources.
         Device names can change across boots; UUID discovery and automatic
         migration of existing entries are not performed.
         A retained, matching persistent mount directory can be reused if empty.
@@ -527,6 +552,11 @@ paths:
                 persistent:
                   type: boolean
                   default: false
+                subvolume_id:
+                  type: integer
+                  minimum: 1
+                  maximum: 18446744073709551615
+                  description: Btrfs only. Omit for the on-disk default; use 5 for the top level.
       responses:
         "201":
           description: Mount completed and ownership recorded.

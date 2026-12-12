@@ -4,6 +4,7 @@ const types = @import("types.zig");
 const Config = @import("../../config.zig").Config;
 const fstab = @import("../../platform/linux/storage/fstab.zig");
 const loop = @import("../../platform/linux/storage/loop.zig");
+const btrfs = @import("../../platform/linux/storage/btrfs.zig");
 const drives = @import("../../platform/linux/storage/drives.zig");
 const format_jobs = @import("format_jobs.zig");
 const partition_edits = @import("partition_edits.zig");
@@ -60,7 +61,84 @@ const LoopRecord = struct {
 const OwnedMount = struct {
     mount_id: ?u64 = null,
     loop_id: ?LoopId = null,
+    btrfs_source: ?linux.fd_t = null,
+
+    fn closeSource(self: OwnedMount) void {
+        if (self.btrfs_source) |fd| _ = linux.close(fd);
+    }
 };
+
+const MountDevice = struct {
+    device: btrfs.Device,
+    parent_name: ?[]const u8 = null,
+    parent: ?btrfs.Device = null,
+};
+
+const BtrfsUse = struct {
+    io: std.Io,
+    device: btrfs.Device,
+    parent: ?btrfs.Device = null,
+    children_of: ?[]const u8 = null,
+    uuid: ?[]const u8 = null,
+    found: bool = false,
+
+    fn contains(self: *BtrfsUse) !bool {
+        const members = btrfs.readMembers(self.io, null, self, visit) catch
+            return error.BtrfsTopologyUnavailable;
+        if (members == 0) {
+            // An empty kernel device inventory cannot explain a visible Btrfs mount.
+            const file = std.Io.Dir.openFileAbsolute(self.io, "/proc/self/mountinfo", .{}) catch
+                return error.BtrfsTopologyUnavailable;
+            defer file.close(self.io);
+            var buffer: [8192]u8 = undefined;
+            var reader = file.readerStreaming(self.io, &buffer);
+            while (reader.interface.takeDelimiter('\n') catch return error.BtrfsTopologyUnavailable) |line| {
+                const end = std.mem.indexOf(u8, line, " - ") orelse return error.BtrfsTopologyUnavailable;
+                if (std.mem.startsWith(u8, line[end + 3 ..], "btrfs "))
+                    return error.BtrfsTopologyUnavailable;
+            }
+        }
+        return self.found;
+    }
+
+    fn visit(self: *BtrfsUse, uuid: []const u8, member: btrfs.Device) !void {
+        if (self.found) return;
+        if (std.meta.eql(member, self.device) or
+            (self.parent != null and std.meta.eql(member, self.parent.?)) or
+            (self.uuid != null and std.mem.eql(u8, uuid, self.uuid.?)))
+        {
+            self.found = true;
+            return;
+        }
+        const parent_name = self.children_of orelse return;
+        var path: ["/sys/dev/block/".len + 21]u8 = undefined;
+        const name = try std.fmt.bufPrint(&path, "/sys/dev/block/{d}:{d}", .{ member.major, member.minor });
+        const dir = try std.Io.Dir.openDirAbsolute(self.io, name, .{});
+        defer dir.close(self.io);
+        var parent_buffer: [linux.PATH_MAX]u8 = undefined;
+        if (try drives.partitionLink(self.io, dir, &parent_buffer)) |link| {
+            self.found = std.mem.eql(u8, link.parent_name, parent_name);
+        }
+    }
+};
+
+fn blockIdentity(fd: linux.fd_t) !btrfs.Device {
+    var stat: linux.Statx = undefined;
+    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &stat)) != .SUCCESS or
+        !stat.mask.TYPE or stat.mode & linux.S.IFMT != linux.S.IFBLK)
+        return error.NotBlockDevice;
+    return .{ .major = stat.rdev_major, .minor = stat.rdev_minor };
+}
+
+fn readBlockIdentity(dir: std.Io.Dir, io: std.Io) !btrfs.Device {
+    var buffer: [64]u8 = undefined;
+    const value = std.mem.trim(u8, try dir.readFile(io, "dev", &buffer), " \t\r\n");
+    const colon = std.mem.indexOfScalar(u8, value, ':') orelse return error.IoFailure;
+    return .{
+        .major = try std.fmt.parseUnsigned(u32, value[0..colon], 10),
+        .minor = try std.fmt.parseUnsigned(u32, value[colon + 1 ..], 10),
+    };
+}
 
 pub const Service = struct {
     allocator: std.mem.Allocator,
@@ -112,6 +190,8 @@ pub const Service = struct {
             self.allocator.free(key.*);
         }
 
+        var owned = self.owned.valueIterator();
+        while (owned.next()) |record| record.closeSource();
         self.owned.deinit(self.allocator);
 
         var records = self.loops.valueIterator();
@@ -241,6 +321,13 @@ pub const Service = struct {
 
         const record = self.loops.get(id) orelse return error.FileNotFound;
         try self.checkLoopMounts(id);
+        var name: [loop.name_max]u8 = undefined;
+        var btrfs_use: BtrfsUse = .{
+            .io = self.io,
+            .device = try blockIdentity(record.attachment.fd),
+            .children_of = loop.name(record.attachment.index, &name),
+        };
+        if (try btrfs_use.contains()) return error.LoopMounted;
         try record.attachment.release();
         _ = self.loops.remove(id);
         self.allocator.free(record.image);
@@ -283,6 +370,10 @@ pub const Service = struct {
         try types.validateName(options.name);
         try types.validateName(options.fs_type);
         try types.validateName(options.device_name);
+        const is_btrfs = std.mem.eql(u8, options.fs_type, "btrfs");
+        if (options.subvolume_id) |id| {
+            if (!is_btrfs or id == 0) return error.InvalidRequest;
+        }
 
         var permitted = false;
         for (self.allowed_filesystems) |fs| {
@@ -317,11 +408,51 @@ pub const Service = struct {
         );
 
         var parent_buffer: [linux.PATH_MAX]u8 = undefined;
-        const parent = try self.validateDevice(options, source, &parent_buffer);
+        const selected = try self.validateDevice(options, source, &parent_buffer);
         if (self.formatter) |formatter| {
-            if (formatter.overlapsMount(options.device_name, parent)) return error.FormatTargetBusy;
+            if (formatter.overlapsMount(options.device_name, selected.parent_name)) return error.FormatTargetBusy;
         }
-        const loop_id = try self.loopForDevice(parent orelse options.device_name);
+        const loop_id = try self.loopForDevice(selected.parent_name orelse options.device_name);
+        var btrfs_source: ?linux.fd_t = null;
+        defer if (btrfs_source) |fd| {
+            _ = linux.close(fd);
+        };
+        var pinned_path: [64]u8 = undefined;
+        var uuid: [36]u8 = undefined;
+        var btrfs_use: BtrfsUse = .{
+            .io = self.io,
+            .device = selected.device,
+            .parent = selected.parent,
+            .children_of = if (selected.parent == null) options.device_name else null,
+        };
+        if (try btrfs_use.contains()) return error.Conflict;
+        const mount_source = if (is_btrfs) src: {
+            const result = linux.openat(linux.AT.FDCWD, source, .{
+                .CLOEXEC = true,
+                .NONBLOCK = true,
+                .NOFOLLOW = true,
+            }, 0);
+            switch (linux.errno(result)) {
+                .SUCCESS => {},
+                .NOENT, .NXIO, .NODEV => return error.DeviceNotFound,
+                .ACCES, .PERM => return error.AccessDenied,
+                .LOOP => return error.NotBlockDevice,
+                else => return error.IoFailure,
+            }
+            const fd: linux.fd_t = @intCast(result);
+            btrfs_source = fd;
+            if (!std.meta.eql(selected.device, try blockIdentity(fd))) return error.Conflict;
+            uuid = try btrfs.standaloneUuid(fd);
+            btrfs_use.uuid = &uuid;
+            if (try btrfs_use.contains()) return error.Conflict;
+            // Keep the source name resolvable for the lifetime of this owned mount.
+            break :src try std.fmt.bufPrintSentinel(
+                &pinned_path,
+                "/proc/{d}/fd/{d}",
+                .{ linux.getpid(), fd },
+                0,
+            );
+        } else source;
         const existing = try fstab.system.find(options.name, target);
         const already_persistent = existing != null;
         const is_persistent = already_persistent or options.persistent;
@@ -332,10 +463,11 @@ pub const Service = struct {
             .target = target,
             .fs_type = options.fs_type,
             .read_only = options.read_only,
+            .subvolume_id = options.subvolume_id,
         }) else null;
         if (existing) |*entry| {
             const desired = &requested.?;
-            if (entry.read_only != desired.read_only or
+            if (entry.read_only != desired.read_only or entry.subvolume_id != desired.subvolume_id or
                 !std.mem.eql(u8, fstab.text(&entry.source), fstab.text(&desired.source)) or
                 !std.mem.eql(u8, fstab.text(&entry.fs_type), fstab.text(&desired.fs_type)))
                 return error.Conflict;
@@ -364,10 +496,11 @@ pub const Service = struct {
         };
 
         mounts.mount(
-            source,
+            mount_source,
             target,
             fs_type,
             options.read_only,
+            options.subvolume_id,
         ) catch |err| {
             if (created_directory) {
                 std.Io.Dir.deleteDirAbsolute(self.io, target) catch |cleanup_error| {
@@ -377,7 +510,8 @@ pub const Service = struct {
 
             return err;
         };
-        self.owned.putAssumeCapacity(key, .{ .loop_id = loop_id });
+        self.owned.putAssumeCapacity(key, .{ .loop_id = loop_id, .btrfs_source = btrfs_source });
+        btrfs_source = null;
         registered = true;
 
         const stat = try mounts.inspect(target);
@@ -461,6 +595,7 @@ pub const Service = struct {
 
     fn forget(self: *Service, name: []const u8) void {
         if (self.owned.fetchRemove(name)) |entry| {
+            entry.value.closeSource();
             self.allocator.free(entry.key);
         }
     }
@@ -470,7 +605,7 @@ pub const Service = struct {
         options: types.MountOptions,
         source: [:0]const u8,
         parent_buffer: []u8,
-    ) !?[]const u8 {
+    ) !MountDevice {
         const prefix = "/sys/class/block/";
         var sys_path_buffer: [prefix.len + 64]u8 = undefined;
         const sys_path = try std.fmt.bufPrint(&sys_path_buffer, prefix ++ "{s}", .{options.device_name});
@@ -481,33 +616,16 @@ pub const Service = struct {
         );
         defer dir.close(self.io);
 
-        var buffer: [64]u8 = undefined;
-        const device_text = std.mem.trim(
-            u8,
-            try dir.readFile(self.io, "dev", &buffer),
-            " \t\r\n",
-        );
-
-        var numbers = std.mem.splitScalar(u8, device_text, ':');
-        const major = try std.fmt.parseInt(
-            u32,
-            numbers.next() orelse return error.IoFailure,
-            10,
-        );
-        const minor = try std.fmt.parseInt(
-            u32,
-            numbers.next() orelse return error.IoFailure,
-            10,
-        );
-
+        const device = try readBlockIdentity(dir, self.io);
         const stat = try mounts.inspect(source);
         if ((stat.mode & linux.S.IFMT) != linux.S.IFBLK or
-            stat.rdev_major != major or
-            stat.rdev_minor != minor)
+            stat.rdev_major != device.major or
+            stat.rdev_minor != device.minor)
         {
             return error.NotBlockDevice;
         }
 
+        var buffer: [64]u8 = undefined;
         const ro = std.mem.trim(
             u8,
             try dir.readFile(self.io, "ro", &buffer),
@@ -517,12 +635,19 @@ pub const Service = struct {
             return error.ReadOnly;
         }
 
-        if (try self.deviceMounted(major, minor)) {
+        if (try self.deviceMounted(device.major, device.minor)) {
             return error.Conflict;
         }
 
-        const partition = try drives.partitionLink(self.io, dir, parent_buffer) orelse return null;
-        return partition.parent_name;
+        const partition = try drives.partitionLink(self.io, dir, parent_buffer) orelse
+            return .{ .device = device };
+        const parent = try dir.openDir(self.io, "..", .{});
+        defer parent.close(self.io);
+        return .{
+            .device = device,
+            .parent_name = partition.parent_name,
+            .parent = try readBlockIdentity(parent, self.io),
+        };
     }
 
     fn deviceMounted(

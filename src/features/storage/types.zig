@@ -18,6 +18,7 @@ pub const MountOptions = struct {
     fs_type: []const u8,
     read_only: bool = true,
     persistent: bool = false,
+    subvolume_id: ?u64 = null,
 };
 
 pub fn validateName(name: []const u8) !void {

@@ -44,6 +44,14 @@ pub fn build(b: *std.Build) void {
         xfs_native.addSystemIncludePath(.{ .cwd_relative = path });
     }
 
+    const btrfs_native = b.addTranslateC(.{
+        .root_source_file = b.path("src/platform/linux/bindings/btrfs_native.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    btrfs_native.linkSystemLibrary("btrfsutil", .{ .use_pkg_config = .yes });
+
     const exe = b.addExecutable(.{
         .name = "hivedenz",
         .root_module = b.createModule(.{
@@ -71,6 +79,10 @@ pub fn build(b: *std.Build) void {
                 .{
                     .name = "xfs_native",
                     .module = xfs_native.createModule(),
+                },
+                .{
+                    .name = "btrfs_native",
+                    .module = btrfs_native.createModule(),
                 },
             },
         }),
