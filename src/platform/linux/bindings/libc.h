@@ -4,4 +4,6 @@
 #include <stdlib.h>
 #include <errno.h>
 #include <sys/statvfs.h>
+#include <sys/xattr.h>
 #include <linux/loop.h>
+#include <linux/openat2.h>

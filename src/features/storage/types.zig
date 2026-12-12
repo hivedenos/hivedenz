@@ -1,4 +1,56 @@
 const std = @import("std");
+const mergerfs = @import("../../platform/linux/storage/mergerfs.zig");
+
+pub const mergerfs_branch_limit = 16;
+pub const mergerfs_path_limit = 240;
+
+pub const MergerfsBranch = struct {
+    id: []const u8,
+    mode: mergerfs.Mode = .RW,
+};
+
+pub const MergerfsMountOptions = struct {
+    name: []const u8,
+    branches: []const MergerfsBranch,
+    create_policy: ?[]const u8 = null,
+    read_only: bool = true,
+    persistent: bool = false,
+};
+
+pub const MergerfsUpdate = union(enum) {
+    branches: []const MergerfsBranch,
+    create_policy: []const u8,
+};
+
+pub fn pathWithin(path: []const u8, parent: []const u8) bool {
+    if (std.mem.eql(u8, path, parent)) return true;
+    if (std.mem.eql(u8, parent, "/")) return std.fs.path.isAbsolute(path);
+    return path.len > parent.len and path[parent.len] == '/' and
+        std.mem.startsWith(u8, path, parent);
+}
+
+pub fn validateMergerfsPath(path: []const u8) !void {
+    if (path.len < 2 or path.len > mergerfs_path_limit or path[0] != '/')
+        return error.InvalidConfiguration;
+    var parts = std.mem.splitScalar(u8, path[1..], '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, ".."))
+            return error.InvalidConfiguration;
+        for (part) |byte| {
+            if (!std.ascii.isAlphanumeric(byte) and byte != '.' and byte != '_' and byte != '-')
+                return error.InvalidConfiguration;
+        }
+    }
+}
+
+test "mergerfs managed branch paths cannot encode globs or branch directives" {
+    for ([_][]const u8{ "/", "/srv//a", "/srv/../a", "/srv/./a", "/a/", "/a:b", "/a=RO", "/a*", "/a,b", "/a b" }) |path| {
+        try std.testing.expectError(error.InvalidConfiguration, validateMergerfsPath(path));
+    }
+    try validateMergerfsPath("/srv/disk-01/media_files");
+    try std.testing.expect(pathWithin("/srv/pool/a", "/srv/pool"));
+    try std.testing.expect(!pathWithin("/srv/poolish", "/srv/pool"));
+}
 
 pub const FormatId = [32]u8;
 

@@ -1,7 +1,9 @@
 #define _GNU_SOURCE
+#include <blkid/blkid.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <linux/major.h>
 #include <mntent.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -9,17 +11,86 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
+static const char dependency_prefix[] = ",x-systemd.requires-mounts-for=";
+static const char policy_prefix[] = ",category.create=";
+static const char owner_prefix[] = "x-hivedenz.name=";
+
+/* These bounds and the struct layout match fstab.zig. */
+enum { MAX_BRANCHES = 16, MAX_BRANCH_PATH = 240 };
 struct hv_fstab_entry {
-    char name[65], source[128], target[4096], type[65];
+    char name[65], source[MAX_BRANCHES * (MAX_BRANCH_PATH + 4)], target[4096], type[65];
     int read_only;
     uint64_t subvolume_id;
+    char create_policy[32];
+    char dependencies[MAX_BRANCHES * (sizeof dependency_prefix - 1 + MAX_BRANCH_PATH) + 1];
 };
+
+enum { OPTIONS_CAPACITY = 256 + sizeof(((struct hv_fstab_entry *)0)->dependencies) };
+
+static int is_mergerfs(const struct hv_fstab_entry *e) {
+    return strcmp(e->type, "mergerfs") == 0;
+}
 
 static int is_btrfs(const struct hv_fstab_entry *e) {
     return strcmp(e->type, "btrfs") == 0;
+}
+
+int hv_fstab_entry_equivalent(const struct hv_fstab_entry *a, const struct hv_fstab_entry *b) {
+    return a->read_only == b->read_only && a->subvolume_id == b->subvolume_id &&
+        strcmp(a->name, b->name) == 0 && strcmp(a->target, b->target) == 0 &&
+        strcmp(a->source, b->source) == 0 && strcmp(a->type, b->type) == 0 &&
+        strcmp(a->create_policy, b->create_policy) == 0 &&
+        strcmp(a->dependencies, b->dependencies) == 0;
+}
+
+/* Source and dependency paths must survive both mergerfs and systemd parsing literally. */
+static int literal_path(const char *path, size_t length) {
+    const char alphabet[] =
+        "/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-";
+    if (length < 2 || length > MAX_BRANCH_PATH || *path != '/') return 0;
+    if (strspn(path, alphabet) < length) return 0;
+    const char *end = path + length;
+    for (const char *component = path + 1;;) {
+        const char *slash = memchr(component, '/', (size_t)(end - component));
+        const size_t size = (size_t)((slash ? slash : end) - component);
+        if (!size || (size == 1 && *component == '.') ||
+            (size == 2 && component[0] == '.' && component[1] == '.')) return 0;
+        if (!slash) return 1;
+        component = slash + 1;
+    }
+}
+
+int hv_fstab_mergerfs_entry_valid(const struct hv_fstab_entry *e) {
+    if (e->subvolume_id) return 0;
+    if (e->create_policy[strspn(e->create_policy, "abcdefghijklmnopqrstuvwxyz0123456789")])
+        return 0;
+    unsigned count = 0;
+    for (const char *branch = e->source, *next = NULL;; branch = next + 1) {
+        if (!*branch || ++count > MAX_BRANCHES) return 0;
+        const char *mode = strchr(branch, '=');
+        next = strchr(branch, ':');
+        if (!mode || (next && mode > next) || !literal_path(branch, (size_t)(mode - branch)))
+            return 0;
+        const char *end = next ? next : branch + strlen(branch);
+        if (end - mode != 3 ||
+            (memcmp(mode, "=RW", 3) && memcmp(mode, "=RO", 3) && memcmp(mode, "=NC", 3)))
+            return 0;
+        if (!next) break;
+    }
+    count = 0;
+    for (const char *dep = e->dependencies; *dep;) {
+        if (++count > MAX_BRANCHES || strncmp(dep, dependency_prefix, sizeof dependency_prefix - 1))
+            return 0;
+        const char *path = dep + sizeof dependency_prefix - 1;
+        const char *next = strchr(path, ',');
+        dep = next ? next : path + strlen(path);
+        if (!literal_path(path, (size_t)(dep - path))) return 0;
+    }
+    return 1;
 }
 
 static int options(char *buf, size_t size, const struct hv_fstab_entry *e, int legacy) {
@@ -32,8 +103,10 @@ static int options(char *buf, size_t size, const struct hv_fstab_entry *e, int l
         snprintf(selector, sizeof selector, "%s%" PRIu64, selector_prefix, e->subvolume_id);
     }
     int n = snprintf(buf, size,
-        "%s,nodev,nosuid,noexec,relatime,nofail%s%s,x-hivedenz.name=%s",
-        e->read_only ? "ro" : "rw", replay, selector, e->name);
+        "%s,nodev,nosuid,noexec%s,nofail%s%s%s%s%s,%s%s",
+        e->read_only ? "ro" : "rw", is_mergerfs(e) ? "" : ",relatime",
+        replay, selector, e->create_policy[0] ? policy_prefix : "",
+        e->create_policy, e->dependencies, owner_prefix, e->name);
     return n >= 0 && (size_t)n < size ? 0 : -EINVAL;
 }
 
@@ -94,11 +167,88 @@ static int copy_string(char *dst, size_t size, const char *src) {
     return 0;
 }
 
+static int parse_mergerfs_options(const char *opts, struct hv_fstab_entry *e) {
+    const char *policy = strstr(opts, policy_prefix);
+    if (policy) {
+        policy += sizeof policy_prefix - 1;
+        const size_t length = strcspn(policy, ",");
+        if (!length || length >= sizeof e->create_policy) return -EEXIST;
+        memcpy(e->create_policy, policy, length);
+    }
+    const char *dependencies = strstr(opts, dependency_prefix);
+    if (dependencies) {
+        const char *owner = strstr(dependencies, ",x-hivedenz.name=");
+        if (!owner || (size_t)(owner - dependencies) >= sizeof e->dependencies) return -EEXIST;
+        memcpy(e->dependencies, dependencies, (size_t)(owner - dependencies));
+    }
+    return hv_fstab_mergerfs_entry_valid(e) ? 0 : -EEXIST;
+}
+
+static int is_managed(const char *opts) {
+    for (const char *option = opts; option;) {
+        if (strncmp(option, owner_prefix, sizeof owner_prefix - 1) == 0) return 1;
+        option = strchr(option, ',');
+        if (option) ++option;
+    }
+    return 0;
+}
+
+/* Do not interpret arbitrary fstab source strings as paths or blkid specifications. */
+static int device_path(const char *path) {
+    if (strncmp(path, "/dev/", 5) != 0) return 0;
+    for (const char *component = path + 5;;) {
+        const size_t length = strcspn(component, "/");
+        if (!length || (length == 1 && *component == '.') ||
+            (length == 2 && component[0] == '.' && component[1] == '.')) return 0;
+        if (!component[length]) return 1;
+        component += length + 1;
+    }
+}
+
+static int stable_spec(const char *source) {
+    return strncmp(source, "UUID=", 5) == 0 || strncmp(source, "LABEL=", 6) == 0 ||
+        strncmp(source, "PARTUUID=", 9) == 0 || strncmp(source, "PARTLABEL=", 10) == 0;
+}
+
+static int block_source(const char *path, dev_t *device) {
+    struct stat status;
+    if (!device_path(path) || stat(path, &status) != 0 || !S_ISBLK(status.st_mode) ||
+        major(status.st_rdev) == LOOP_MAJOR) return 0;
+    *device = status.st_rdev;
+    return 1;
+}
+
+static int boot_mount_matches(struct mntent *mnt, const struct hv_fstab_entry *expected) {
+    const char *source = expected->source;
+    if (strcmp(mnt->mnt_type, expected->type) != 0 || strcmp(mnt->mnt_type, "auto") == 0 ||
+        is_managed(mnt->mnt_opts) || strcmp(mnt->mnt_type, "swap") == 0 ||
+        strcmp(mnt->mnt_type, "none") == 0 || strcmp(mnt->mnt_type, "mergerfs") == 0 ||
+        strcmp(mnt->mnt_type, "fuse.mergerfs") == 0 || hasmntopt(mnt, "noauto") ||
+        hasmntopt(mnt, "bind") || hasmntopt(mnt, "rbind") || hasmntopt(mnt, "move") ||
+        hasmntopt(mnt, "loop") || hasmntopt(mnt, "offset") || hasmntopt(mnt, "sizelimit") ||
+        hasmntopt(mnt, "x-mount.subdir") || hasmntopt(mnt, "x-systemd.automount")) return 0;
+    dev_t live_device;
+    if (!block_source(source, &live_device)) return 0;
+    if (strcmp(source, mnt->mnt_fsname) == 0) return 1;
+    if (device_path(mnt->mnt_fsname)) {
+        dev_t boot_device;
+        return block_source(mnt->mnt_fsname, &boot_device) && boot_device == live_device;
+    }
+    if (!stable_spec(mnt->mnt_fsname)) return 0;
+    char *resolved = blkid_evaluate_spec(mnt->mnt_fsname, NULL);
+    if (!resolved) return 0;
+    dev_t boot_device;
+    const int matches = block_source(resolved, &boot_device) && boot_device == live_device;
+    free(resolved);
+    return matches;
+}
+
 enum hv_fstab_operation {
     HV_FSTAB_LOOKUP,
     HV_FSTAB_ADD,
     HV_FSTAB_REMOVE,
     HV_FSTAB_HAS_SOURCE,
+    HV_FSTAB_HAS_BOOT_MOUNT,
 };
 
 struct file_image {
@@ -137,9 +287,9 @@ static int scan_table(
     if (!parser) return -errno;
     char *buffer = NULL;
     size_t capacity = 0;
-    int rc = 0;
+    int rc = 0, boot_target_seen = 0;
     char owner[96];
-    snprintf(owner, sizeof owner, "x-hivedenz.name=%s", expected->name);
+    snprintf(owner, sizeof owner, "%s%s", owner_prefix, expected->name);
     const size_t owner_length = strlen(owner);
 
     for (size_t begin = 0; begin < image->length;) {
@@ -169,27 +319,31 @@ static int scan_table(
             rc = -EINVAL; break;
         }
         if (operation == HV_FSTAB_HAS_SOURCE) {
-            if (strcmp(mnt->mnt_fsname, expected->source) == 0) {
-                const char prefix[] = "x-hivedenz.name=";
-                const char *opt = mnt->mnt_opts;
-                while (opt) {
-                    if (strncmp(opt, prefix, sizeof prefix - 1) == 0) {
-                        rc = copy_string(match->entry.source, sizeof match->entry.source,
-                                         mnt->mnt_fsname);
-                        if (!rc) match->found = 1;
-                        break;
-                    }
-                    opt = strchr(opt, ',');
-                    if (opt) ++opt;
-                }
-                if (rc || match->found) break;
+            if (strcmp(mnt->mnt_fsname, expected->source) == 0 &&
+                strcmp(mnt->mnt_type, "mergerfs") != 0 &&
+                strcmp(mnt->mnt_type, "fuse.mergerfs") != 0 && is_managed(mnt->mnt_opts)) {
+                rc = copy_string(match->entry.source, sizeof match->entry.source, mnt->mnt_fsname);
+                if (!rc) match->found = 1;
+                break;
+            }
+            begin = end;
+            continue;
+        }
+        int target = strcmp(mnt->mnt_dir, expected->target) == 0;
+        if (operation == HV_FSTAB_HAS_BOOT_MOUNT) {
+            if (target) {
+                match->found = !boot_target_seen && boot_mount_matches(mnt, expected);
+                boot_target_seen = 1;
+                if (match->found)
+                    rc = copy_string(match->entry.source, sizeof match->entry.source,
+                                     expected->source);
+                if (rc) break;
             }
             begin = end;
             continue;
         }
         char *tag = hasmntopt(mnt, owner);
         int owned = tag && (!tag[owner_length] || tag[owner_length] == ',');
-        int target = strcmp(mnt->mnt_dir, expected->target) == 0;
         if (owned || target) {
             if (!owned || !target || match->found) { rc = -EEXIST; break; }
             struct hv_fstab_entry *actual = &match->entry;
@@ -204,7 +358,12 @@ static int scan_table(
                 rc = parse_subvolume_id(mnt->mnt_opts, &actual->subvolume_id);
                 if (rc) break;
             }
-            char canonical[256];
+            if (is_mergerfs(actual)) {
+                if (mnt->mnt_freq || mnt->mnt_passno) { rc = -EEXIST; break; }
+                rc = parse_mergerfs_options(mnt->mnt_opts, actual);
+                if (rc) break;
+            }
+            char canonical[OPTIONS_CAPACITY];
             rc = options(canonical, sizeof canonical, actual, 0);
             if (rc) break;
             if (strcmp(mnt->mnt_opts, canonical) && btrfs &&
@@ -214,11 +373,7 @@ static int scan_table(
                 if (rc) break;
             }
             if (strcmp(mnt->mnt_opts, canonical) != 0 ||
-                (operation != HV_FSTAB_LOOKUP &&
-                 (strcmp(actual->source, expected->source) ||
-                  strcmp(actual->type, expected->type) ||
-                  actual->read_only != expected->read_only ||
-                  actual->subvolume_id != expected->subvolume_id))) {
+                (operation != HV_FSTAB_LOOKUP && !hv_fstab_entry_equivalent(actual, expected))) {
                 rc = -EEXIST; break;
             }
             match->found = 1;
@@ -262,13 +417,15 @@ static int commit_table(
     if (operation == HV_FSTAB_ADD) {
         if (image->length && image->bytes[image->length - 1] != '\n' &&
             fputc('\n', output) == EOF) { rc = -EIO; goto done; }
-        char mount_options[256];
+        char mount_options[OPTIONS_CAPACITY];
         rc = options(mount_options, sizeof mount_options, entry, 0);
         if (rc) goto done;
         struct mntent mnt = {
             .mnt_fsname = (char *)entry->source, .mnt_dir = (char *)entry->target,
             .mnt_type = (char *)entry->type, .mnt_opts = mount_options,
-            .mnt_freq = 0, .mnt_passno = is_btrfs(entry) || strcmp(entry->type, "xfs") == 0 ? 0 : 2,
+            .mnt_freq = 0,
+            .mnt_passno = is_btrfs(entry) || is_mergerfs(entry) ||
+                strcmp(entry->type, "xfs") == 0 ? 0 : 2,
         };
         if (addmntent(output, &mnt)) { rc = -EIO; goto done; }
     } else {
@@ -309,9 +466,17 @@ int hv_fstab_edit(
     const struct hv_fstab_entry *expected,
     struct hv_fstab_entry *result
 ) {
-    const int query = operation == HV_FSTAB_LOOKUP || operation == HV_FSTAB_HAS_SOURCE;
-    if (operation < HV_FSTAB_LOOKUP || operation > HV_FSTAB_HAS_SOURCE ||
+    const int query = operation == HV_FSTAB_LOOKUP || operation == HV_FSTAB_HAS_SOURCE ||
+        operation == HV_FSTAB_HAS_BOOT_MOUNT;
+    if (operation < HV_FSTAB_LOOKUP || operation > HV_FSTAB_HAS_BOOT_MOUNT ||
         path[0] != '/' || strlen(path) > 4000 || (query && !result)) return -EINVAL;
+    if (!query) {
+        if (is_mergerfs(expected)) {
+            if (!hv_fstab_mergerfs_entry_valid(expected)) return -EINVAL;
+        } else if (expected->create_policy[0] || expected->dependencies[0]) {
+            return -EINVAL;
+        }
+    }
     if (result) result->source[0] = 0;
     char lock_path[4096];
     snprintf(lock_path, sizeof lock_path, "%s.hivedenz.lock", path);

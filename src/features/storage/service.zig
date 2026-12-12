@@ -1,13 +1,17 @@
 const std = @import("std");
 const mounts = @import("../../platform/linux/mounts.zig");
 const types = @import("types.zig");
-const Config = @import("../../config.zig").Config;
+const config_types = @import("../../config.zig");
+const Config = config_types.Config;
 const fstab = @import("../../platform/linux/storage/fstab.zig");
 const loop = @import("../../platform/linux/storage/loop.zig");
 const btrfs = @import("../../platform/linux/storage/btrfs.zig");
 const drives = @import("../../platform/linux/storage/drives.zig");
 const format_jobs = @import("format_jobs.zig");
 const partition_edits = @import("partition_edits.zig");
+const mergerfs = @import("../../platform/linux/storage/mergerfs.zig");
+const mergerfs_host = @import("../../platform/linux/storage/mergerfs_host.zig");
+const mount_inventory = @import("../../platform/linux/storage/mounts.zig");
 
 const linux = std.os.linux;
 
@@ -20,6 +24,140 @@ pub const MountResult = struct {
     fs_type: []const u8,
     read_only: bool,
     persistent: bool,
+};
+
+pub const MergerfsMountResult = struct {
+    name: []const u8,
+    mount_path: []const u8,
+    fs_type: []const u8 = "mergerfs",
+    read_only: bool,
+    persistent: bool,
+    mergerfs_info: mergerfs.Info,
+};
+
+const MergerfsCapabilities = struct {
+    allowed: bool,
+    configured: bool,
+    helper_available: bool,
+    fuse_available: bool,
+};
+
+const BranchSet = struct {
+    const Entry = struct {
+        path: [:0]const u8,
+        mode: mergerfs.Mode,
+        pin: mergerfs_host.PinnedPath,
+    };
+
+    entries: [types.mergerfs_branch_limit]Entry = undefined,
+    count: usize = 0,
+
+    fn items(self: *const BranchSet) []const Entry {
+        return self.entries[0..self.count];
+    }
+
+    fn close(self: *const BranchSet) void {
+        for (self.items()) |branch| branch.pin.close();
+    }
+
+    fn dependsOn(self: *const BranchSet, target: []const u8, id: ?u64) bool {
+        for (self.items()) |branch| {
+            if (types.pathWithin(branch.path, target) or
+                (id != null and branch.pin.stat.mnt_id == id.?)) return true;
+        }
+        return false;
+    }
+
+    fn matches(self: *const BranchSet, info: mergerfs.Info) bool {
+        if (info.branches.len != self.count) return false;
+        for (self.items(), info.branches) |wanted, actual| {
+            if (!std.mem.eql(u8, wanted.path, actual.path) or wanted.mode != actual.mode or
+                actual.min_free_space != null) return false;
+        }
+        return true;
+    }
+
+    fn render(self: *const BranchSet, buffer: []u8) ![]const u8 {
+        var writer: std.Io.Writer = .fixed(buffer);
+        for (self.items(), 0..) |branch, index| {
+            if (index != 0) try writer.writeByte(':');
+            try writer.print("{s}={s}", .{ branch.path, @tagName(branch.mode) });
+        }
+        return writer.buffered();
+    }
+
+    fn usesLoop(
+        self: *const BranchSet,
+        io: std.Io,
+        device: btrfs.Device,
+        loop_name: []const u8,
+    ) !bool {
+        for (self.items()) |branch| {
+            const stat = branch.pin.stat;
+            if (stat.dev_major == 0) continue;
+            if (device.major == stat.dev_major and device.minor == stat.dev_minor) return true;
+            var path_buffer: ["/sys/dev/block/".len + 21]u8 = undefined;
+            const path = try std.fmt.bufPrint(&path_buffer, "/sys/dev/block/{d}:{d}", .{
+                stat.dev_major, stat.dev_minor,
+            });
+            const dir = std.Io.Dir.openDirAbsolute(io, path, .{}) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            defer dir.close(io);
+            var parent_buffer: [linux.PATH_MAX]u8 = undefined;
+            if (try drives.partitionLink(io, dir, &parent_buffer)) |partition| {
+                if (std.mem.eql(u8, partition.parent_name, loop_name)) return true;
+            }
+        }
+        return false;
+    }
+
+    fn revalidate(self: *const BranchSet) !void {
+        for (self.items()) |branch| {
+            const current = mergerfs_host.openTrusted(branch.path, true) catch return error.Conflict;
+            defer current.close();
+            if (current.stat.mnt_id != branch.pin.stat.mnt_id or
+                !mergerfs_host.sameInode(current.stat, branch.pin.stat)) return error.Conflict;
+        }
+    }
+};
+
+const BootMounts = struct {
+    paths: [types.mergerfs_branch_limit][]const u8 = undefined,
+    count: usize = 0,
+
+    fn items(self: *const BootMounts) []const []const u8 {
+        return self.paths[0..self.count];
+    }
+
+    fn add(self: *BootMounts, path: []const u8) void {
+        for (self.items()) |prior| {
+            if (std.mem.eql(u8, prior, path)) return;
+        }
+        self.paths[self.count] = path;
+        self.count += 1;
+    }
+};
+
+const Pool = struct {
+    const source_prefix = "hivedenz-mergerfs-";
+    const source_size = source_prefix.len + 32;
+    const wire_size = types.mergerfs_branch_limit * (types.mergerfs_path_limit + "=RW:".len);
+
+    source: [source_size]u8,
+    branches: BranchSet,
+    target_pin: mergerfs_host.PinnedPath,
+    pending_branches: ?BranchSet = null,
+    read_only: bool,
+    busy: bool = true,
+
+    fn deinit(self: *Pool, allocator: std.mem.Allocator) void {
+        self.branches.close();
+        self.target_pin.close();
+        if (self.pending_branches) |*branches| branches.close();
+        allocator.destroy(self);
+    }
 };
 
 const LoopId = [32]u8;
@@ -62,9 +200,11 @@ const OwnedMount = struct {
     mount_id: ?u64 = null,
     loop_id: ?LoopId = null,
     btrfs_source: ?linux.fd_t = null,
+    pool: ?*Pool = null,
 
-    fn closeSource(self: OwnedMount) void {
+    fn closeSource(self: OwnedMount, allocator: std.mem.Allocator) void {
         if (self.btrfs_source) |fd| _ = linux.close(fd);
+        if (self.pool) |pool| pool.deinit(allocator);
     }
 };
 
@@ -145,6 +285,8 @@ pub const Service = struct {
     io: std.Io,
     root: [:0]u8,
     allowed_filesystems: []const []const u8,
+    mergerfs_executable: ?[:0]const u8,
+    mergerfs_branches: []const config_types.MergerfsBranch,
     mutex: std.Io.Mutex = .init,
     owned: std.StringHashMapUnmanaged(OwnedMount) = .empty,
     loop_root: ?linux.fd_t,
@@ -180,6 +322,8 @@ pub const Service = struct {
             .io = io,
             .root = root,
             .allowed_filesystems = config.allowed_filesystems,
+            .mergerfs_executable = config.mergerfs_executable,
+            .mergerfs_branches = config.mergerfs_branches,
         };
     }
     pub fn deinit(self: *Service) void {
@@ -191,7 +335,7 @@ pub const Service = struct {
         }
 
         var owned = self.owned.valueIterator();
-        while (owned.next()) |record| record.closeSource();
+        while (owned.next()) |record| record.closeSource(self.allocator);
         self.owned.deinit(self.allocator);
 
         var records = self.loops.valueIterator();
@@ -322,10 +466,20 @@ pub const Service = struct {
         const record = self.loops.get(id) orelse return error.FileNotFound;
         try self.checkLoopMounts(id);
         var name: [loop.name_max]u8 = undefined;
+        const device = try blockIdentity(record.attachment.fd);
+        const loop_name = loop.name(record.attachment.index, &name);
+        var owned = self.owned.valueIterator();
+        while (owned.next()) |entry| {
+            const pool = entry.pool orelse continue;
+            if (try pool.branches.usesLoop(self.io, device, loop_name)) return error.LoopMounted;
+            if (pool.pending_branches) |*pending| {
+                if (try pending.usesLoop(self.io, device, loop_name)) return error.LoopMounted;
+            }
+        }
         var btrfs_use: BtrfsUse = .{
             .io = self.io,
-            .device = try blockIdentity(record.attachment.fd),
-            .children_of = loop.name(record.attachment.index, &name),
+            .device = device,
+            .children_of = loop_name,
         };
         if (try btrfs_use.contains()) return error.LoopMounted;
         try record.attachment.release();
@@ -375,14 +529,8 @@ pub const Service = struct {
             if (!is_btrfs or id == 0) return error.InvalidRequest;
         }
 
-        var permitted = false;
-        for (self.allowed_filesystems) |fs| {
-            if (std.mem.eql(u8, fs, options.fs_type)) {
-                permitted = true;
-            }
-        }
-
-        if (!permitted) return error.UnsupportedFilesystem;
+        if (!self.allowsFilesystem(options.fs_type) or
+            std.mem.eql(u8, options.fs_type, "mergerfs")) return error.UnsupportedFilesystem;
 
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -478,22 +626,7 @@ pub const Service = struct {
         errdefer if (!registered) self.allocator.free(key);
 
         try self.owned.ensureUnusedCapacity(self.allocator, 1);
-        var created_directory = true;
-        std.Io.Dir.createDirAbsolute(self.io, target, .default_dir) catch |err| switch (err) {
-            error.PathAlreadyExists => {
-                if (!already_persistent) return error.Conflict;
-                const stat = try mounts.inspect(target);
-                if ((stat.mode & linux.S.IFMT) != linux.S.IFDIR or
-                    stat.mnt_id != (try mounts.inspect(self.root)).mnt_id)
-                    return error.Conflict;
-                const dir = try std.Io.Dir.openDirAbsolute(self.io, target, .{ .iterate = true });
-                defer dir.close(self.io);
-                var iterator = dir.iterate();
-                if (try iterator.next(self.io) != null) return error.Conflict;
-                created_directory = false;
-            },
-            else => return err,
-        };
+        const created_directory = try self.prepareMountTarget(target, already_persistent);
 
         mounts.mount(
             mount_source,
@@ -539,6 +672,481 @@ pub const Service = struct {
         };
     }
 
+    fn allowsFilesystem(self: *const Service, fs_type: []const u8) bool {
+        for (self.allowed_filesystems) |fs| {
+            if (std.mem.eql(u8, fs, fs_type)) return true;
+        }
+        return false;
+    }
+
+    pub fn mergerfsCapabilities(self: *const Service) MergerfsCapabilities {
+        const executable = self.mergerfs_executable;
+        return .{
+            .allowed = self.allowsFilesystem("mergerfs"),
+            .configured = executable != null and self.mergerfs_branches.len != 0,
+            .helper_available = if (executable) |path| mergerfs_host.helperAvailable(path) else false,
+            .fuse_available = mergerfs_host.fuseAvailable(),
+        };
+    }
+
+    fn prepareMountTarget(self: *Service, target: [:0]const u8, retained: bool) !bool {
+        std.Io.Dir.createDirAbsolute(self.io, target, .default_dir) catch |err| switch (err) {
+            error.PathAlreadyExists => {
+                if (!retained) return error.Conflict;
+                const stat = try mounts.inspect(target);
+                if (stat.mode & linux.S.IFMT != linux.S.IFDIR or
+                    stat.mnt_id != (try mounts.inspect(self.root)).mnt_id) return error.Conflict;
+                const dir = try std.Io.Dir.openDirAbsolute(self.io, target, .{ .iterate = true });
+                defer dir.close(self.io);
+                var iterator = dir.iterate();
+                if (try iterator.next(self.io) != null) return error.Conflict;
+                return false;
+            },
+            else => return err,
+        };
+        return true;
+    }
+
+    fn cleanupMountTarget(self: *const Service, target: [:0]const u8) void {
+        std.Io.Dir.deleteDirAbsolute(self.io, target) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => std.log.warn("Mount directory cleanup failed: {s}", .{@errorName(err)}),
+        };
+    }
+
+    fn resolveBranches(
+        self: *const Service,
+        scratch: std.mem.Allocator,
+        target: []const u8,
+        requested: []const types.MergerfsBranch,
+        read_only: bool,
+        boot_mounts: ?*BootMounts,
+    ) !BranchSet {
+        if (requested.len == 0 or requested.len > types.mergerfs_branch_limit)
+            return error.InvalidRequest;
+        var resolved: BranchSet = .{};
+        errdefer resolved.close();
+        for (requested) |branch| {
+            try types.validateName(branch.id);
+            const config = for (self.mergerfs_branches) |item| {
+                if (std.mem.eql(u8, item.id, branch.id)) break item;
+            } else return error.InvalidRequest;
+            if (types.pathWithin(config.path, target) or types.pathWithin(target, config.path))
+                return error.InvalidRequest;
+            const pin = mergerfs_host.openTrusted(config.path, true) catch |err| switch (err) {
+                error.FileNotFound => return error.FileNotFound,
+                else => return error.InvalidMount,
+            };
+            errdefer pin.close();
+            for (resolved.items()) |prior| {
+                if (mergerfs_host.sameInode(pin.stat, prior.pin.stat) or
+                    types.pathWithin(prior.path, config.path) or
+                    types.pathWithin(config.path, prior.path)) return error.InvalidRequest;
+            }
+            const origin = (try mount_inventory.mountInfo(scratch, self.io, pin.stat.mnt_id)) orelse
+                return error.Conflict;
+            defer origin.deinit(scratch);
+            if (std.mem.eql(u8, origin.fs_type, "fuse.mergerfs") or
+                try mount_inventory.hasMergerfsBelow(self.io, config.path)) return error.InvalidMount;
+            if (config.mountpoint) |mountpoint| {
+                if (!std.mem.eql(u8, origin.mount_path, mountpoint)) return error.Conflict;
+            } else if (!std.mem.eql(u8, origin.mount_path, "/") or
+                types.pathWithin(config.path, self.root))
+            {
+                return error.InvalidMount;
+            }
+            if (!read_only and branch.mode != .RO and origin.read_only) return error.ReadOnly;
+
+            if (boot_mounts) |mounts_at_boot| {
+                if (!config.boot_stable or types.pathWithin(config.path, self.root))
+                    return error.MergerfsPersistenceUnsupported;
+                if (config.mountpoint) |mountpoint| {
+                    if (!try matchesBootBacking(scratch, mountpoint, origin, pin.stat))
+                        return error.MergerfsPersistenceUnsupported;
+                    mounts_at_boot.add(mountpoint);
+                }
+            }
+
+            resolved.entries[resolved.count] = .{
+                .path = config.path,
+                .mode = branch.mode,
+                .pin = pin,
+            };
+            resolved.count += 1;
+        }
+        return resolved;
+    }
+
+    fn matchesBootBacking(
+        allocator: std.mem.Allocator,
+        target: []const u8,
+        origin: mount_inventory.MountInfo,
+        stat: linux.Statx,
+    ) !bool {
+        if (!mergerfs_host.systemdAvailable() or !std.mem.eql(u8, origin.root_path, "/") or
+            (!std.mem.eql(u8, origin.fs_type, "ext4") and !std.mem.eql(u8, origin.fs_type, "xfs")) or
+            !std.mem.startsWith(u8, origin.source, "/dev/")) return false;
+        const source = try allocator.dupeSentinel(u8, origin.source, 0);
+        defer allocator.free(source);
+        var device: linux.Statx = undefined;
+        if (linux.errno(linux.statx(linux.AT.FDCWD, source, 0, .{ .TYPE = true }, &device)) != .SUCCESS or
+            !device.mask.TYPE or device.mode & linux.S.IFMT != linux.S.IFBLK or
+            device.rdev_major != stat.dev_major or device.rdev_minor != stat.dev_minor) return false;
+        return fstab.system.hasBootMount(target, origin.source, origin.fs_type);
+    }
+
+    pub fn mountMergerfs(
+        self: *Service,
+        allocator: std.mem.Allocator,
+        options: types.MergerfsMountOptions,
+    ) !MergerfsMountResult {
+        try types.validateName(options.name);
+        if (options.branches.len == 0 or options.branches.len > types.mergerfs_branch_limit)
+            return error.InvalidRequest;
+        if (options.create_policy) |policy| {
+            if (!mergerfs.validPolicy(policy)) return error.InvalidRequest;
+        }
+        if (!self.allowsFilesystem("mergerfs")) return error.UnsupportedFilesystem;
+        const executable = self.mergerfs_executable orelse return error.MergerfsUnavailable;
+        if (self.mergerfs_branches.len == 0 or !mergerfs_host.helperAvailable(executable) or
+            !mergerfs_host.fuseAvailable()) return error.MergerfsUnavailable;
+
+        const root = try mergerfs_host.openTrusted(self.root, true);
+        defer root.close();
+        if (root.stat.mode & 0o022 != 0) return error.InvalidMount;
+        const target = try allocator.printSentinel("{s}/{s}", .{ self.root, options.name }, 0);
+        const existing = try fstab.system.find(options.name, target);
+        const persistent = options.persistent or existing != null;
+        var boot_mounts: BootMounts = .{};
+        var branches = try self.resolveBranches(
+            allocator,
+            target,
+            options.branches,
+            options.read_only,
+            if (persistent) &boot_mounts else null,
+        );
+        defer branches.close();
+        var wire_buffer: [Pool.wire_size]u8 = undefined;
+        const wire = try branches.render(&wire_buffer);
+        const requested = if (persistent) try fstab.createEntry(.{
+            .name = options.name,
+            .source = wire,
+            .target = target,
+            .fs_type = "mergerfs",
+            .read_only = options.read_only,
+            .create_policy = options.create_policy,
+            .branch_mounts = boot_mounts.items(),
+        }) else null;
+        if (existing) |*entry| {
+            if (!entry.equivalent(&requested.?)) return error.Conflict;
+        }
+        var random: [16]u8 = undefined;
+        try self.io.randomSecure(&random);
+        const pool, const created = reserved: {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (self.owned.contains(options.name)) return error.Conflict;
+            const current_entry = try fstab.system.find(options.name, target);
+            if ((current_entry == null) != (existing == null)) return error.Conflict;
+            if (current_entry) |*entry| {
+                if (!entry.equivalent(&existing.?)) return error.Conflict;
+            }
+            const key = try self.allocator.dupe(u8, options.name);
+            errdefer self.allocator.free(key);
+            try self.owned.ensureUnusedCapacity(self.allocator, 1);
+            const slot = try self.allocator.create(Pool);
+            errdefer self.allocator.destroy(slot);
+            const created = try self.prepareMountTarget(target, existing != null);
+            errdefer if (created) self.cleanupMountTarget(target);
+            const target_pin = try mergerfs_host.openTrusted(target, true);
+            errdefer target_pin.close();
+            if (target_pin.stat.mnt_id != root.stat.mnt_id) return error.Conflict;
+            slot.* = .{
+                .source = Pool.source_prefix.* ++ std.fmt.bytesToHex(random, .lower),
+                .target_pin = target_pin,
+                .branches = branches,
+                .read_only = options.read_only,
+            };
+            branches.count = 0;
+            self.owned.putAssumeCapacity(key, .{ .pool = slot });
+            break :reserved .{ slot, created };
+        };
+
+        const live = self.startPool(allocator, target, pool, executable, wire, options.create_policy) catch |err| {
+            const removed = self.rollbackPool(target, pool);
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (!removed) {
+                pool.busy = false;
+                return error.MergerfsUncertain;
+            }
+            if (created) self.cleanupMountTarget(target);
+            self.forget(options.name);
+            return err;
+        };
+        defer self.finishPool(pool);
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            self.owned.getPtr(options.name).?.mount_id = live.id;
+        }
+        errdefer live.info.deinit(allocator);
+        if (options.persistent and existing == null) {
+            fstab.system.add(&requested.?) catch |err| {
+                std.log.err("Mounted mergerfs, but fstab update failed: {s}", .{@errorName(err)});
+                return error.MountedButPersistenceFailed;
+            };
+        }
+        return .{
+            .name = options.name,
+            .mount_path = target,
+            .read_only = options.read_only,
+            .persistent = persistent,
+            .mergerfs_info = live.info,
+        };
+    }
+
+    fn startPool(
+        self: *Service,
+        allocator: std.mem.Allocator,
+        target: [:0]const u8,
+        pool: *const Pool,
+        executable: [:0]const u8,
+        wire: []const u8,
+        create_policy: ?[]const u8,
+    ) !struct { id: u64, info: mergerfs.Info } {
+        try pool.branches.revalidate();
+        try mergerfs_host.launch(allocator, self.io, .{
+            .executable = executable,
+            .target = target,
+            .branches = wire,
+            .source = &pool.source,
+            .read_only = pool.read_only,
+            .create_policy = create_policy,
+        });
+        const id = (try mount_inventory.mergerfsMountId(self.io, target, &pool.source)) orelse
+            return error.InvalidMount;
+        const control = try self.poolControl(allocator, target, pool, id);
+        defer control.close();
+        const info = control.read(allocator) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidMount,
+        };
+        errdefer info.deinit(allocator);
+        if (!pool.branches.matches(info)) return error.InvalidMount;
+        if (create_policy) |policy| {
+            if (!std.mem.eql(u8, policy, info.create_policy)) return error.InvalidMount;
+        }
+        try pool.branches.revalidate();
+        try self.verifyPoolVisible(target, pool, id);
+        return .{ .id = id, .info = info };
+    }
+
+    fn poolControl(
+        self: *const Service,
+        scratch: std.mem.Allocator,
+        target: [:0]const u8,
+        pool: *const Pool,
+        id: u64,
+    ) !mergerfs.Control {
+        const fd = mount_inventory.openVerifiedMount(target, id) catch return error.Conflict;
+        defer _ = linux.close(fd);
+        if (!try mount_inventory.matchesMergerfsMount(
+            scratch,
+            self.io,
+            target,
+            id,
+            pool.read_only,
+            &pool.source,
+        )) return error.Conflict;
+        return mergerfs.Control.open(fd, id) catch return error.InvalidMount;
+    }
+
+    fn verifyPoolVisible(self: *const Service, target: [:0]const u8, pool: *const Pool, id: u64) !void {
+        const fd = mount_inventory.openVerifiedMount(target, id) catch return error.Conflict;
+        defer _ = linux.close(fd);
+        // A mount ID can be reused after unmount; check the launch nonce while the FD pins it.
+        if ((try mount_inventory.mergerfsMountId(self.io, target, &pool.source)) != id)
+            return error.Conflict;
+    }
+
+    fn poolTargetIsUncovered(target: [:0]const u8, pool: *const Pool) bool {
+        const current = mergerfs_host.openTrusted(target, true) catch |err|
+            return err == error.FileNotFound;
+        defer current.close();
+        return current.stat.mnt_id == pool.target_pin.stat.mnt_id and
+            mergerfs_host.sameInode(current.stat, pool.target_pin.stat);
+    }
+
+    fn rollbackPool(self: *Service, target: [:0]const u8, pool: *const Pool) bool {
+        const result = mount_inventory.mergerfsMountId(self.io, target, &pool.source) catch return false;
+        if (result) |id| {
+            self.verifyPoolVisible(target, pool, id) catch return false;
+            mounts.unmount(target) catch return false;
+        }
+        return poolTargetIsUncovered(target, pool);
+    }
+
+    fn finishPool(self: *Service, pool: *Pool) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        pool.busy = false;
+    }
+
+    fn transferBranches(self: *Service, pool: *Pool, applied: bool) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (applied) {
+            pool.branches.close();
+            pool.branches = pool.pending_branches.?;
+        } else {
+            pool.pending_branches.?.close();
+        }
+        pool.pending_branches = null;
+    }
+
+    pub fn updateMergerfs(
+        self: *Service,
+        allocator: std.mem.Allocator,
+        name: []const u8,
+        update: types.MergerfsUpdate,
+    ) !mergerfs.Info {
+        try types.validateName(name);
+        switch (update) {
+            .branches => |branches| if (branches.len == 0 or branches.len > types.mergerfs_branch_limit)
+                return error.InvalidRequest,
+            .create_policy => |policy| if (!mergerfs.validPolicy(policy)) return error.InvalidRequest,
+        }
+        const target = try allocator.printSentinel("{s}/{s}", .{ self.root, name }, 0);
+        const claim: struct { ?*Pool, u64 } = claimed: {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            const record = self.owned.get(name) orelse break :claimed .{ null, 0 };
+            const pool = record.pool orelse return error.Conflict;
+            if (pool.busy) return error.Conflict;
+            const id = record.mount_id orelse return error.Conflict;
+            if (pool.read_only) return error.MergerfsReadOnly;
+            pool.busy = true;
+            break :claimed .{ pool, id };
+        };
+        const maybe_pool, const id = claim;
+        const claimed_pool = maybe_pool orelse {
+            _ = mounts.inspect(target) catch |err| switch (err) {
+                error.FileNotFound => return err,
+                else => return error.Conflict,
+            };
+            return error.Conflict;
+        };
+        defer self.finishPool(claimed_pool);
+
+        var proposed: BranchSet = .{};
+        defer proposed.close();
+        if (update == .branches) {
+            proposed = try self.resolveBranches(allocator, target, update.branches, false, null);
+        }
+        return self.applyPoolUpdate(allocator, target, claimed_pool, id, update, &proposed);
+    }
+
+    fn applyPoolUpdate(
+        self: *Service,
+        allocator: std.mem.Allocator,
+        target: [:0]const u8,
+        pool: *Pool,
+        id: u64,
+        update: types.MergerfsUpdate,
+        proposed: *BranchSet,
+    ) !mergerfs.Info {
+        const control = try self.poolControl(allocator, target, pool, id);
+        defer control.close();
+        if (pool.pending_branches) |*pending| {
+            const current = control.read(allocator) catch return error.MergerfsUncertain;
+            defer current.deinit(allocator);
+            if (pending.matches(current)) {
+                self.transferBranches(pool, true);
+            } else if (pool.branches.matches(current)) {
+                self.transferBranches(pool, false);
+            } else return error.MergerfsUncertain;
+        }
+        switch (update) {
+            .branches => {
+                var buffer: [Pool.wire_size]u8 = undefined;
+                const wire = try proposed.render(&buffer);
+                try proposed.revalidate();
+                {
+                    self.mutex.lockUncancelable(self.io);
+                    defer self.mutex.unlock(self.io);
+                    pool.pending_branches = proposed.*;
+                    proposed.count = 0;
+                }
+                control.setBranches(wire) catch |err| {
+                    const mapped = poolWriteError(err);
+                    if (mapped != error.MergerfsUncertain) self.transferBranches(pool, false);
+                    return mapped;
+                };
+            },
+            .create_policy => |policy| control.setPolicy(policy) catch |err| return poolWriteError(err),
+        }
+
+        const info = control.read(allocator) catch return error.MergerfsUncertain;
+        errdefer info.deinit(allocator);
+        self.verifyPoolVisible(target, pool, id) catch return error.MergerfsUncertain;
+        switch (update) {
+            .branches => {
+                if (!pool.pending_branches.?.matches(info)) return error.MergerfsUncertain;
+                pool.pending_branches.?.revalidate() catch return error.MergerfsUncertain;
+                self.transferBranches(pool, true);
+            },
+            .create_policy => |policy| {
+                if (!std.mem.eql(u8, policy, info.create_policy)) return error.MergerfsUncertain;
+            },
+        }
+        return info;
+    }
+
+    fn unmountPool(
+        self: *Service,
+        target: [:0]const u8,
+        name: []const u8,
+        pool: *Pool,
+        remove_persistent: bool,
+    ) !void {
+        var forgotten = false;
+        defer if (!forgotten) self.finishPool(pool);
+        const persistent = try fstab.system.find(name, target);
+        const present = try mount_inventory.mergerfsMountId(self.io, target, &pool.source);
+        if (present) |id| {
+            try self.verifyPoolVisible(target, pool, id);
+            try mounts.unmount(target);
+        } else if (!poolTargetIsUncovered(target, pool)) return error.Conflict;
+
+        const removed = if (remove_persistent and persistent != null)
+            self.removePersistent(&persistent.?)
+        else {};
+        if (removed) |_| {
+            if ((persistent == null or remove_persistent) and poolTargetIsUncovered(target, pool)) {
+                self.cleanupMountTarget(target);
+            }
+        } else |_| {}
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.forget(name);
+        forgotten = true;
+        return removed;
+    }
+
+    fn checkBranchUnmount(self: *const Service, path: [:0]const u8, mount_id: ?u64) !void {
+        var records = self.owned.valueIterator();
+        while (records.next()) |record| {
+            if (record.pool) |pool| {
+                if (pool.branches.dependsOn(path, mount_id)) return error.MergerfsBranchInUse;
+                if (pool.pending_branches) |*branches| {
+                    if (branches.dependsOn(path, mount_id)) return error.MergerfsBranchInUse;
+                }
+            }
+        }
+        // Branch directories in a request are already held open, including before reservation.
+    }
+
     pub fn unmount(
         self: *Service,
         scratch: std.mem.Allocator,
@@ -546,10 +1154,20 @@ pub const Service = struct {
         remove_persistent: bool,
     ) !void {
         try types.validateName(name);
+        const target = try scratch.printSentinel("{s}/{s}", .{ self.root, name }, 0);
         self.mutex.lockUncancelable(self.io);
+        if (self.owned.get(name)) |record| {
+            if (record.pool) |pool| {
+                const busy = pool.busy;
+                if (!busy) pool.busy = true;
+                self.mutex.unlock(self.io);
+                if (busy) return error.Conflict;
+                return self.unmountPool(target, name, pool, remove_persistent);
+            }
+        }
         defer self.mutex.unlock(self.io);
 
-        const target = try scratch.printSentinel("{s}/{s}", .{ self.root, name }, 0);
+        try self.checkBranchUnmount(target, null);
         const persistent = try fstab.system.find(name, target);
         const current = mounts.inspect(target) catch |err| switch (err) {
             error.FileNotFound => {
@@ -564,6 +1182,7 @@ pub const Service = struct {
         if ((current.mode & linux.S.IFMT) != linux.S.IFDIR) return error.Conflict;
         const is_mounted = current.mnt_id != (try mounts.inspect(self.root)).mnt_id;
         if (is_mounted) {
+            try self.checkBranchUnmount(target, current.mnt_id);
             if (self.owned.get(name)) |record| {
                 const mount_id = record.mount_id orelse return error.Conflict;
                 if (current.mnt_id != mount_id) return error.Conflict;
@@ -595,7 +1214,7 @@ pub const Service = struct {
 
     fn forget(self: *Service, name: []const u8) void {
         if (self.owned.fetchRemove(name)) |entry| {
-            entry.value.closeSource();
+            entry.value.closeSource(self.allocator);
             self.allocator.free(entry.key);
         }
     }
@@ -692,6 +1311,15 @@ pub const Service = struct {
         return false;
     }
 };
+
+fn poolWriteError(err: anyerror) anyerror {
+    return switch (err) {
+        error.read_only => error.MergerfsReadOnly,
+        error.invalid_data, error.value_too_large => error.InvalidRequest,
+        error.unsupported, error.access_denied => error.InvalidMount,
+        else => error.MergerfsUncertain,
+    };
+}
 
 fn partitionError(err: anyerror) anyerror {
     return switch (err) {

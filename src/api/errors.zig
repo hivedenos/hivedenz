@@ -268,6 +268,37 @@ pub fn from(res: *httpz.Response, err: anyerror) void {
             "Expected application/json.",
         ),
 
+        error.MergerfsUnavailable => send(
+            res,
+            503,
+            "mergerfs_unavailable",
+            "The configured mergerfs helper or FUSE is unavailable.",
+        ),
+        error.MergerfsReadOnly => send(
+            res,
+            409,
+            "mergerfs_read_only",
+            "The mergerfs mount is read-only and cannot be changed live.",
+        ),
+        error.MergerfsBranchInUse => send(
+            res,
+            409,
+            "mergerfs_branch_in_use",
+            "A managed mergerfs pool depends on this mount.",
+        ),
+        error.MergerfsPersistenceUnsupported => send(
+            res,
+            422,
+            "mergerfs_persistence_unsupported",
+            "The mergerfs branches do not have a supported boot configuration.",
+        ),
+        error.MergerfsUncertain => send(
+            res,
+            500,
+            "mergerfs_uncertain",
+            "The live mergerfs state may have changed. Inspect the mount before retrying.",
+        ),
+
         error.InvalidMount,
         error.UnsupportedFilesystem,
         error.NotBlockDevice,

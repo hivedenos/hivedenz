@@ -78,6 +78,12 @@ pub fn register(
         .{},
     );
 
+    try router.tryPatch(
+        "/api/v1/storage/mounts/:name",
+        @import("routes/storage/update_mount.zig").handle,
+        .{},
+    );
+
     try router.tryDelete(
         "/api/v1/storage/mounts/:name",
         @import("routes/storage/unmount.zig").handle,

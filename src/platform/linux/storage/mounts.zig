@@ -2,6 +2,7 @@ const std = @import("std");
 const c = @import("linux_libc");
 const xfs = @import("xfs.zig");
 const btrfs = @import("btrfs.zig");
+const mergerfs = @import("mergerfs.zig");
 const linux = std.os.linux;
 
 pub const Capacity = struct {
@@ -27,7 +28,27 @@ pub const BtrfsInfoResult = union(enum) {
     failed: btrfs.ProbeError,
 };
 
+pub const MergerfsInfoResult = union(enum) {
+    available: mergerfs.Info,
+    failed: mergerfs.ProbeError,
+};
+
 const ProbeError = error{ mount_changed, access_denied, unsupported, io_failed };
+
+pub const MountInfo = struct {
+    mount_path: []const u8,
+    root_path: []const u8,
+    source: []const u8,
+    fs_type: []const u8,
+    read_only: bool,
+
+    pub fn deinit(self: MountInfo, allocator: std.mem.Allocator) void {
+        allocator.free(self.fs_type);
+        allocator.free(self.source);
+        allocator.free(self.root_path);
+        allocator.free(self.mount_path);
+    }
+};
 
 pub const Mount = struct {
     device: []const u8,
@@ -37,8 +58,13 @@ pub const Mount = struct {
     mount_id: ?u64 = null,
     xfs_geometry: ?XfsGeometryResult = null,
     btrfs_info: ?BtrfsInfoResult = null,
+    mergerfs_info: ?MergerfsInfoResult = null,
+    filesystem_root: bool = false,
 
     pub fn deinit(self: Mount, allocator: std.mem.Allocator) void {
+        if (self.mergerfs_info) |result| {
+            if (result == .available) result.available.deinit(allocator);
+        }
         allocator.free(self.device);
         allocator.free(self.fs_type);
         allocator.free(self.mount_point);
@@ -76,12 +102,21 @@ fn readCapacity(mount_point: [:0]const u8) CapacityResult {
     } };
 }
 
-fn openVerifiedMount(path: [:0]const u8, mount_id: u64) ProbeError!linux.fd_t {
+pub fn openVerifiedMount(path: [:0]const u8, mount_id: u64) ProbeError!linux.fd_t {
+    return openVerifiedMountWithAccess(path, mount_id, true);
+}
+
+fn openVerifiedMountWithAccess(
+    path: [:0]const u8,
+    mount_id: u64,
+    path_only: bool,
+) ProbeError!linux.fd_t {
     const result = linux.openat(linux.AT.FDCWD, path, .{
         .ACCMODE = .RDONLY,
         .CLOEXEC = true,
         .DIRECTORY = true,
         .NOFOLLOW = true,
+        .PATH = path_only,
     }, 0);
     switch (linux.errno(result)) {
         .SUCCESS => {},
@@ -93,7 +128,9 @@ fn openVerifiedMount(path: [:0]const u8, mount_id: u64) ProbeError!linux.fd_t {
     errdefer _ = linux.close(fd);
 
     var stat: linux.Statx = undefined;
-    switch (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .MNT_ID = true }, &stat))) {
+    const sync: u32 = if (path_only) linux.AT.STATX_DONT_SYNC else linux.AT.STATX_SYNC_AS_STAT;
+    const status = linux.statx(fd, "", linux.AT.EMPTY_PATH | sync, .{ .MNT_ID = true }, &stat);
+    switch (linux.errno(status)) {
         .SUCCESS => {},
         .NOSYS => return error.unsupported,
         .ACCES, .PERM => return error.access_denied,
@@ -107,15 +144,39 @@ fn openVerifiedMount(path: [:0]const u8, mount_id: u64) ProbeError!linux.fd_t {
 }
 
 fn readXfsGeometry(path: [:0]const u8, mount_id: u64) xfs.GeometryError!xfs.Geometry {
-    const fd = try openVerifiedMount(path, mount_id);
+    const fd = try openVerifiedMountWithAccess(path, mount_id, false);
     defer _ = linux.close(fd);
     return xfs.readGeometry(fd);
 }
 
 fn readBtrfsInfo(path: [:0]const u8, mount_id: u64) btrfs.ProbeError!btrfs.Info {
-    const fd = try openVerifiedMount(path, mount_id);
+    const fd = try openVerifiedMountWithAccess(path, mount_id, false);
     defer _ = linux.close(fd);
     return btrfs.inspect(fd);
+}
+
+fn openMergerfsRoot(mount: *const Mount, mount_id: u64) ProbeError!linux.fd_t {
+    // In a non-root bind, `.mergerfs` may be a regular file on a backing branch.
+    if (!mount.filesystem_root) return error.unsupported;
+    return openVerifiedMount(mount.mount_point, mount_id);
+}
+
+fn readMergerfsInfo(
+    allocator: std.mem.Allocator,
+    path: [:0]const u8,
+    mount_id: u64,
+    root: linux.fd_t,
+) (mergerfs.ProbeError || std.mem.Allocator.Error)!mergerfs.Info {
+    const control = try mergerfs.Control.open(root, mount_id);
+    defer control.close();
+
+    const info = try control.read(allocator);
+    errdefer info.deinit(allocator);
+
+    // Keep the original root pinned so an unmount cannot recycle its ID during the probe.
+    const current_root = try openVerifiedMount(path, mount_id);
+    _ = linux.close(current_root);
+    return info;
 }
 
 fn decodeMountField(token: []const u8) ![]const u8 {
@@ -165,19 +226,83 @@ fn parseMount(allocator: std.mem.Allocator, mount_line: []u8) !Mount {
     return makeMount(allocator, fields, null);
 }
 
-fn parseMountInfo(allocator: std.mem.Allocator, line: []u8) !Mount {
+const MountInfoFields = struct {
+    id: u64,
+    mount_point: []const u8,
+    source: []const u8,
+    fs_type: []const u8,
+    read_only: bool,
+    root_path: []const u8,
+    mount_options: []const u8,
+
+    fn isMergerfs(self: MountInfoFields) bool {
+        return isMergerfsType(self.fs_type);
+    }
+
+    fn matchesPool(self: MountInfoFields, path: []const u8, source: []const u8) !bool {
+        if (!std.mem.eql(u8, self.root_path, "/") or !self.isMergerfs()) return false;
+        if (!std.mem.eql(u8, path, try decodeMountField(self.mount_point))) return false;
+        return std.mem.eql(u8, source, try decodeMountField(self.source));
+    }
+};
+
+fn isMergerfsType(fs_type: []const u8) bool {
+    return std.mem.eql(u8, fs_type, "fuse.mergerfs");
+}
+
+fn isReadOnly(options: []const u8) bool {
+    // The kernel puts the access mode first in both option fields.
+    const mode_end = std.mem.indexOfScalar(u8, options, ',') orelse options.len;
+    return std.mem.eql(u8, options[0..mode_end], "ro");
+}
+
+fn hasSafeOptions(options: []const u8) bool {
+    var nodev = false;
+    var nosuid = false;
+    var noexec = false;
+    var tokens = std.mem.splitScalar(u8, options, ',');
+    while (tokens.next()) |token| {
+        if (std.mem.eql(u8, token, "nodev")) nodev = true;
+        if (std.mem.eql(u8, token, "nosuid")) nosuid = true;
+        if (std.mem.eql(u8, token, "noexec")) noexec = true;
+    }
+    return nodev and nosuid and noexec;
+}
+
+fn mountInfoFields(line: []const u8) !MountInfoFields {
     const separator = std.mem.indexOf(u8, line, " - ") orelse return error.InvalidMountEntry;
     var before = std.mem.tokenizeScalar(u8, line[0..separator], ' ');
     var after = std.mem.tokenizeScalar(u8, line[separator + 3 ..], ' ');
-    const id = std.fmt.parseUnsigned(u64, before.next() orelse return error.InvalidMountEntry, 10) catch return error.InvalidMountEntry;
-    // Parent ID, major:minor and filesystem root precede the mount point.
-    for (0..3) |_| _ = before.next() orelse return error.InvalidMountEntry;
+    const id_text = before.next() orelse return error.InvalidMountEntry;
+    const id = std.fmt.parseUnsigned(u64, id_text, 10) catch return error.InvalidMountEntry;
+    // Parent ID and major:minor precede the filesystem root.
+    for (0..2) |_| _ = before.next() orelse return error.InvalidMountEntry;
+    const root = before.next() orelse return error.InvalidMountEntry;
     const mount_point = before.next() orelse return error.InvalidMountEntry;
-    _ = before.next() orelse return error.InvalidMountEntry; // Mount options.
+    const mount_options = before.next() orelse return error.InvalidMountEntry;
     const fs_type = after.next() orelse return error.InvalidMountEntry;
     const source = after.next() orelse return error.InvalidMountEntry;
-    _ = after.next() orelse return error.InvalidMountEntry; // Superblock options.
-    return makeMount(allocator, .{ source, mount_point, fs_type }, id);
+    const super_options = after.next() orelse return error.InvalidMountEntry;
+    return .{
+        .id = id,
+        .mount_point = mount_point,
+        .source = source,
+        .fs_type = fs_type,
+        .read_only = isReadOnly(mount_options) or isReadOnly(super_options),
+        .root_path = root,
+        .mount_options = mount_options,
+    };
+}
+
+fn parseMountInfo(allocator: std.mem.Allocator, line: []u8) !Mount {
+    const fields = try mountInfoFields(line);
+    var mount = try makeMount(
+        allocator,
+        .{ fields.source, fields.mount_point, fields.fs_type },
+        fields.id,
+    );
+    mount.filesystem_root = std.mem.eql(u8, fields.root_path, "/");
+    return mount;
 }
 
 fn parseMounts(
@@ -214,12 +339,145 @@ fn readMounts(allocator: std.mem.Allocator, io: std.Io, with_mount_ids: bool) ![
     return reader.interface.allocRemaining(allocator, .unlimited);
 }
 
+pub fn mountInfo(allocator: std.mem.Allocator, io: std.Io, mount_id: u64) !?MountInfo {
+    const buffer = try readMounts(allocator, io, true);
+    defer allocator.free(buffer);
+    const fields = (try findMountInfo(buffer, mount_id)) orelse return null;
+
+    const mount_path = try allocator.dupe(u8, try decodeMountField(fields.mount_point));
+    errdefer allocator.free(mount_path);
+    const root_path = try allocator.dupe(u8, try decodeMountField(fields.root_path));
+    errdefer allocator.free(root_path);
+    const source = try allocator.dupe(u8, try decodeMountField(fields.source));
+    errdefer allocator.free(source);
+    const fs_type = try allocator.dupe(u8, try decodeMountField(fields.fs_type));
+    return .{
+        .mount_path = mount_path,
+        .root_path = root_path,
+        .source = source,
+        .fs_type = fs_type,
+        .read_only = fields.read_only,
+    };
+}
+
+/// Checks the kernel table; keep the path's verified mount FD pinned across this check.
+pub fn matchesMergerfsMount(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    mount_id: u64,
+    read_only: bool,
+    source: []const u8,
+) !bool {
+    const buffer = try readMounts(allocator, io, true);
+    defer allocator.free(buffer);
+    const fields = (try findMountInfo(buffer, mount_id)) orelse return false;
+    return fields.read_only == read_only and
+        hasSafeOptions(fields.mount_options) and try fields.matchesPool(path, source);
+}
+
+fn findMountInfo(buffer: []u8, mount_id: u64) !?MountInfoFields {
+    var lines = std.mem.tokenizeScalar(u8, buffer, '\n');
+    while (lines.next()) |line| {
+        const fields = try mountInfoFields(line);
+        if (fields.id == mount_id) return fields;
+    }
+    return null;
+}
+
+/// Finds a launcher nonce without opening the pool or waiting for the FUSE connection.
+pub fn mergerfsMountId(io: std.Io, path: []const u8, source: []const u8) !?u64 {
+    const allocator = std.heap.page_allocator;
+    const buffer = try readMounts(allocator, io, true);
+    defer allocator.free(buffer);
+    var lines = std.mem.tokenizeScalar(u8, buffer, '\n');
+    while (lines.next()) |line| {
+        const fields = try mountInfoFields(line);
+        if (try fields.matchesPool(path, source)) return fields.id;
+    }
+    return null;
+}
+
+pub fn hasMergerfsBelow(io: std.Io, path: []const u8) !bool {
+    const allocator = std.heap.page_allocator;
+    const buffer = try readMounts(allocator, io, true);
+    defer allocator.free(buffer);
+    var lines = std.mem.tokenizeScalar(u8, buffer, '\n');
+    while (lines.next()) |line| {
+        const fields = try mountInfoFields(line);
+        if (!fields.isMergerfs()) continue;
+        if (strictDescendant(path, try decodeMountField(fields.mount_point))) return true;
+    }
+    return false;
+}
+
+fn strictDescendant(parent: []const u8, path: []const u8) bool {
+    if (path.len <= parent.len or !std.mem.startsWith(u8, path, parent)) return false;
+    return std.mem.eql(u8, parent, "/") or path[parent.len] == '/';
+}
+
+fn inspectMergerfsMounts(allocator: std.mem.Allocator, io: std.Io, items: []Mount) !void {
+    const Pending = struct { mount: *Mount, root: linux.fd_t };
+    var pending: std.AutoHashMapUnmanaged(u64, Pending) = .empty;
+    defer {
+        var entries = pending.valueIterator();
+        while (entries.next()) |entry| _ = linux.close(entry.root);
+        pending.deinit(allocator);
+    }
+
+    for (items) |*mount| {
+        if (!isMergerfsType(mount.fs_type)) continue;
+        const id = mount.mount_id.?;
+        const root = openMergerfsRoot(mount, id) catch |err| {
+            mount.mergerfs_info = .{ .failed = err };
+            continue;
+        };
+        errdefer _ = linux.close(root);
+        try pending.putNoClobber(allocator, id, .{ .mount = mount, .root = root });
+        mount.mergerfs_info = .{ .failed = error.mount_changed };
+    }
+    if (pending.count() == 0) return;
+
+    // IDs can be reused after unmount. Confirm the subtype and source in a fresh table
+    // while holding the FDs, with just one extra snapshot for the entire listing.
+    const snapshot = readMounts(allocator, io, true) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {
+            var entries = pending.valueIterator();
+            while (entries.next()) |entry| {
+                entry.mount.mergerfs_info = .{ .failed = error.io_failed };
+            }
+            return;
+        },
+    };
+    defer allocator.free(snapshot);
+    var lines = std.mem.tokenizeScalar(u8, snapshot, '\n');
+    while (lines.next()) |line| {
+        const fields = mountInfoFields(line) catch continue;
+        const pending_entry = pending.fetchRemove(fields.id) orelse continue;
+        const mount, const root = .{ pending_entry.value.mount, pending_entry.value.root };
+        defer _ = linux.close(root);
+        if (!(fields.matchesPool(mount.mount_point, mount.device) catch false)) continue;
+        mount.mergerfs_info = if (readMergerfsInfo(allocator, mount.mount_point, fields.id, root)) |info|
+            .{ .available = info }
+        else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |probe_error| .{ .failed = probe_error },
+        };
+    }
+}
+
 pub fn list(
     allocator: std.mem.Allocator,
     io: std.Io,
-    options: struct { include_xfs_geometry: bool = false, include_btrfs_info: bool = false },
+    options: struct {
+        include_xfs_geometry: bool = false,
+        include_btrfs_info: bool = false,
+        include_mergerfs_info: bool = false,
+    },
 ) !Listing {
-    const with_mount_ids = options.include_xfs_geometry or options.include_btrfs_info;
+    const with_mount_ids =
+        options.include_xfs_geometry or options.include_btrfs_info or options.include_mergerfs_info;
     const buffer = try readMounts(allocator, io, with_mount_ids);
     defer allocator.free(buffer);
 
@@ -228,6 +486,8 @@ pub fn list(
     else
         try parseMounts(allocator, buffer, parseMount);
 
+    var listing: Listing = .{ .items = items };
+    errdefer listing.deinit(allocator);
     for (items) |*mount| {
         mount.capacity = readCapacity(mount.mount_point);
         if (mount.mount_id) |id| {
@@ -245,9 +505,8 @@ pub fn list(
         }
     }
 
-    return .{
-        .items = items,
-    };
+    if (options.include_mergerfs_info) try inspectMergerfsMounts(allocator, io, items);
+    return listing;
 }
 
 test "parseMount extracts the first three fields" {
@@ -423,6 +682,41 @@ test "mountinfo keeps stacked XFS identities separate and decodes escapes" {
     try std.testing.expectEqualStrings(xfs_mount.mount_point, overmount.mount_point);
     try std.testing.expectEqual(@as(?u64, 51), xfs_mount.mount_id);
     try std.testing.expectEqual(@as(?u64, 52), overmount.mount_id);
+}
+
+test "mergerfs mountinfo matches the decoded target and nonce on the filesystem root only" {
+    var pool = ("91 42 0:44 / /media/My\\040Pool rw,nodev,nosuid,noexec" ++
+        " - fuse.mergerfs exact\\040nonce ro,user_id=0").*;
+    const fields = try mountInfoFields(&pool);
+    try std.testing.expect(try fields.matchesPool("/media/My Pool", "exact nonce"));
+    try std.testing.expect(fields.read_only);
+    try std.testing.expect(hasSafeOptions(fields.mount_options));
+
+    var unrelated = "92 42 0:44 / /media/MyPool rw - fuse.mergerfs other rw,user_id=0".*;
+    const unrelated_fields = try mountInfoFields(&unrelated);
+    try std.testing.expect(!try unrelated_fields.matchesPool("/media/MyPool", "exact"));
+    try std.testing.expect(!unrelated_fields.read_only);
+    try std.testing.expect(!hasSafeOptions(unrelated_fields.mount_options));
+
+    var bind = "93 42 0:44 /private /media/bind ro - fuse.mergerfs exact rw".*;
+    const bound_mount = try parseMountInfo(std.testing.allocator, &bind);
+    defer bound_mount.deinit(std.testing.allocator);
+    try std.testing.expectError(
+        error.unsupported,
+        openMergerfsRoot(&bound_mount, 93),
+    );
+
+    var generic_fuse = "94 42 0:45 / /mnt/generic ro - fuse exact rw".*;
+    const generic_fields = try mountInfoFields(&generic_fuse);
+    try std.testing.expect(!try generic_fields.matchesPool("/mnt/generic", "exact"));
+}
+
+test "mergerfs branch descendant paths follow directory components" {
+    try std.testing.expect(strictDescendant("/mnt/branch", "/mnt/branch/nested"));
+    try std.testing.expect(strictDescendant("/", "/mnt"));
+    try std.testing.expect(!strictDescendant("/mnt/branch", "/mnt/branch-other"));
+    try std.testing.expect(!strictDescendant("/mnt/branch", "/mnt/branch"));
+    try std.testing.expect(!strictDescendant("/", "/"));
 }
 
 test "XFS probe rejects a mount directory with a different mount ID" {

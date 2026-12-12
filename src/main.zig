@@ -68,9 +68,12 @@ test {
     _ = filesystems;
     _ = drives;
     _ = storage;
+    _ = @import("features/storage/types.zig");
+    _ = @import("platform/linux/storage/fstab.zig");
     _ = @import("platform/linux/storage/mounts.zig");
     _ = @import("platform/linux/storage/xfs.zig");
     _ = @import("platform/linux/storage/btrfs.zig");
+    _ = @import("platform/linux/storage/mergerfs.zig");
     _ = @import("platform/linux/storage/loop.zig");
     _ = @import("platform/linux/storage/ext4.zig");
     _ = @import("platform/linux/storage/block_targets.zig");

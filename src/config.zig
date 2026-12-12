@@ -1,6 +1,13 @@
 const std = @import("std");
 const types = @import("features/storage/types.zig");
 
+pub const MergerfsBranch = struct {
+    id: []const u8,
+    path: [:0]const u8,
+    mountpoint: ?[:0]const u8 = null,
+    boot_stable: bool = false,
+};
+
 pub const Config = struct {
     port: u16 = 5882,
     token_file: [:0]const u8,
@@ -11,6 +18,8 @@ pub const Config = struct {
     format_disk_ids: []const []const u8 = &.{},
     enable_partition_edits: bool = false,
     partition_disk_ids: []const []const u8 = &.{},
+    mergerfs_executable: ?[:0]const u8 = null,
+    mergerfs_branches: []const MergerfsBranch = &.{},
     allowed_filesystems: []const []const u8 = &.{
         "ext4",
     },
@@ -64,6 +73,20 @@ pub fn load(
     }
     try validateDiskIds(config.format_disk_ids, config.enable_ext4_format);
     try validateDiskIds(config.partition_disk_ids, config.enable_partition_edits);
+    if (config.mergerfs_executable) |executable| try types.validateMergerfsPath(executable);
+    if (config.mergerfs_branches.len > 64) return error.InvalidConfiguration;
+    for (config.mergerfs_branches, 0..) |branch, index| {
+        types.validateName(branch.id) catch return error.InvalidConfiguration;
+        try types.validateMergerfsPath(branch.path);
+        if (branch.mountpoint) |mountpoint| {
+            try types.validateMergerfsPath(mountpoint);
+            if (!types.pathWithin(branch.path, mountpoint)) return error.InvalidConfiguration;
+        }
+        for (config.mergerfs_branches[0..index]) |previous| {
+            if (std.mem.eql(u8, branch.id, previous.id) or
+                std.mem.eql(u8, branch.path, previous.path)) return error.InvalidConfiguration;
+        }
+    }
 
     for (config.allowed_filesystems) |fs| {
         try types.validateName(fs);

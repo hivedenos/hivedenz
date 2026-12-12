@@ -11,6 +11,7 @@ pub fn handle(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     var listing = try mounts.list(res.arena, app.io, .{
         .include_xfs_geometry = try parseFlag(query.get("include_xfs_geometry")),
         .include_btrfs_info = try parseFlag(query.get("include_btrfs_info")),
+        .include_mergerfs_info = try parseFlag(query.get("include_mergerfs_info")),
     });
     defer listing.deinit(res.arena);
 
@@ -57,6 +58,12 @@ pub fn handle(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
             try json.objectField("btrfs_info");
             try json.write(if (result == .available) result.available else null);
             try json.objectField("btrfs_info_error");
+            try json.write(if (result == .failed) @as(?[]const u8, @errorName(result.failed)) else null);
+        }
+        if (item.mergerfs_info) |result| {
+            try json.objectField("mergerfs_info");
+            try json.write(if (result == .available) result.available else null);
+            try json.objectField("mergerfs_info_error");
             try json.write(if (result == .failed) @as(?[]const u8, @errorName(result.failed)) else null);
         }
         try json.endObject();

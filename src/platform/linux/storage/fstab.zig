@@ -1,15 +1,29 @@
 const std = @import("std");
 
+// These bounds and the extern layout match fstab.c.
+const max_branches = 16;
+const max_branch_path = 240;
+const dependency_prefix = ",x-systemd.requires-mounts-for=";
+
 pub const Entry = extern struct {
     name: [65]u8 = @splat(0),
-    source: [128]u8 = @splat(0),
+    source: [max_branches * (max_branch_path + "=RW:".len)]u8 = @splat(0),
     target: [4096]u8 = @splat(0),
     fs_type: [65]u8 = @splat(0),
     read_only: c_int = 0,
     subvolume_id: u64 = 0,
+    create_policy: [32]u8 = @splat(0),
+    dependencies: [max_branches * (dependency_prefix.len + max_branch_path) + 1]u8 = @splat(0),
+
+    pub fn equivalent(self: *const Entry, other: *const Entry) bool {
+        return hv_fstab_entry_equivalent(self, other) != 0;
+    }
 };
 
-const Operation = enum(c_int) { lookup, add, remove, has_source };
+const Operation = enum(c_int) { lookup, add, remove, has_source, has_boot_mount };
+
+extern fn hv_fstab_entry_equivalent(self: *const Entry, other: *const Entry) c_int;
+extern fn hv_fstab_mergerfs_entry_valid(entry: *const Entry) c_int;
 
 extern fn hv_fstab_edit(
     path: [*:0]const u8,
@@ -59,6 +73,23 @@ pub const Table = struct {
         return result.source[0] != 0;
     }
 
+    /// Recognizes a unique, independently configured boot mount for the live block source.
+    /// The caller must obtain the target, source and filesystem from a verified live mount.
+    pub fn hasBootMount(
+        self: Table,
+        target: []const u8,
+        source: []const u8,
+        fs_type: []const u8,
+    ) !bool {
+        var key: Entry = .{};
+        try copy(&key.target, target);
+        try copy(&key.source, source);
+        try copy(&key.fs_type, fs_type);
+        var result: Entry = .{};
+        try check(hv_fstab_edit(self.path, .has_boot_mount, &key, &result));
+        return result.source[0] != 0;
+    }
+
     pub fn add(self: Table, entry: *const Entry) !void {
         try check(hv_fstab_edit(self.path, .add, entry, null));
     }
@@ -77,6 +108,8 @@ pub fn createEntry(options: struct {
     fs_type: []const u8,
     read_only: bool,
     subvolume_id: ?u64 = null,
+    create_policy: ?[]const u8 = null,
+    branch_mounts: []const []const u8 = &.{},
 }) !Entry {
     var entry: Entry = .{
         .read_only = @intFromBool(options.read_only),
@@ -86,6 +119,30 @@ pub fn createEntry(options: struct {
     try copy(&entry.source, options.source);
     try copy(&entry.target, options.target);
     try copy(&entry.fs_type, options.fs_type);
+    if (!std.mem.eql(u8, options.fs_type, "mergerfs")) {
+        if (options.create_policy != null or options.branch_mounts.len != 0)
+            return error.InvalidName;
+        return entry;
+    }
+    if (options.create_policy) |policy| {
+        if (policy.len == 0) return error.InvalidName;
+        try copy(&entry.create_policy, policy);
+    }
+    if (options.branch_mounts.len > max_branches) return error.NoSpaceLeft;
+    var used: usize = 0;
+    for (options.branch_mounts, 0..) |mount, index| {
+        if (mount.len > max_branch_path) return error.NoSpaceLeft;
+        if (std.mem.indexOfAny(u8, mount, ",\x00") != null) return error.InvalidName;
+        for (options.branch_mounts[0..index]) |previous| {
+            if (std.mem.eql(u8, mount, previous)) break;
+        } else {
+            @memcpy(entry.dependencies[used..][0..dependency_prefix.len], dependency_prefix);
+            used += dependency_prefix.len;
+            @memcpy(entry.dependencies[used..][0..mount.len], mount);
+            used += mount.len;
+        }
+    }
+    if (hv_fstab_mergerfs_entry_valid(&entry) == 0) return error.InvalidName;
     return entry;
 }
 
@@ -273,6 +330,162 @@ test "Btrfs persistence reuses legacy default-subvolume entries without rewritin
     defer std.testing.allocator.free(replaced);
     try std.testing.expectEqualStrings("/dev/old /mnt/old btrfs " ++
         "rw,nodev,nosuid,noexec,relatime,nofail,x-hivedenz.name=old 0 0\n", replaced);
+}
+
+test "persistent mergerfs rows round-trip escaped targets and ordered literal branches" {
+    var fixture = try TestTable.init();
+    defer fixture.deinit();
+    const table = fixture.table();
+    const original = "# retain this comment\nUUID=keep /mnt/keep ext4 defaults 0 2\n";
+    try fixture.replace(original);
+
+    const wanted = try createEntry(.{
+        .name = "pool",
+        .source = "/srv/disk.one/data=RW:/srv/disk-two/Data=RO:/srv/disk-two/other=NC",
+        .target = "/mnt/My Disk\\archive/pool",
+        .fs_type = "mergerfs",
+        .read_only = false,
+        .create_policy = "mfs",
+        .branch_mounts = &.{ "/srv/disk.one", "/srv/disk-two", "/srv/disk-two" },
+    });
+    try table.add(&wanted);
+    const added = try fixture.read();
+    defer std.testing.allocator.free(added);
+    try std.testing.expectEqualStrings(original ++
+        "/srv/disk.one/data=RW:/srv/disk-two/Data=RO:/srv/disk-two/other=NC " ++
+        "/mnt/My\\040Disk\\134archive/pool mergerfs " ++
+        "rw,nodev,nosuid,noexec,nofail,category.create=mfs," ++
+        "x-systemd.requires-mounts-for=/srv/disk.one," ++
+        "x-systemd.requires-mounts-for=/srv/disk-two,x-hivedenz.name=pool 0 0\n", added);
+
+    const loaded = (try table.find("pool", text(&wanted.target))) orelse return error.EntryNotFound;
+    try std.testing.expect(wanted.equivalent(&loaded));
+    try table.add(&loaded);
+    try std.testing.expect(!try table.hasManagedSource(text(&wanted.source)));
+
+    var stale = wanted;
+    try copy(&stale.create_policy, "ff");
+    try std.testing.expect(!wanted.equivalent(&stale));
+    try std.testing.expectError(error.Conflict, table.add(&stale));
+    stale = wanted;
+    try copy(&stale.dependencies, dependency_prefix ++ "/srv/disk.one");
+    try std.testing.expect(!wanted.equivalent(&stale));
+    try std.testing.expectError(error.Conflict, table.remove(&stale));
+    const retained = try fixture.read();
+    defer std.testing.allocator.free(retained);
+    try std.testing.expectEqualStrings(added, retained);
+
+    try table.remove(&loaded);
+    const removed = try fixture.read();
+    defer std.testing.allocator.free(removed);
+    try std.testing.expectEqualStrings(original, removed);
+}
+
+test "persistent mergerfs rows handle the full branch and systemd dependency bounds" {
+    var fixture = try TestTable.init();
+    defer fixture.deinit();
+    const table = fixture.table();
+    var mounts: [max_branches][]const u8 = undefined;
+    var paths: [max_branches][max_branch_path]u8 = undefined;
+    var source: [max_branches * (max_branch_path + "=NC:".len) - 1]u8 = undefined;
+    var offset: usize = 0;
+    for (&paths, &mounts, 0..) |*path, *mount, index| {
+        @memset(path, 'a' + @as(u8, @intCast(index)));
+        path[0] = '/';
+        mount.* = path;
+        if (index != 0) {
+            source[offset] = ':';
+            offset += 1;
+        }
+        @memcpy(source[offset..][0..path.len], path);
+        offset += path.len;
+        @memcpy(source[offset..][0..3], "=NC");
+        offset += 3;
+    }
+    const wanted = try createEntry(.{
+        .name = "pool",
+        .source = source[0..offset],
+        .target = "/mnt/pool",
+        .fs_type = "mergerfs",
+        .read_only = true,
+        .branch_mounts = &mounts,
+    });
+    try table.add(&wanted);
+    const loaded = (try table.find("pool", "/mnt/pool")) orelse return error.EntryNotFound;
+    try std.testing.expectEqualStrings(&source, text(&loaded.source));
+    try std.testing.expect(wanted.equivalent(&loaded));
+    const persisted = try fixture.read();
+    defer std.testing.allocator.free(persisted);
+    try std.testing.expect(std.mem.indexOf(u8, persisted, "category.create=") == null);
+    try std.testing.expect(std.mem.endsWith(
+        u8,
+        persisted,
+        dependency_prefix ++ "/" ++ @as([max_branch_path - 1]u8, @splat('p')) ++
+            ",x-hivedenz.name=pool 0 0\n",
+    ));
+    try table.remove(&loaded);
+    try std.testing.expect(try table.find("pool", "/mnt/pool") == null);
+}
+
+test "persistent mergerfs rejects nonliteral paths and unrecognized branch syntax" {
+    const bad_sources = [_][]const u8{
+        "/srv/../data=RW",             "/srv//data=RW",           "/srv/data/=RW",    "/=RW",         "srv/data=RW",
+        "/srv/data space=RW",          "/srv/data*=RW",           "/srv/data=RW,10G", "/srv/data=rw", "/srv/data=RW:",
+        "/srv/data=RW::/srv/other=RO", "/srv/data=RW:/srv/other",
+        "/a=RW:/b=RW:/c=RW:/d=RW:/e=RW:/f=RW:/g=RW:/h=RW:/i=RW:" ++
+            "/j=RW:/k=RW:/l=RW:/m=RW:/n=RW:/o=RW:/p=RW:/q=RW",
+    };
+    for (bad_sources) |source| {
+        try std.testing.expectError(error.InvalidName, createEntry(.{
+            .name = "pool",
+            .source = source,
+            .target = "/mnt/pool",
+            .fs_type = "mergerfs",
+            .read_only = true,
+        }));
+    }
+    const bad_mounts = [_][]const u8{
+        "/srv/.", "/srv/%n", "/srv/a,b", "/srv/a\\b", "/srv/\x00data",
+    };
+    for (bad_mounts) |mount| {
+        try std.testing.expectError(error.InvalidName, createEntry(.{
+            .name = "pool",
+            .source = "/srv/data=RW",
+            .target = "/mnt/pool",
+            .fs_type = "mergerfs",
+            .read_only = true,
+            .branch_mounts = &.{mount},
+        }));
+    }
+}
+
+test "persistent mergerfs refuses to adopt a row with disk-check fields" {
+    var fixture = try TestTable.init();
+    defer fixture.deinit();
+    try fixture.replace("/srv/branch=RW /mnt/pool mergerfs " ++
+        "ro,nodev,nosuid,noexec,relatime,nofail,x-hivedenz.name=pool 0 2\n");
+    try std.testing.expectError(error.Conflict, fixture.table().find("pool", "/mnt/pool"));
+}
+
+test "persistent mergerfs does not accept a missing or non-block boot source by name alone" {
+    var fixture = try TestTable.init();
+    defer fixture.deinit();
+    try fixture.replace(
+        "/dev/null /srv/not-block ext4 defaults 0 2\n" ++
+            "/dev/hivedenz-no-such-device /srv/missing ext4 defaults 0 2\n" ++
+            "/srv/elsewhere /srv/bind none bind 0 0\n" ++
+            "UUID=hivedenz-no-such-device /srv/unresolved ext4 defaults 0 2\n",
+    );
+    const table = fixture.table();
+    try std.testing.expect(!try table.hasBootMount("/srv/not-block", "/dev/null", "ext4"));
+    try std.testing.expect(!try table.hasBootMount(
+        "/srv/missing",
+        "/dev/hivedenz-no-such-device",
+        "ext4",
+    ));
+    try std.testing.expect(!try table.hasBootMount("/srv/bind", "/srv/elsewhere", "ext4"));
+    try std.testing.expect(!try table.hasBootMount("/srv/unresolved", "/dev/null", "ext4"));
+    try std.testing.expect(!try table.hasBootMount("/srv/unlisted", "/dev/null", "ext4"));
 }
 
 test "formatting detects Hivedenz persistent sources without matching unmanaged mounts" {

@@ -142,8 +142,9 @@ paths:
       description: >
         Reports kernel filesystem types from /proc/filesystems, the daemon's
         separate mount allowlist, and its supported and enabled formatter targets.
-        Formatting is ext4-only, even if XFS or Btrfs is available for mounting.
-        These lists do not establish that any particular device is eligible.
+        Formatting is ext4-only. The mergerfs capability object reports policy,
+        helper configuration, and current prerequisites independently of kernel
+        inventory. These checks do not guarantee that any particular mount succeeds.
       responses:
         "200":
           description: Kernel, mount and formatter capabilities.
@@ -151,7 +152,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [items, mount_allowlist, formatters]
+                required: [items, mount_allowlist, formatters, mergerfs]
                 properties:
                   items:
                     type: array
@@ -166,6 +167,14 @@ paths:
                   mount_allowlist:
                     type: array
                     items: {type: string}
+                  mergerfs:
+                    type: object
+                    required: [allowed, configured, helper_available, fuse_available]
+                    properties:
+                      allowed: {type: boolean, description: Listed in allowed_filesystems.}
+                      configured: {type: boolean, description: An executable and at least one branch are configured.}
+                      helper_available: {type: boolean, description: The configured launcher passes current availability checks.}
+                      fuse_available: {type: boolean, description: The daemon can currently access the FUSE device.}
                   formatters:
                     type: array
                     items:
@@ -223,6 +232,11 @@ paths:
                 target_id: {$ref: "#/components/schemas/FormatId"}
                 fs_type: {const: ext4}
       responses:
+        "422":
+          description: An unsupported filesystem such as mergerfs returns unsupported_format and no confirmation token.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
         "200":
           description: Display the target and warning before asking for confirmation.
           content:
@@ -418,7 +432,9 @@ paths:
         Lists mounts visible in the daemon's mount namespace, including virtual
         filesystems. This is a non-atomic observation, not an ownership record
         or authorization to unmount. Capacity failures are reported per mount.
-        Opt in to XFS geometry or Btrfs information for the corresponding mounts.
+        Opt in independently to XFS geometry, Btrfs information, or mergerfs
+        information for the corresponding mounts. The kernel-reported device
+        string is informational; a mergerfs instance can set its own source label.
         A probe failure does not affect capacity reporting or remove the item.
       parameters:
         - name: include_xfs_geometry
@@ -430,6 +446,12 @@ paths:
         - name: include_btrfs_info
           in: query
           description: Include filesystem and containing subvolume information only on Btrfs items.
+          schema:
+            type: boolean
+            default: false
+        - name: include_mergerfs_info
+          in: query
+          description: Include live configuration fields only for fuse.mergerfs mounts.
           schema:
             type: boolean
             default: false
@@ -509,14 +531,23 @@ paths:
                         btrfs_info_error:
                           description: Present on opt-in Btrfs items; null on success.
                           enum: [null, mount_changed, access_denied, unsupported, io_failed]
+                        mergerfs_info:
+                          description: Present on opt-in fuse.mergerfs items; null if the probe failed.
+                          oneOf:
+                            - $ref: "#/components/schemas/MergerfsInfo"
+                            - type: "null"
+                        mergerfs_info_error:
+                          description: Present on opt-in fuse.mergerfs items; null on success.
+                          enum: [null, mount_changed, access_denied, unsupported, invalid_data, value_too_large, io_failed]
         default:
           $ref: "#/components/responses/Error"
 
     post:
       operationId: mountDevice
       description: >
-        Mounts a currently present whole block device or partition beneath the
-        configured mount root. Uses nodev, nosuid, noexec and relatime. With persistent=true,
+        Mounts a block filesystem or a mergerfs directory pool beneath the
+        configured mount root. Both use nodev, nosuid, and noexec. For block
+        filesystems, the daemon also uses relatime and, with persistent=true,
         adds a Hivedenz-owned fstab entry using /dev/<device_name>, with nofail
         and fsck pass 0 for XFS and Btrfs or 2 otherwise. Existing entries are not rewritten.
         XFS and Btrfs mounting require the daemon allowlist and kernel support.
@@ -530,64 +561,107 @@ paths:
         Hivedenz-managed loop devices and their partitions cannot be persisted.
         Runtime mounting and fstab updates are not atomic; partial failures
         return explicit errors. Retrying an accepted request can return 409.
+        Mergerfs requires administrator opt-in, a configured launcher, FUSE, and
+        an ordered list of configured branch IDs. It accepts neither a device
+        name nor a subvolume selector. Paths and raw options cannot be submitted.
+        Persistence is limited to branches with verified boot-stable configuration.
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              type: object
-              additionalProperties: false
-              required: [device_name, name, fs_type]
-              properties:
-                device_name:
-                  $ref: "#/components/schemas/Name"
-                  description: Kernel block-device or partition name, such as sdb1 or nvme0n1p2.
-                name:
-                  $ref: "#/components/schemas/Name"
-                fs_type:
-                  $ref: "#/components/schemas/Name"
-                read_only:
-                  type: boolean
-                  default: true
-                persistent:
-                  type: boolean
-                  default: false
-                subvolume_id:
-                  type: integer
-                  minimum: 1
-                  maximum: 18446744073709551615
-                  description: Btrfs only. Omit for the on-disk default; use 5 for the top level.
+              oneOf:
+                - $ref: "#/components/schemas/BlockMountRequest"
+                - $ref: "#/components/schemas/MergerfsMountRequest"
+            examples:
+              block:
+                value: {device_name: sdb1, name: data, fs_type: ext4}
+              pool:
+                value:
+                  name: archive
+                  fs_type: mergerfs
+                  branches: [{id: primary}, {id: archive, mode: RO}]
+                  create_policy: ff
       responses:
         "201":
           description: Mount completed and ownership recorded.
           content:
             application/json:
               schema:
-                type: object
-                required:
-                  - name
-                  - device_path
-                  - mount_path
-                  - fs_type
-                  - read_only
-                  - persistent
-                properties:
-                  name:
-                    type: string
-                  device_path:
-                    type: string
-                  mount_path:
-                    type: string
-                  fs_type:
-                    type: string
-                  read_only:
-                    type: boolean
-                  persistent:
-                    type: boolean
+                oneOf:
+                  - $ref: "#/components/schemas/BlockMountResult"
+                  - $ref: "#/components/schemas/MergerfsMountResult"
+        "409":
+          description: The target is busy, occupied or not owned by this daemon (mount_conflict).
+          $ref: "#/components/responses/Error"
+        "422":
+          description: The filesystem or options are unsupported (invalid_mount), or a branch cannot be persisted (mergerfs_persistence_unsupported).
+          $ref: "#/components/responses/Error"
+        "500":
+          description: The live pool state is uncertain (mergerfs_uncertain), or a verified mount's fstab update failed (mounted_but_persistence_failed).
+          $ref: "#/components/responses/Error"
+        "503":
+          description: The configured helper or FUSE is unavailable (mergerfs_unavailable), or resources are temporarily exhausted.
+          $ref: "#/components/responses/Error"
         default:
           $ref: "#/components/responses/Error"
 
   /storage/mounts/{name}:
+    patch:
+      operationId: updateMergerfsMount
+      description: >
+        Replaces exactly one live setting on a verified mergerfs pool owned by
+        this daemon. The branches field replaces the entire ordered list.
+        Read-only pools cannot be updated. This operation never edits fstab;
+        after remounting from fstab, the saved startup configuration applies.
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/Name"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [branches]
+                  properties:
+                    branches: {$ref: "#/components/schemas/MergerfsBranchesInput"}
+                - type: object
+                  additionalProperties: false
+                  required: [create_policy]
+                  properties:
+                    create_policy: {$ref: "#/components/schemas/MergerfsCreatePolicy"}
+            examples:
+              branches:
+                value: {branches: [{id: archive, mode: NC}, {id: primary}]}
+              policy:
+                value: {create_policy: mfs}
+      responses:
+        "200":
+          description: Effective live settings after readback.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [mergerfs_info]
+                properties:
+                  mergerfs_info: {$ref: "#/components/schemas/MergerfsInfo"}
+        "404":
+          description: The target does not exist (not_found).
+          $ref: "#/components/responses/Error"
+        "409":
+          description: Target is not owned by this daemon or changed (mount_conflict), or the pool is read-only (mergerfs_read_only).
+          $ref: "#/components/responses/Error"
+        "500":
+          description: A live write may have taken effect (mergerfs_uncertain). Inspect live state before retrying.
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+
     delete:
       operationId: unmountDevice
       description: >
@@ -599,6 +673,8 @@ paths:
         or boot are not adopted. Partial failures distinguish completed
         unmounts from failed persistence updates. On systemd hosts, run
         systemctl daemon-reload manually after changing persistent entries.
+        A branch used by a managed mergerfs pool cannot be unmounted. Unmounting
+        the pool does not unmount its branches or remove their data.
       parameters:
         - name: name
           in: path
@@ -613,6 +689,9 @@ paths:
       responses:
         "204":
           description: Unmounted, or the target is already absent.
+        "409":
+          description: The target is busy or unowned (mount_conflict), or a pool depends on the branch (mergerfs_branch_in_use).
+          $ref: "#/components/responses/Error"
         default:
           $ref: "#/components/responses/Error"
 
@@ -636,6 +715,113 @@ components:
       minLength: 1
       maxLength: 64
       pattern: "^[A-Za-z0-9_-]+$"
+
+    BlockMountRequest:
+      type: object
+      additionalProperties: false
+      required: [device_name, name, fs_type]
+      properties:
+        device_name:
+          $ref: "#/components/schemas/Name"
+          description: Kernel block-device or partition name, such as sdb1 or nvme0n1p2.
+        name: {$ref: "#/components/schemas/Name"}
+        fs_type:
+          $ref: "#/components/schemas/Name"
+          not: {const: mergerfs}
+        read_only: {type: boolean, default: true}
+        persistent: {type: boolean, default: false}
+        subvolume_id:
+          type: integer
+          minimum: 1
+          maximum: 18446744073709551615
+          description: Btrfs only. Omit for the on-disk default; use 5 for the top level.
+
+    MergerfsMountRequest:
+      type: object
+      additionalProperties: false
+      required: [name, fs_type, branches]
+      properties:
+        name: {$ref: "#/components/schemas/Name"}
+        fs_type: {const: mergerfs}
+        branches: {$ref: "#/components/schemas/MergerfsBranchesInput"}
+        create_policy: {$ref: "#/components/schemas/MergerfsCreatePolicy"}
+        read_only: {type: boolean, default: true}
+        persistent: {type: boolean, default: false}
+
+    MergerfsBranchMode:
+      type: string
+      enum: [RW, RO, NC]
+      description: RW permits creation and writes, RO prevents writes, NC allows changes to existing files but prevents creation.
+
+    MergerfsBranchesInput:
+      type: array
+      minItems: 1
+      maxItems: 16
+      description: Ordered, unique administrator-configured branch IDs.
+      items:
+        type: object
+        additionalProperties: false
+        required: [id]
+        properties:
+          id: {$ref: "#/components/schemas/Name"}
+          mode:
+            $ref: "#/components/schemas/MergerfsBranchMode"
+            default: RW
+
+    MergerfsCreatePolicy:
+      type: string
+      enum: [ff, mfs, epmfs, pfrd, rand, lfs]
+      description: Allowlisted policy for file creation.
+
+    MergerfsInfo:
+      type: object
+      required: [branches, create_policy]
+      properties:
+        branches:
+          type: array
+          items:
+            type: object
+            required: [path, mode, min_free_space]
+            properties:
+              path: {type: string}
+              mode: {$ref: "#/components/schemas/MergerfsBranchMode"}
+              min_free_space: {type: [string, "null"]}
+        create_policy:
+          type: string
+          description: Effective policy reported by the running instance, including externally configured policies.
+
+    BlockMountResult:
+      type: object
+      additionalProperties: false
+      required: [name, device_path, mount_path, fs_type, read_only, persistent]
+      properties:
+        name: {type: string}
+        device_path: {type: string}
+        mount_path: {type: string}
+        fs_type: {type: string, not: {const: mergerfs}}
+        read_only: {type: boolean}
+        persistent: {type: boolean}
+
+    MergerfsMountResult:
+      type: object
+      additionalProperties: false
+      required: [name, mount_path, fs_type, read_only, persistent, mergerfs_info]
+      properties:
+        name: {type: string}
+        mount_path: {type: string}
+        fs_type: {const: mergerfs}
+        read_only: {type: boolean}
+        persistent: {type: boolean}
+        mergerfs_info: {$ref: "#/components/schemas/MergerfsInfo"}
+      example:
+        name: archive
+        mount_path: /srv/hivedenz/archive
+        fs_type: mergerfs
+        read_only: true
+        persistent: false
+        mergerfs_info:
+          branches: [{path: /srv/data, mode: RW, min_free_space: null}]
+          create_policy: ff
 
     Drive:
       type: object

@@ -14,6 +14,7 @@ pub fn handle(
     try res.json(.{
         .items = listing.items,
         .mount_allowlist = app.storage.allowed_filesystems,
+        .mergerfs = app.storage.mergerfsCapabilities(),
         .formatters = .{.{
             .name = "ext4",
             .supported_targets = format_targets,
