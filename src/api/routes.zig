@@ -19,6 +19,21 @@ pub fn register(
         @import("routes/storage/list_partitions.zig").handle,
         .{},
     );
+    try router.tryPost(
+        "/api/v1/storage/partition-previews",
+        @import("routes/storage/preview_partition.zig").handle,
+        .{},
+    );
+    try router.tryPost(
+        "/api/v1/storage/partitions",
+        @import("routes/storage/create_partition.zig").handle,
+        .{},
+    );
+    try router.tryDelete(
+        "/api/v1/storage/partitions/:name",
+        @import("routes/storage/delete_partition.zig").handle,
+        .{},
+    );
 
     try router.tryGet(
         "/api/v1/storage/filesystem-types",

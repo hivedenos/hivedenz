@@ -56,6 +56,85 @@ paths:
                     items: {$ref: "#/components/schemas/Partition"}
         default:
           $ref: "#/components/responses/Error"
+    post:
+      operationId: createPartition
+      description: >
+        Confirms and applies a create preview. Initializes GPT on a blank disk
+        or adds a Linux data partition to GPT. Does not create a filesystem.
+      parameters:
+        - $ref: "#/components/parameters/PartitionConfirmation"
+      responses:
+        "201":
+          description: The new table was synced and reloaded by Linux.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/PartitionEditTarget"}
+        default:
+          $ref: "#/components/responses/Error"
+
+  /storage/partitions/{name}:
+    delete:
+      operationId: deletePartition
+      description: >
+        Confirms a delete preview for this exact partition. Removes the GPT
+        entry without wiping its data. A disk with an active or protected
+        sibling is not eligible. No request body.
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/Name"}
+        - $ref: "#/components/parameters/PartitionConfirmation"
+      responses:
+        "204":
+          description: The partition was removed and Linux reloaded the table.
+        default:
+          $ref: "#/components/responses/Error"
+
+  /storage/partition-previews:
+    post:
+      operationId: previewPartitionEdit
+      description: >
+        Read-only preview on an authorized disk. Tokens expire after two
+        minutes, are single-use, and bind the operation, disk identity, table
+        and exact partition. Changes are disabled by default.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [operation, disk_name, start_bytes, size_bytes]
+                  properties:
+                    operation: {const: create}
+                    disk_name: {$ref: "#/components/schemas/Name"}
+                    start_bytes: {type: integer, minimum: 1}
+                    size_bytes: {type: integer, minimum: 1}
+                - type: object
+                  additionalProperties: false
+                  required: [operation, disk_name, partition_name]
+                  properties:
+                    operation: {const: delete}
+                    disk_name: {$ref: "#/components/schemas/Name"}
+                    partition_name: {$ref: "#/components/schemas/Name"}
+      responses:
+        "200":
+          description: Show the target and warning before explicitly confirming.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [operation, partition_name, target, confirmation_token, warning]
+                properties:
+                  operation: {enum: [create, delete]}
+                  partition_name: {type: [string, "null"]}
+                  target: {$ref: "#/components/schemas/PartitionEditTarget"}
+                  confirmation_token: {$ref: "#/components/schemas/FormatId"}
+                  warning: {type: string}
+        default:
+          $ref: "#/components/responses/Error"
 
   /storage/filesystem-types:
     get:
@@ -487,6 +566,14 @@ components:
       type: http
       scheme: bearer
 
+  parameters:
+    PartitionConfirmation:
+      name: X-Confirmation-Token
+      in: header
+      required: true
+      description: Single-use token from the preview for this exact operation.
+      schema: {$ref: "#/components/schemas/FormatId"}
+
   schemas:
     Name:
       type: string
@@ -536,6 +623,17 @@ components:
           minimum: 0
           description: Byte offset on the parent device.
         read_only: {type: boolean}
+
+    PartitionEditTarget:
+      type: object
+      required: [disk_name, disk_id, disk_size_bytes, partition_number, start_bytes, size_bytes]
+      properties:
+        disk_name: {$ref: "#/components/schemas/Name"}
+        disk_id: {type: string}
+        disk_size_bytes: {type: integer, minimum: 1}
+        partition_number: {type: integer, minimum: 1}
+        start_bytes: {type: integer, minimum: 1}
+        size_bytes: {type: integer, minimum: 1}
 
     FormatId:
       type: string

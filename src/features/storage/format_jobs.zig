@@ -204,6 +204,12 @@ pub const State = struct {
         return if (self.active) |*work| work.target.overlapsMount(device_name, parent) else false;
     }
 
+    pub fn hasActiveJob(self: *State) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.active != null;
+    }
+
     pub fn status(self: *State, id: Id) !Job {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);

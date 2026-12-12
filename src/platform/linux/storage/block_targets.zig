@@ -125,22 +125,9 @@ pub const Claim = struct {
 };
 
 pub fn list(io: std.Io, allocator: Allocator, policy: Policy) ![]Candidate {
-    const root = try Dir.openDirAbsolute(io, "/sys/block", .{ .iterate = true });
-    defer root.close(io);
     var items: std.ArrayList(Candidate) = .empty;
     defer items.deinit(allocator);
-    var complete_ids = true;
-    var iterator = root.iterate();
-    while (try iterator.next(io)) |entry| {
-        const name = kernelName(entry.name) catch {
-            complete_ids = false;
-            continue;
-        };
-        try discoverDisk(io, allocator, root, name, &items, &complete_ids);
-    }
-    for (items.items) |*candidate| {
-        candidate.reason = authorize(candidate, items.items, complete_ids, policy.disk_ids);
-    }
+    try discover(io, allocator, policy, &items);
     for (items.items) |candidate| {
         if (candidate.reason == null) {
             try applySystemChecks(io, allocator, policy.protected_paths, items.items);
@@ -150,6 +137,162 @@ pub fn list(io: std.Io, allocator: Allocator, policy: Policy) ![]Candidate {
     }
     std.mem.sort(Candidate, items.items, {}, lessThan);
     return items.toOwnedSlice(allocator);
+}
+
+fn discover(
+    io: std.Io,
+    allocator: Allocator,
+    policy: Policy,
+    items: *std.ArrayList(Candidate),
+) !void {
+    const root = try Dir.openDirAbsolute(io, "/sys/block", .{ .iterate = true });
+    defer root.close(io);
+    var complete_ids = true;
+    var iterator = root.iterate();
+    while (try iterator.next(io)) |entry| {
+        const name = kernelName(entry.name) catch {
+            complete_ids = false;
+            continue;
+        };
+        try discoverDisk(io, allocator, root, name, items, &complete_ids);
+    }
+    for (items.items) |*candidate| {
+        candidate.reason = authorize(candidate, items.items, complete_ids, policy.disk_ids);
+    }
+}
+
+/// Returns the approved disk followed by every child, in partition-number order.
+pub fn editTargets(
+    io: std.Io,
+    allocator: Allocator,
+    policy: Policy,
+    disk_name: []const u8,
+) ![]Target {
+    _ = kernelName(disk_name) catch return error.UnsupportedTarget;
+    var items: std.ArrayList(Candidate) = .empty;
+    defer items.deinit(allocator);
+    try discover(io, allocator, policy, &items);
+    const group = try editGroup(items.items, disk_name);
+    try checkEditSystem(io, allocator, policy, group);
+
+    const disk = &group[0].target;
+    const fd = try openDevice(std.mem.sliceTo(&disk.name, 0), disk.device, .{});
+    defer close(fd);
+    try checkEditTable(fd, group);
+
+    const targets = try allocator.alloc(Target, group.len);
+    for (targets, group) |*target, *candidate| target.* = candidate.target;
+    return targets;
+}
+
+pub fn claimEdit(
+    io: std.Io,
+    allocator: Allocator,
+    selected: []const Target,
+    policy: Policy,
+) !Claim {
+    if (selected.len == 0 or selected[0].kind != .disk) return error.UnsupportedTarget;
+    const disk = &selected[0];
+    const name = std.mem.sliceTo(&disk.name, 0);
+    _ = kernelName(name) catch return error.UnsupportedTarget;
+    try revalidateEdit(io, allocator, selected, policy, null);
+    const fd = try openDevice(name, disk.device, .{ .ACCMODE = .RDWR, .EXCL = true });
+    errdefer close(fd);
+    try verifyFd(fd, disk);
+    try revalidateEdit(io, allocator, selected, policy, fd);
+    try verifyFd(fd, disk);
+    return .{ .fd = fd };
+}
+
+fn revalidateEdit(
+    io: std.Io,
+    allocator: Allocator,
+    selected: []const Target,
+    policy: Policy,
+    held_fd: ?linux.fd_t,
+) !void {
+    var items: std.ArrayList(Candidate) = .empty;
+    defer items.deinit(allocator);
+    try discover(io, allocator, policy, &items);
+    const group = try editGroup(items.items, std.mem.sliceTo(&selected[0].name, 0));
+    if (selected.len != group.len) return error.TargetChanged;
+    try checkEditSystem(io, allocator, policy, group);
+    if (held_fd) |fd| {
+        try checkEditTable(fd, group);
+    } else {
+        const disk = &group[0].target;
+        const fd = try openDevice(std.mem.sliceTo(&disk.name, 0), disk.device, .{});
+        defer close(fd);
+        try checkEditTable(fd, group);
+    }
+    try matchEditSnapshot(selected, group);
+}
+
+fn editGroup(items: []Candidate, disk_name: []const u8) ![]Candidate {
+    for (items, 0..) |*item, index| {
+        if (!same(disk_name, std.mem.sliceTo(&item.target.name, 0))) continue;
+        if (item.target.kind != .disk) return error.UnsupportedTarget;
+        var end = index + 1;
+        while (end < items.len and items[end].target.kind == .partition) : (end += 1) {}
+        const group = items[index..end];
+        if (item.reason == .has_partitions) item.reason = null;
+        for (group) |*candidate| {
+            if (candidate.reason == .metadata_unavailable) return error.TargetMetadataUnavailable;
+        }
+        std.mem.sort(Candidate, group[1..], {}, partitionLessThan);
+        return group;
+    }
+    return error.TargetChanged;
+}
+
+fn partitionLessThan(_: void, a: Candidate, b: Candidate) bool {
+    return a.target.partition_number < b.target.partition_number;
+}
+
+fn matchEditSnapshot(selected: []const Target, group: []const Candidate) !void {
+    if (selected.len != group.len) return error.TargetChanged;
+    for (selected, group) |*expected, *actual| {
+        if (!expected.eql(actual.target)) return error.TargetChanged;
+    }
+}
+
+fn checkEditSystem(
+    io: std.Io,
+    allocator: Allocator,
+    policy: Policy,
+    group: []Candidate,
+) !void {
+    try checkEditCandidates(group);
+    try applySystemChecks(io, allocator, policy.protected_paths, group);
+    for (group) |*candidate| try enforce(candidate.reason);
+}
+
+fn checkEditCandidates(group: []const Candidate) !void {
+    const disk = &group[0].target;
+    for (group) |*candidate| try enforce(candidate.reason);
+    if (disk.sector_bytes < 512 or !std.math.isPowerOfTwo(disk.sector_bytes)) {
+        return error.UnsupportedGeometry;
+    }
+    for (group, 0..) |*candidate, index| {
+        const target = &candidate.target;
+        if (target.start_bytes % disk.sector_bytes != 0 or
+            target.size_bytes % disk.sector_bytes != 0) return error.UnsupportedGeometry;
+        if (index == 0) continue;
+        // Refuse ambiguous kernel topology even when the reported extents do not overlap.
+        if (target.partition_number <= group[index - 1].target.partition_number or
+            !sameZ(&target.parent_name, &disk.name)) return error.TargetMetadataUnavailable;
+        for (group[0..index]) |*previous| {
+            if (target.device.eql(previous.target.device) or
+                sameZ(&target.name, &previous.target.name)) return error.TargetMetadataUnavailable;
+        }
+    }
+}
+
+fn checkEditTable(fd: linux.fd_t, group: []Candidate) !void {
+    const disk = &group[0].target;
+    try verifyFd(fd, disk);
+    if (try probePartitionTableMode(fd, group[1..], .edit)) return error.ProtectedTarget;
+    try verifyFd(fd, disk);
 }
 
 pub fn claim(io: std.Io, allocator: Allocator, selected: Target, policy: Policy) !Claim {
@@ -172,17 +315,21 @@ fn revalidate(io: std.Io, allocator: Allocator, selected: Target, policy: Policy
         if (!sameZ(&candidate.target.name, &selected.name)) continue;
         if (candidate.reason == .metadata_unavailable) return error.TargetMetadataUnavailable;
         if (!selected.eql(candidate.target)) return error.TargetChanged;
-        return switch (candidate.reason orelse return) {
-            .metadata_unavailable => unreachable,
-            .unsupported_target, .has_partitions => error.UnsupportedTarget,
-            .unsupported_geometry => error.UnsupportedGeometry,
-            .missing_disk_id, .ambiguous_disk_id, .disk_not_allowed => error.TargetNotAllowed,
-            .protected_device => error.ProtectedTarget,
-            .read_only => error.ReadOnly,
-            .busy => error.Busy,
-        };
+        return enforce(candidate.reason);
     }
     return error.TargetChanged;
+}
+
+fn enforce(reason: ?Reason) !void {
+    return switch (reason orelse return) {
+        .metadata_unavailable => error.TargetMetadataUnavailable,
+        .unsupported_target, .has_partitions => error.UnsupportedTarget,
+        .unsupported_geometry => error.UnsupportedGeometry,
+        .missing_disk_id, .ambiguous_disk_id, .disk_not_allowed => error.TargetNotAllowed,
+        .protected_device => error.ProtectedTarget,
+        .read_only => error.ReadOnly,
+        .busy => error.Busy,
+    };
 }
 
 fn openDevice(name: [:0]const u8, expected: Device, flags: linux.O) !linux.fd_t {
@@ -447,16 +594,34 @@ fn containsFirmware(disk: *const Target, partitions: []Candidate) !bool {
 }
 
 fn probePartitionTable(fd: linux.fd_t, partitions: []Candidate) !bool {
+    return probePartitionTableMode(fd, partitions, .format);
+}
+
+fn probePartitionTableMode(
+    fd: linux.fd_t,
+    partitions: []Candidate,
+    mode: enum { format, edit },
+) !bool {
     const probe = blkid.blkid_new_probe() orelse return error.TargetMetadataUnavailable;
     defer blkid.blkid_free_probe(probe);
     if (blkid.blkid_probe_set_device(probe, fd, 0, 0) != 0) return error.TargetMetadataUnavailable;
-    const table = blkid.blkid_probe_get_partitions(probe) orelse return error.TargetMetadataUnavailable;
-    const main_table = blkid.blkid_partlist_get_table(table) orelse return error.TargetMetadataUnavailable;
+    const table = blkid.blkid_probe_get_partitions(probe) orelse {
+        // The binary probe returns null both for errors and an absent table. Use
+        // the status-bearing probe to allow only the latter, and only without
+        // kernel children. The GPT editor independently checks for signatures.
+        if (mode != .edit or partitions.len != 0) return error.TargetMetadataUnavailable;
+        if (blkid.blkid_probe_enable_superblocks(probe, 0) != 0 or
+            blkid.blkid_probe_enable_partitions(probe, 1) != 0 or
+            blkid.blkid_do_fullprobe(probe) != 1) return error.TargetMetadataUnavailable;
+        return false;
+    };
+    const main_table = blkid.blkid_partlist_get_table(table) orelse
+        return error.TargetMetadataUnavailable;
     const scheme = try blkidText(blkid.blkid_parttable_get_type(main_table));
     const gpt = same(scheme, "gpt");
     if (!gpt and !same(scheme, "dos")) return error.TargetMetadataUnavailable;
     // A hybrid GPT can also carry independently typed primary MBR entries.
-    if (gpt and try primaryMbrEfi(fd)) return true;
+    if (gpt and try primaryMbrEfi(fd, mode == .edit)) return true;
 
     const count = std.math.cast(usize, blkid.blkid_partlist_numof_partitions(table)) orelse
         return error.TargetMetadataUnavailable;
@@ -475,6 +640,7 @@ fn probePartitionTable(fd: linux.fd_t, partitions: []Candidate) !bool {
         }
     }
 
+    if (mode == .edit and !gpt) return error.UnsupportedTarget;
     if (count != partitions.len) return error.TargetMetadataUnavailable;
     for (partitions) |*partition| {
         const snapshot = &partition.target;
@@ -490,9 +656,17 @@ fn probePartitionTable(fd: linux.fd_t, partitions: []Candidate) !bool {
             return error.TargetMetadataUnavailable;
         }
         const id = std.mem.sliceTo(&snapshot.partition_uuid, 0);
-        if (id.len != 0) {
+        if (mode == .edit or id.len != 0) {
             const uuid = try blkidText(blkid.blkid_partition_get_uuid(entry));
-            if (!std.ascii.eqlIgnoreCase(id, uuid)) return error.TargetMetadataUnavailable;
+            if (id.len != 0 and !std.ascii.eqlIgnoreCase(id, uuid)) {
+                return error.TargetMetadataUnavailable;
+            }
+            if (mode == .edit) {
+                if (!isUuid(uuid)) return error.TargetMetadataUnavailable;
+                // Linux need not publish PARTUUID in sysfs, but the edit snapshot must
+                // still notice an on-disk identity change.
+                snapshot.partition_uuid = try fixed(Text, uuid);
+            }
         }
         const size_bytes = try std.math.mul(u64, size, 512);
         if (blkid.blkid_partition_is_extended(entry) != 0) {
@@ -512,14 +686,30 @@ fn blkidText(text: [*c]const u8) ![]const u8 {
     return std.mem.span(text);
 }
 
-fn primaryMbrEfi(fd: linux.fd_t) !bool {
+fn primaryMbrEfi(fd: linux.fd_t, require_protective: bool) !bool {
     var sector: [512]u8 = undefined;
     if (try checked(linux.pread(fd, &sector, sector.len, 0)) != sector.len) {
         return error.TargetMetadataUnavailable;
     }
-    if (sector[510] != 0x55 or sector[511] != 0xaa) return false;
+    if (sector[510] != 0x55 or sector[511] != 0xaa) {
+        if (require_protective) return error.UnsupportedTarget;
+        return false;
+    }
+    var protective_count: usize = 0;
+    var other_entry = false;
     for (0..4) |index| {
-        if (sector[446 + 16 * index + 4] == 0xef) return true;
+        const offset = 446 + 16 * index;
+        const entry = sector[offset..][0..16];
+        switch (entry[4]) {
+            0xef => return true,
+            0xee => protective_count += 1,
+            else => if (!std.mem.allEqual(u8, entry, 0)) {
+                other_entry = true;
+            },
+        }
+    }
+    if (require_protective and (protective_count != 1 or other_entry)) {
+        return error.UnsupportedTarget;
     }
     return false;
 }
@@ -1094,6 +1284,88 @@ test "authorization rejects an ID shared with a different disk's serial" {
     try std.testing.expectEqual(.metadata_unavailable, authorize(&items[2], &items, false, allowed));
 }
 
+test "edit guard admits partitioned disks only when every member passes policy" {
+    const name = try kernelName("sda");
+    const id = try fixed(Text, "naa.4455");
+    const allowed = &.{"naa.4455"};
+    const disk: Device = .{ .major = 8, .minor = 0 };
+    var items = [_]Candidate{
+        .{ .target = .{
+            .name = name,
+            .parent_name = name,
+            .disk_id = id,
+            .device = disk,
+            .disk = disk,
+            .sector_bytes = 512,
+            .size_bytes = 16384,
+        }, .reason = .has_partitions },
+        .{ .target = .{
+            .kind = .partition,
+            .name = try kernelName("sda2"),
+            .parent_name = name,
+            .disk_id = id,
+            .disk = disk,
+            .device = .{ .major = 8, .minor = 2 },
+            .partition_number = 2,
+            .start_bytes = 8192,
+            .size_bytes = 4096,
+        } },
+        .{ .target = .{
+            .kind = .partition,
+            .name = try kernelName("sda1"),
+            .parent_name = name,
+            .disk_id = id,
+            .disk = disk,
+            .device = .{ .major = 8, .minor = 1 },
+            .partition_number = 1,
+            .start_bytes = 4096,
+            .size_bytes = 4096,
+        } },
+    };
+    try std.testing.expectEqual(.has_partitions, authorize(&items[0], &items, true, allowed));
+    const group = try editGroup(&items, "sda");
+    try checkEditCandidates(group);
+    var snapshot: [3]Target = undefined;
+    for (&snapshot, group) |*target, *candidate| target.* = candidate.target;
+    try std.testing.expectEqual(Kind.disk, snapshot[0].kind);
+    try std.testing.expectEqual(@as(u32, 1), snapshot[1].partition_number);
+    try std.testing.expectEqual(@as(u32, 2), snapshot[2].partition_number);
+
+    var system: System = .{
+        .io = std.testing.io,
+        .allocator = std.testing.allocator,
+        .mounts = "",
+        .blocks = undefined,
+    };
+    defer system.busy.deinit(system.allocator);
+    defer system.protected.deinit(system.allocator);
+    try system.busy.put(system.allocator, group[2].target.device, {});
+    for (group) |*candidate| candidate.reason = system.reason(&candidate.target);
+    try std.testing.expectError(error.Busy, checkEditCandidates(group));
+    try system.busy.put(system.allocator, disk, {});
+    try std.testing.expectEqual(.busy, system.reason(&group[0].target));
+    try system.protected.put(system.allocator, disk, {});
+    for (group) |*candidate| candidate.reason = system.reason(&candidate.target);
+    try std.testing.expectError(error.ProtectedTarget, checkEditCandidates(group));
+
+    for (group) |*candidate| candidate.reason = null;
+    group[2].reason = .read_only;
+    try std.testing.expectError(error.ReadOnly, checkEditCandidates(group));
+    group[2].reason = .metadata_unavailable;
+    try std.testing.expectError(error.TargetMetadataUnavailable, editGroup(&items, "sda"));
+    group[2].reason = .unsupported_target;
+    try std.testing.expectError(error.UnsupportedTarget, checkEditCandidates(group));
+    group[2].reason = null;
+
+    try matchEditSnapshot(&snapshot, group);
+    try std.testing.expectError(error.TargetChanged, matchEditSnapshot(&snapshot, group[0..2]));
+    group[2].target.sysfs_inode += 1;
+    try std.testing.expectError(error.TargetChanged, matchEditSnapshot(&snapshot, group));
+    group[2].target.sysfs_inode -= 1;
+    group[2].target.start_bytes += 512;
+    try std.testing.expectError(error.TargetChanged, matchEditSnapshot(&snapshot, group));
+}
+
 test "overlapping sibling extents are rejected while adjacent extents are safe" {
     var partitions = [_]Candidate{
         .{ .target = .{ .start_bytes = 512, .size_bytes = 4096 } },
@@ -1150,6 +1422,7 @@ test "partition-table checks protect MBR EFI and reject unmatched partition geom
     const file = try fixture.dir.createFile(io, "table.img", .{ .read = true });
     defer file.close(io);
     try file.setLength(io, 64 * 1024 * 1024);
+    try std.testing.expect(!try probePartitionTableMode(file.handle, &.{}, .edit));
     var mbr: [512]u8 = @splat(0);
     const type_offset = 446 + 4;
     mbr[type_offset] = 0xef;
@@ -1164,13 +1437,26 @@ test "partition-table checks protect MBR EFI and reject unmatched partition geom
         .size_bytes = 8192 * 512,
     } }};
     try std.testing.expect(try probePartitionTable(file.handle, &partitions));
+    try std.testing.expect(try probePartitionTableMode(file.handle, &partitions, .edit));
 
     mbr[type_offset] = 0x83;
     try file.writePositionalAll(io, &mbr, 0);
     try std.testing.expect(!try probePartitionTable(file.handle, &partitions));
+    try std.testing.expectError(
+        error.UnsupportedTarget,
+        probePartitionTableMode(file.handle, &partitions, .edit),
+    );
     partitions[0].target.start_bytes += 512;
     try std.testing.expectError(
         error.TargetMetadataUnavailable,
         probePartitionTable(file.handle, &partitions),
     );
+
+    // A non-EFI hybrid MBR may still alias GPT disk extents.
+    mbr[type_offset + 16] = 0xee;
+    try file.writePositionalAll(io, &mbr, 0);
+    try std.testing.expectError(error.UnsupportedTarget, primaryMbrEfi(file.handle, true));
+    mbr[type_offset] = 0xef;
+    try file.writePositionalAll(io, &mbr, 0);
+    try std.testing.expect(try primaryMbrEfi(file.handle, true));
 }

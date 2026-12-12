@@ -25,6 +25,15 @@ pub fn build(b: *std.Build) void {
     ext4_native.linkSystemLibrary("ext2fs", .{ .use_pkg_config = .force });
     ext4_native.linkSystemLibrary("blkid", .{ .use_pkg_config = .force });
 
+    const partition_native = b.addTranslateC(.{
+        .root_source_file = b.path("src/platform/linux/bindings/partition_native.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    partition_native.linkSystemLibrary("fdisk", .{ .use_pkg_config = .force });
+    partition_native.linkSystemLibrary("blkid", .{ .use_pkg_config = .force });
+
     const exe = b.addExecutable(.{
         .name = "hivedenz",
         .root_module = b.createModule(.{
@@ -44,6 +53,10 @@ pub fn build(b: *std.Build) void {
                 .{
                     .name = "ext4_native",
                     .module = ext4_native.createModule(),
+                },
+                .{
+                    .name = "partition_native",
+                    .module = partition_native.createModule(),
                 },
             },
         }),

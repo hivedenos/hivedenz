@@ -168,6 +168,85 @@ pub fn from(res: *httpz.Response, err: anyerror) void {
             "The target is protected, read-only, not allowed, or unsupported.",
         ),
 
+        error.PartitionEditsDisabled => send(
+            res,
+            503,
+            "partition_edits_disabled",
+            "Partition changes are disabled.",
+        ),
+        error.PartitionPreviewCapacity => send(
+            res,
+            503,
+            "partition_preview_capacity",
+            "Too many pending confirmations. Wait for them to expire.",
+        ),
+        error.PartitionConfirmationInvalid => send(
+            res,
+            409,
+            "partition_confirmation_invalid",
+            "The confirmation is unknown, expired, used, or belongs to another operation.",
+        ),
+        error.PartitionTargetChanged => send(
+            res,
+            409,
+            "partition_target_changed",
+            "The device or partition table changed. Request a new preview.",
+        ),
+        error.PartitionEditBusy => send(
+            res,
+            409,
+            "partition_edit_busy",
+            "The disk or one of its partitions is in use, or a format job is active.",
+        ),
+        error.PartitionPersistentMount => send(
+            res,
+            409,
+            "partition_persistent_mount",
+            "Remove Hivedenz persistent mount entries for the disk and its partitions first.",
+        ),
+        error.PartitionTargetUnavailable => send(
+            res,
+            503,
+            "partition_target_unavailable",
+            "Could not verify the disk or read its partition table.",
+        ),
+        error.PartitionTargetIneligible => send(
+            res,
+            422,
+            "partition_target_ineligible",
+            "The disk or a partition is protected, read-only, not allowed, or unsupported.",
+        ),
+        error.PartitionNotFound => send(
+            res,
+            404,
+            "partition_not_found",
+            "The partition is not present on the selected disk.",
+        ),
+        error.UnsupportedPartitionTable, error.CorruptPartitionTable => send(
+            res,
+            422,
+            "unsupported_partition_table",
+            "The disk must have a valid supported GPT or be blank.",
+        ),
+        error.InvalidPartitionRange, error.PartitionOverlap, error.PartitionTableFull => send(
+            res,
+            422,
+            "invalid_partition_layout",
+            "The range is invalid, overlaps an existing partition, or the table is full.",
+        ),
+        error.PartitionWriteFailed => send(
+            res,
+            500,
+            "partition_write_uncertain",
+            "The disk may have changed. Inspect the on-disk table before retrying.",
+        ),
+        error.PartitionRereadFailed => send(
+            res,
+            500,
+            "partition_rescan_failed",
+            "The table was written, but Linux could not reload it. Inspect the disk and kernel state before retrying.",
+        ),
+
         error.UnsupportedMediaType => send(
             res,
             415,

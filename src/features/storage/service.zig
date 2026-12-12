@@ -6,6 +6,7 @@ const fstab = @import("../../platform/linux/storage/fstab.zig");
 const loop = @import("../../platform/linux/storage/loop.zig");
 const drives = @import("../../platform/linux/storage/drives.zig");
 const format_jobs = @import("format_jobs.zig");
+const partition_edits = @import("partition_edits.zig");
 
 const linux = std.os.linux;
 
@@ -71,6 +72,7 @@ pub const Service = struct {
     loop_root: ?linux.fd_t,
     loops: std.AutoHashMapUnmanaged(LoopId, LoopRecord) = .empty,
     formatter: ?*format_jobs.State = null,
+    partition_editor: ?partition_edits.State = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -104,6 +106,7 @@ pub const Service = struct {
     }
     pub fn deinit(self: *Service) void {
         if (self.formatter) |formatter| formatter.stop();
+        if (self.partition_editor) |*editor| editor.deinit();
         var keys = self.owned.keyIterator();
         while (keys.next()) |key| {
             self.allocator.free(key.*);
@@ -130,6 +133,49 @@ pub const Service = struct {
             config_path,
             .{ config.token_file, config.state_root, self.root },
         );
+    }
+
+    pub fn startPartitionEdits(self: *Service, config: Config, config_path: []const u8) !void {
+        if (!config.enable_partition_edits) return;
+        self.partition_editor = try partition_edits.State.init(
+            self.allocator,
+            self.io,
+            config.partition_disk_ids,
+            config_path,
+            .{ config.token_file, config.state_root, self.root },
+        );
+    }
+
+    pub fn previewPartitionEdit(
+        self: *Service,
+        scratch: std.mem.Allocator,
+        disk_name: []const u8,
+        request: partition_edits.Request,
+    ) !partition_edits.Preview {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const editor = if (self.partition_editor) |*state| state else return error.PartitionEditsDisabled;
+        try self.checkPartitionEditAvailability();
+        return editor.preview(scratch, disk_name, request) catch |err| return partitionError(err);
+    }
+
+    pub fn applyPartitionEdit(
+        self: *Service,
+        scratch: std.mem.Allocator,
+        token: types.FormatId,
+        delete_name: ?[]const u8,
+    ) !partition_edits.Details {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const editor = if (self.partition_editor) |*state| state else return error.PartitionEditsDisabled;
+        try self.checkPartitionEditAvailability();
+        return editor.apply(scratch, token, delete_name) catch |err| return partitionError(err);
+    }
+
+    fn checkPartitionEditAvailability(self: *Service) !void {
+        if (self.formatter) |formatter| {
+            if (formatter.hasActiveJob()) return error.PartitionEditBusy;
+        }
     }
 
     pub fn queueFormat(self: *Service, token: types.FormatId) !types.FormatId {
@@ -521,6 +567,16 @@ pub const Service = struct {
         return false;
     }
 };
+
+fn partitionError(err: anyerror) anyerror {
+    return switch (err) {
+        error.TargetMetadataUnavailable, error.PartitionProbeFailed, error.AccessDenied, error.PermissionDenied => error.PartitionTargetUnavailable,
+        error.UnsupportedTarget, error.TargetNotAllowed, error.ProtectedTarget, error.UnsupportedGeometry, error.ReadOnly => error.PartitionTargetIneligible,
+        error.TargetChanged, error.PartitionTableChanged => error.PartitionTargetChanged,
+        error.Busy => error.PartitionEditBusy,
+        else => err,
+    };
+}
 
 test "loop REST response includes a string ID and canonical device path" {
     const view: LoopView = .{
