@@ -15,6 +15,12 @@ pub fn register(
     );
 
     try router.tryGet(
+        "/api/v1/storage/partitions",
+        @import("routes/storage/list_partitions.zig").handle,
+        .{},
+    );
+
+    try router.tryGet(
         "/api/v1/storage/filesystem-types",
         @import("routes/storage/list_filesystem_types.zig").handle,
         .{},

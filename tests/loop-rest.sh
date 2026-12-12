@@ -173,6 +173,10 @@ if [[ ${HIVEDENZ_DISPOSABLE_EXT4_VM:-} == yes ]]; then
     part_device=$(jq -er '.device_path | select(test("^/dev/loop[0-9]+$"))' "$body")
     backing=$(losetup --noheadings --raw --output BACK-FILE -- "$part_device")
     [[ $backing -ef $partitioned && -b ${part_device}p1 ]]
+    api 200 "$base/partitions"
+    jq -e --arg parent "${part_device##*/}" --arg part "${part_device}p1" \
+        '.items | any(.parent_name == $parent and .device_path == $part and .partition_number == 1)' \
+        "$body" >/dev/null
     part_payload=$(jq -nc --arg dev "${part_device##*/}p1" \
         '{name:"loop-partition",device_name:$dev,fs_type:"ext4"}')
     json 422 "$(jq -c '.persistent = true' <<<"$part_payload")" "$base/mounts"

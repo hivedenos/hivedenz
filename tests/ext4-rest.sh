@@ -80,6 +80,17 @@ if [[ $mode == api ]]; then
     jq -e '(.items | type == "array") and (.mount_allowlist | index("ext4") != null)
         and .formatters == [{name:"ext4",supported_targets:["disk","partition"],enabled_targets:[]}]' \
         "$work/body" >/dev/null
+    request 401 "$base/partitions"
+    api 200 "$base/partitions"
+    jq -e '(.items | type == "array") and
+        ([.items[].name] | . == sort) and
+        all(.items[];
+            .device_path == ("/dev/" + .name) and
+            (.parent_name | type == "string" and length > 0) and
+            (.partition_number | type == "number" and . > 0) and
+            (.size_bytes | type == "number" and . >= 0) and
+            (.start_bytes | type == "number" and . >= 0) and
+            (.read_only | type == "boolean"))' "$work/body" >/dev/null
     request 401 "$base/format-targets"
     request 401 -X POST "$base/format-previews"
     request 401 -X POST "$base/format-jobs"
@@ -104,7 +115,7 @@ if [[ $mode == api ]]; then
     api 404 "$base/format-jobs/00000000000000000000000000000000"
     json 409 '{"confirmation_token":"00000000000000000000000000000000","erase_confirmed":true}' "$base/format-jobs"
     jq -e '.error.code == "format_confirmation_invalid"' "$work/body" >/dev/null
-    echo 'Ext4 capability discovery, authentication, validation and opt-in admission passed.'
+    echo 'Partition inventory and ext4 API discovery, authentication and validation passed.'
     exit
 fi
 
@@ -188,6 +199,18 @@ done
 [[ $part_path == "${parent_path}1" && $sibling_path == "${parent_path}2" && $whole_path != "$parent_path" ]]
 [[ $(<"/sys/block/${whole_path##*/}/serial") == hv-ext4-whole ]]
 [[ $(<"/sys/block/${parent_path##*/}/serial") == hv-ext4-parts ]]
+api 200 "$base/partitions"
+jq -e --arg parent "${parent_path##*/}" --arg part "$part_path" --arg sibling "$sibling_path" '
+    [.items[] | select(.parent_name == $parent)] |
+    length == 2 and
+    any(.[]; .device_path == $part and .partition_number == 1 and
+        .size_bytes == 67108864 and .start_bytes == 1048576 and .read_only == false) and
+    any(.[]; .device_path == $sibling and .partition_number == 2)
+' "$work/body" >/dev/null
+api 200 "$base/drives"
+jq -e --arg parent "$parent_path" --arg part "$part_path" '
+    .items | any(.device_path == $parent) and all(.device_path != $part)
+' "$work/body" >/dev/null
 [[ $(jq -r '.reason' <<<"$parent") == has_partitions ]]
 base_layout=$(sfdisk --dump "$parent_path")
 base_sibling=$(sha256sum "$sibling_path")
@@ -216,6 +239,10 @@ for path in "$whole_path" "$part_path"; do
     api 200 "$base/mounts"
     jq -e --arg dev "$path" --arg point "$point" \
         '.items | any(.device == $dev and .mount_path == $point)' "$work/body" >/dev/null
+    if [[ $path == "$part_path" ]]; then
+        api 200 "$base/partitions"
+        jq -e --arg dev "$path" '.items | any(.device_path == $dev)' "$work/body" >/dev/null
+    fi
     json 409 "$(jq -c '.name = "duplicate"' <<<"$payload")" "$base/mounts"
     printf 'hivedenz-ext4\n' >"$point/sentinel"
     if [[ $path == "$whole_path" ]]; then
@@ -312,4 +339,4 @@ first_uuid=$(blkid -p -s UUID -o value "$whole_path")
 job_for "$(find_target hv-ext4-whole disk)"
 check_fs "$whole_path"
 [[ $(blkid -p -s UUID -o value "$whole_path") != "$first_uuid" ]]
-echo 'Ext4 format jobs, isolation, fsck and whole-disk and partition REST mount round trips passed.'
+echo 'Partition inventory, ext4 jobs, fsck and REST mount round trips passed.'

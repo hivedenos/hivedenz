@@ -34,6 +34,29 @@ paths:
         default:
           $ref: "#/components/responses/Error"
 
+  /storage/partitions:
+    get:
+      operationId: listPartitions
+      description: >
+        Lists present Linux block-device partitions, including mounted and
+        virtual partitions, sorted by kernel name. Available independently of
+        formatting configuration. Presence does not imply a partition is safe
+        to format or that its conventional /dev node is accessible.
+      responses:
+        "200":
+          description: Non-atomic snapshot of present partitions.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: "#/components/schemas/Partition"}
+        default:
+          $ref: "#/components/responses/Error"
+
   /storage/filesystem-types:
     get:
       operationId: listFilesystemTypes
@@ -492,6 +515,27 @@ components:
           type: boolean
         read_only:
           type: boolean
+
+    Partition:
+      type: object
+      required: [name, device_path, parent_name, partition_number, size_bytes, start_bytes, read_only]
+      properties:
+        name:
+          type: string
+          description: Kernel partition name; use this as device_name when mounting.
+          example: nvme0n1p2
+        device_path: {type: string}
+        parent_name:
+          type: string
+          description: Kernel name of the whole block device.
+          example: nvme0n1
+        partition_number: {type: integer, minimum: 1}
+        size_bytes: {type: integer, minimum: 0}
+        start_bytes:
+          type: integer
+          minimum: 0
+          description: Byte offset on the parent device.
+        read_only: {type: boolean}
 
     FormatId:
       type: string

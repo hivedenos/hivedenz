@@ -4,6 +4,7 @@ const types = @import("types.zig");
 const Config = @import("../../config.zig").Config;
 const fstab = @import("../../platform/linux/storage/fstab.zig");
 const loop = @import("../../platform/linux/storage/loop.zig");
+const drives = @import("../../platform/linux/storage/drives.zig");
 const format_jobs = @import("format_jobs.zig");
 
 const linux = std.os.linux;
@@ -474,18 +475,8 @@ pub const Service = struct {
             return error.Conflict;
         }
 
-        // A partition's sysfs directory is a child of its whole block device.
-        const number = dir.readFile(self.io, "partition", &buffer) catch |err| switch (err) {
-            error.FileNotFound => return null,
-            else => return err,
-        };
-        if ((std.fmt.parseInt(u32, std.mem.trim(u8, number, " \t\r\n"), 10) catch 0) == 0) {
-            return error.IoFailure;
-        }
-        const parent = try dir.openDir(self.io, "..", .{});
-        defer parent.close(self.io);
-        const length = try parent.realPath(self.io, parent_buffer);
-        return std.fs.path.basename(parent_buffer[0..length]);
+        const partition = try drives.partitionLink(self.io, dir, parent_buffer) orelse return null;
+        return partition.parent_name;
     }
 
     fn deviceMounted(
