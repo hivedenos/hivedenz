@@ -34,6 +34,16 @@ pub fn build(b: *std.Build) void {
     partition_native.linkSystemLibrary("fdisk", .{ .use_pkg_config = .force });
     partition_native.linkSystemLibrary("blkid", .{ .use_pkg_config = .force });
 
+    const xfs_native = b.addTranslateC(.{
+        .root_source_file = b.path("src/platform/linux/bindings/xfs_native.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    if (b.option([]const u8, "xfs-include-dir", "Include directory containing xfs/xfs_fs.h")) |path| {
+        xfs_native.addSystemIncludePath(.{ .cwd_relative = path });
+    }
+
     const exe = b.addExecutable(.{
         .name = "hivedenz",
         .root_module = b.createModule(.{
@@ -58,6 +68,10 @@ pub fn build(b: *std.Build) void {
                     .name = "partition_native",
                     .module = partition_native.createModule(),
                 },
+                .{
+                    .name = "xfs_native",
+                    .module = xfs_native.createModule(),
+                },
             },
         }),
     });
@@ -76,6 +90,8 @@ pub fn build(b: *std.Build) void {
 
     const exe_tests = b.addTest(.{
         .root_module = exe.root_module,
+        .filters = b.option([]const []const u8, "test-filter", "Filter unit tests by name") orelse
+            &.{},
     });
     const run_tests = b.addRunArtifact(exe_tests);
 

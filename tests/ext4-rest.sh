@@ -46,7 +46,8 @@ start() {
     jq -n --arg token "$work/token" --arg mount "$work/mounts" --arg state "$work/state" \
         --argjson port "$port" --argjson enabled "$enabled" --argjson ids "$ids" \
         '{port:$port,token_file:$token,mount_root:$mount,state_root:$state,
-          enable_ext4_format:$enabled,format_disk_ids:$ids}' >"$work/config.json"
+          enable_ext4_format:$enabled,format_disk_ids:$ids,
+          allowed_filesystems:["ext4","xfs"]}' >"$work/config.json"
     "$bin" serve "$work/config.json" >"$work/server.log" 2>&1 &
     pid=$!
     api 200 --retry 4 --retry-connrefused --retry-delay 1 "$base/filesystem-types"
@@ -75,9 +76,16 @@ json() {
     api "$expected" -H 'Content-Type: application/json' --data "$data" "$@"
 }
 
+reject_xfs_format() {
+    json 422 '{"target_id":"00000000000000000000000000000000","fs_type":"xfs"}' "$base/format-previews"
+    jq -e '.error.code == "unsupported_format" and (has("confirmation_token") | not)' "$work/body" >/dev/null
+    json 400 '{"confirmation_token":"00000000000000000000000000000000","erase_confirmed":true,"fs_type":"xfs"}' "$base/format-jobs"
+    jq -e '.error.code == "invalid_request" and (has("id") | not)' "$work/body" >/dev/null
+}
+
 if [[ $mode == api ]]; then
     start false '[]'
-    jq -e '(.items | type == "array") and (.mount_allowlist | index("ext4") != null)
+    jq -e '(.items | type == "array") and .mount_allowlist == ["ext4","xfs"]
         and .formatters == [{name:"ext4",supported_targets:["disk","partition"],enabled_targets:[]}]' \
         "$work/body" >/dev/null
     request 401 "$base/partitions"
@@ -100,6 +108,7 @@ if [[ $mode == api ]]; then
     api 415 --data 'a=b' "$base/format-previews"
     json 400 '{"target_id":"a","fs_type":"ext4","device_path":"/dev/sda"}' "$base/format-previews"
     json 503 '{"target_id":"00000000000000000000000000000000","fs_type":"ext4"}' "$base/format-previews"
+    reject_xfs_format
     json 400 '{"confirmation_token":"a"}' "$base/format-jobs"
     json 400 '{"confirmation_token":"00000000000000000000000000000000","erase_confirmed":false}' "$base/format-jobs"
     json 503 '{"confirmation_token":"00000000000000000000000000000000","erase_confirmed":true}' "$base/format-jobs"
@@ -109,7 +118,9 @@ if [[ $mode == api ]]; then
     kill "$pid" && wait "$pid" || true
     pid=
     start true '["no-test-disk-authorized"]'
-    jq -e '.formatters[0].enabled_targets == ["disk","partition"]' "$work/body" >/dev/null
+    jq -e '.formatters == [{name:"ext4",supported_targets:["disk","partition"],enabled_targets:["disk","partition"]}]' \
+        "$work/body" >/dev/null
+    reject_xfs_format
     api 200 "$base/format-targets"
     jq -e 'all(.items[]; .eligible == false)' "$work/body" >/dev/null
     api 404 "$base/format-jobs/00000000000000000000000000000000"

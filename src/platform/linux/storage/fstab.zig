@@ -155,6 +155,7 @@ test "persistent entry lookup survives replacement and removal preserves unrelat
     const added = try fixture.read();
     defer std.testing.allocator.free(added);
     try std.testing.expect(std.mem.startsWith(u8, added, original));
+    try std.testing.expect(std.mem.endsWith(u8, added, " 0 2\n"));
     try table.add(&wanted);
     const repeated = try fixture.read();
     defer std.testing.allocator.free(repeated);
@@ -167,6 +168,32 @@ test "persistent entry lookup survives replacement and removal preserves unrelat
     try std.testing.expectEqualStrings("ext4", text(&loaded.fs_type));
     try std.testing.expectEqual(@as(c_int, 1), loaded.read_only);
     try table.remove(&loaded);
+    try table.remove(&loaded);
+    const removed = try fixture.read();
+    defer std.testing.allocator.free(removed);
+    try std.testing.expectEqualStrings(original, removed);
+}
+
+test "XFS persistence skips boot fsck and does not rewrite an older managed entry" {
+    var fixture = try TestTable.init();
+    defer fixture.deinit();
+    const table = fixture.table();
+    const original = "/dev/old /mnt/old xfs ro,relatime,nodev,nosuid,noexec,nofail,x-hivedenz.name=old 0 2\n";
+    try fixture.replace(original);
+    const old = (try table.find("old", "/mnt/old")) orelse return error.EntryNotFound;
+    try table.add(&old);
+
+    var wanted = try TestTable.entry();
+    try copy(&wanted.fs_type, "xfs");
+    try table.add(&wanted);
+    const added = try fixture.read();
+    defer std.testing.allocator.free(added);
+    try std.testing.expect(std.mem.startsWith(u8, added, original));
+    try std.testing.expect(std.mem.endsWith(u8, added, " 0 0\n"));
+
+    const loaded = (try table.find(text(&wanted.name), text(&wanted.target))) orelse
+        return error.EntryNotFound;
+    try std.testing.expectEqualStrings("xfs", text(&loaded.fs_type));
     try table.remove(&loaded);
     const removed = try fixture.read();
     defer std.testing.allocator.free(removed);

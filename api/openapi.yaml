@@ -142,6 +142,7 @@ paths:
       description: >
         Reports kernel filesystem types from /proc/filesystems, the daemon's
         separate mount allowlist, and its supported and enabled formatter targets.
+        Formatting is ext4-only, even if XFS is available for mounting.
         These lists do not establish that any particular device is eligible.
       responses:
         "200":
@@ -417,6 +418,15 @@ paths:
         Lists mounts visible in the daemon's mount namespace, including virtual
         filesystems. This is a non-atomic observation, not an ownership record
         or authorization to unmount. Capacity failures are reported per mount.
+        Opt in to XFS geometry for existing XFS mounts. A geometry failure
+        does not affect capacity reporting or remove the mount from the list.
+      parameters:
+        - name: include_xfs_geometry
+          in: query
+          description: Include geometry fields only on items with fs_type xfs.
+          schema:
+            type: boolean
+            default: false
       responses:
         "200":
           description: Mounted filesystems and their observed capacity.
@@ -464,6 +474,19 @@ paths:
                           enum: [null, statvfs_failed, capacity_overflow]
                         capacity_errno:
                           type: [integer, "null"]
+                        xfs_geometry:
+                          type: [object, "null"]
+                          description: Present on opt-in XFS items; null if the probe failed.
+                          required: [uuid, block_size_bytes, data_blocks, allocation_groups, sector_size_bytes]
+                          properties:
+                            uuid: {type: string, format: uuid}
+                            block_size_bytes: {type: integer, minimum: 1}
+                            data_blocks: {type: integer, minimum: 1}
+                            allocation_groups: {type: integer, minimum: 1}
+                            sector_size_bytes: {type: integer, minimum: 1}
+                        xfs_geometry_error:
+                          description: Present on opt-in XFS items; null on success.
+                          enum: [null, mount_changed, access_denied, unsupported, io_failed]
         default:
           $ref: "#/components/responses/Error"
 
@@ -473,8 +496,11 @@ paths:
         Mounts a currently present whole block device or partition beneath the
         configured mount root. Uses nodev, nosuid, noexec and relatime. With persistent=true,
         adds a Hivedenz-owned fstab entry using /dev/<device_name>, with nofail
-        and fsck pass 2. Device names can change across boots; UUID discovery
-        and automatic migration of existing entries are not performed.
+        and fsck pass 0 for XFS or 2 otherwise. Existing entries are not rewritten.
+        XFS mounting requires the daemon allowlist and kernel support. A
+        read-only XFS mount can still replay the journal at mount time.
+        Device names can change across boots; UUID discovery and automatic
+        migration of existing entries are not performed.
         A retained, matching persistent mount directory can be reused if empty.
         Hivedenz-managed loop devices and their partitions cannot be persisted.
         Runtime mounting and fstab updates are not atomic; partial failures

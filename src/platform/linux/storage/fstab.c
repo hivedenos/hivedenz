@@ -228,7 +228,7 @@ static int commit_table(
         struct mntent mnt = {
             .mnt_fsname = (char *)entry->source, .mnt_dir = (char *)entry->target,
             .mnt_type = (char *)entry->type, .mnt_opts = mount_options,
-            .mnt_freq = 0, .mnt_passno = 2,
+            .mnt_freq = 0, .mnt_passno = strcmp(entry->type, "xfs") == 0 ? 0 : 2,
         };
         if (addmntent(output, &mnt)) { rc = -EIO; goto done; }
     } else {

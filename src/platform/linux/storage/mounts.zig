@@ -1,6 +1,7 @@
 const std = @import("std");
-const filesystems = @import("filesystem.zig");
 const c = @import("linux_libc");
+const xfs = @import("xfs.zig");
+const linux = std.os.linux;
 
 pub const Capacity = struct {
     total_bytes: u64,
@@ -15,11 +16,18 @@ pub const CapacityResult = union(enum) {
     overflow,
 };
 
+pub const XfsGeometryResult = union(enum) {
+    available: xfs.Geometry,
+    failed: xfs.GeometryError,
+};
+
 pub const Mount = struct {
     device: []const u8,
     mount_point: [:0]const u8,
     fs_type: []const u8,
     capacity: CapacityResult,
+    mount_id: ?u64 = null,
+    xfs_geometry: ?XfsGeometryResult = null,
 
     pub fn deinit(self: Mount, allocator: std.mem.Allocator) void {
         allocator.free(self.device);
@@ -59,69 +67,102 @@ fn readCapacity(mount_point: [:0]const u8) CapacityResult {
     } };
 }
 
-fn isStorage(
-    name: []const u8,
-    supported: []const filesystems.FileSystem,
-) bool {
-    if (std.mem.eql(u8, name, "fuseblk")) return false;
-
-    for (supported) |fs| {
-        if (std.mem.eql(u8, name, fs.name))
-            return fs.requires_device;
+fn readXfsGeometry(path: [:0]const u8, mount_id: u64) xfs.GeometryError!xfs.Geometry {
+    const result = linux.openat(linux.AT.FDCWD, path, .{
+        .ACCMODE = .RDONLY,
+        .CLOEXEC = true,
+        .DIRECTORY = true,
+        .NOFOLLOW = true,
+    }, 0);
+    switch (linux.errno(result)) {
+        .SUCCESS => {},
+        .NOENT, .NOTDIR, .LOOP, .STALE => return error.mount_changed,
+        .ACCES, .PERM => return error.access_denied,
+        else => return error.io_failed,
     }
-    return false;
+    const fd: linux.fd_t = @intCast(result);
+    defer _ = linux.close(fd);
+
+    var stat: linux.Statx = undefined;
+    switch (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .MNT_ID = true }, &stat))) {
+        .SUCCESS => {},
+        .NOSYS => return error.unsupported,
+        .ACCES, .PERM => return error.access_denied,
+        .STALE => return error.mount_changed,
+        else => return error.io_failed,
+    }
+    if (!stat.mask.MNT_ID) return error.unsupported;
+    if (stat.mnt_id != mount_id) return error.mount_changed;
+
+    return xfs.readGeometry(fd);
 }
 
-fn parseMount(allocator: std.mem.Allocator, mount_line: []u8) !Mount {
-    var tokens = std.mem.tokenizeAny(u8, mount_line, " \t");
-    var fields: [3][]const u8 = undefined;
+fn decodeMountField(token: []const u8) ![]const u8 {
+    const bytes = @constCast(token);
+    var read: usize = 0;
+    var written: usize = 0;
 
-    for (&fields) |*field| {
-        const token = tokens.next() orelse return error.InvalidMountEntry;
-        const bytes = @constCast(token);
-        var read: usize = 0;
-        var written: usize = 0;
-
-        while (read < bytes.len) {
-            if (bytes[read] == '\\') {
-                if (bytes.len - read < 4)
-                    return error.InvalidMountEscape;
-
-                const escape = bytes[read + 1 ..][0..3];
-                bytes[written] =
-                    if (std.mem.eql(u8, escape, "040")) ' ' else if (std.mem.eql(u8, escape, "011")) '\t' else if (std.mem.eql(u8, escape, "012")) '\n' else if (std.mem.eql(u8, escape, "134")) '\\' else return error.InvalidMountEscape;
-
-                read += 4;
-            } else {
-                bytes[written] = bytes[read];
-                read += 1;
-            }
-            written += 1;
+    while (read < bytes.len) {
+        if (bytes[read] == '\\') {
+            if (bytes.len - read < 4) return error.InvalidMountEscape;
+            const escape = bytes[read + 1 ..][0..3];
+            bytes[written] =
+                if (std.mem.eql(u8, escape, "040")) ' ' else if (std.mem.eql(u8, escape, "011")) '\t' else if (std.mem.eql(u8, escape, "012")) '\n' else if (std.mem.eql(u8, escape, "134")) '\\' else return error.InvalidMountEscape;
+            read += 4;
+        } else {
+            bytes[written] = bytes[read];
+            read += 1;
         }
-
-        field.* = bytes[0..written];
+        written += 1;
     }
 
-    const device = try allocator.dupe(u8, fields[0]);
+    return bytes[0..written];
+}
+
+fn makeMount(allocator: std.mem.Allocator, fields: [3][]const u8, mount_id: ?u64) !Mount {
+    const device = try allocator.dupe(u8, try decodeMountField(fields[0]));
     errdefer allocator.free(device);
 
-    const mount_point = try allocator.dupeSentinel(u8, fields[1], 0);
+    const mount_point = try allocator.dupeSentinel(u8, try decodeMountField(fields[1]), 0);
     errdefer allocator.free(mount_point);
 
-    const fs_type = try allocator.dupe(u8, fields[2]);
-    errdefer allocator.free(fs_type);
+    const fs_type = try allocator.dupe(u8, try decodeMountField(fields[2]));
 
     return .{
         .device = device,
         .capacity = .not_queried,
         .mount_point = mount_point,
         .fs_type = fs_type,
+        .mount_id = mount_id,
     };
+}
+
+fn parseMount(allocator: std.mem.Allocator, mount_line: []u8) !Mount {
+    var tokens = std.mem.tokenizeAny(u8, mount_line, " \t");
+    var fields: [3][]const u8 = undefined;
+    for (&fields) |*field| field.* = tokens.next() orelse return error.InvalidMountEntry;
+    return makeMount(allocator, fields, null);
+}
+
+fn parseMountInfo(allocator: std.mem.Allocator, line: []u8) !Mount {
+    const separator = std.mem.indexOf(u8, line, " - ") orelse return error.InvalidMountEntry;
+    var before = std.mem.tokenizeScalar(u8, line[0..separator], ' ');
+    var after = std.mem.tokenizeScalar(u8, line[separator + 3 ..], ' ');
+    const id = std.fmt.parseUnsigned(u64, before.next() orelse return error.InvalidMountEntry, 10) catch return error.InvalidMountEntry;
+    // Parent ID, major:minor and filesystem root precede the mount point.
+    for (0..3) |_| _ = before.next() orelse return error.InvalidMountEntry;
+    const mount_point = before.next() orelse return error.InvalidMountEntry;
+    _ = before.next() orelse return error.InvalidMountEntry; // Mount options.
+    const fs_type = after.next() orelse return error.InvalidMountEntry;
+    const source = after.next() orelse return error.InvalidMountEntry;
+    _ = after.next() orelse return error.InvalidMountEntry; // Superblock options.
+    return makeMount(allocator, .{ source, mount_point, fs_type }, id);
 }
 
 fn parseMounts(
     allocator: std.mem.Allocator,
     content: []u8,
+    comptime parse: fn (std.mem.Allocator, []u8) anyerror!Mount,
 ) ![]Mount {
     var mounts: std.ArrayList(Mount) = .empty;
     errdefer {
@@ -133,7 +174,7 @@ fn parseMounts(
 
     var lines = std.mem.tokenizeScalar(u8, content, '\n');
     while (lines.next()) |line| {
-        const mount = try parseMount(allocator, @constCast(line));
+        const mount = try parse(allocator, @constCast(line));
         errdefer mount.deinit(allocator);
 
         try mounts.append(allocator, mount);
@@ -142,12 +183,9 @@ fn parseMounts(
     return mounts.toOwnedSlice(allocator);
 }
 
-fn readMounts(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
-    const file = try std.Io.Dir.openFileAbsolute(
-        io,
-        "/proc/self/mounts",
-        .{},
-    );
+fn readMounts(allocator: std.mem.Allocator, io: std.Io, include_xfs_geometry: bool) ![]u8 {
+    const path = if (include_xfs_geometry) "/proc/self/mountinfo" else "/proc/self/mounts";
+    const file = try std.Io.Dir.openFileAbsolute(io, path, .{});
     defer file.close(io);
 
     var buffer: [4096]u8 = undefined;
@@ -155,14 +193,29 @@ fn readMounts(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
     return reader.interface.allocRemaining(allocator, .unlimited);
 }
 
-pub fn list(allocator: std.mem.Allocator, io: std.Io) !Listing {
-    const buffer = try readMounts(allocator, io);
+pub fn list(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    options: struct { include_xfs_geometry: bool = false },
+) !Listing {
+    const buffer = try readMounts(allocator, io, options.include_xfs_geometry);
     defer allocator.free(buffer);
 
-    const items = try parseMounts(allocator, buffer);
+    const items = if (options.include_xfs_geometry)
+        try parseMounts(allocator, buffer, parseMountInfo)
+    else
+        try parseMounts(allocator, buffer, parseMount);
 
     for (items) |*mount| {
         mount.capacity = readCapacity(mount.mount_point);
+        if (mount.mount_id) |id| {
+            if (!std.mem.eql(u8, mount.fs_type, "xfs")) continue;
+            const geometry = readXfsGeometry(mount.mount_point, id) catch |err| {
+                mount.xfs_geometry = .{ .failed = err };
+                continue;
+            };
+            mount.xfs_geometry = .{ .available = geometry };
+        }
     }
 
     return .{
@@ -248,7 +301,7 @@ test "parseMounts preserves entries and handles an unterminated last line" {
         "tmpfs /run tmpfs rw 0 0\n" ++
         "/dev/sdb1 /media/My\\040Disk xfs rw 0 0").*;
 
-    const mounts = try parseMounts(std.testing.allocator, &text);
+    const mounts = try parseMounts(std.testing.allocator, &text, parseMount);
     defer {
         for (mounts) |mount| {
             mount.deinit(std.testing.allocator);
@@ -275,7 +328,7 @@ test "parseMounts preserves entries and handles an unterminated last line" {
 
 test "parseMounts accepts empty input" {
     var text: [0]u8 = .{};
-    const mounts = try parseMounts(std.testing.allocator, &text);
+    const mounts = try parseMounts(std.testing.allocator, &text, parseMount);
     defer std.testing.allocator.free(mounts);
 
     try std.testing.expectEqual(@as(usize, 0), mounts.len);
@@ -287,17 +340,17 @@ test "parseMounts cleans up when a later entry is invalid" {
 
     try std.testing.expectError(
         error.InvalidMountEntry,
-        parseMounts(std.testing.allocator, &text),
+        parseMounts(std.testing.allocator, &text, parseMount),
     );
 }
 
 test "readMounts reads a parseable procfs mount table" {
     const allocator = std.testing.allocator;
 
-    const text = try readMounts(allocator, std.testing.io);
+    const text = try readMounts(allocator, std.testing.io, false);
     defer allocator.free(text);
 
-    const mounts = try parseMounts(allocator, text);
+    const mounts = try parseMounts(allocator, text, parseMount);
     defer {
         for (mounts) |mount| {
             mount.deinit(allocator);
@@ -315,7 +368,7 @@ test "readMounts reads a parseable procfs mount table" {
 }
 
 test "list returns usable mounts and deinit releases ownership" {
-    var listing = try list(std.testing.allocator, std.testing.io);
+    var listing = try list(std.testing.allocator, std.testing.io, .{});
     defer listing.deinit(std.testing.allocator);
 
     try std.testing.expect(listing.items.len > 0);
@@ -325,6 +378,28 @@ test "list returns usable mounts and deinit releases ownership" {
         try std.testing.expect(mount.fs_type.len > 0);
         try std.testing.expectEqual(@as(u8, '/'), mount.mount_point[0]);
     }
+}
+
+test "mountinfo keeps stacked XFS identities separate and decodes escapes" {
+    var text = ("51 42 8:1 / /media/My\\040Disk rw shared:3 - xfs /dev/My\\040Disk rw\n" ++
+        "52 51 0:44 / /media/My\\040Disk rw - tmpfs tmpfs rw\n").*;
+    var listing: Listing = .{
+        .items = try parseMounts(std.testing.allocator, &text, parseMountInfo),
+    };
+    defer listing.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(usize, 2), listing.items.len);
+    const xfs_mount, const overmount = .{ listing.items[0], listing.items[1] };
+    try std.testing.expectEqualStrings("/media/My Disk", xfs_mount.mount_point);
+    try std.testing.expectEqualStrings("/dev/My Disk", xfs_mount.device);
+    try std.testing.expectEqualStrings("xfs", xfs_mount.fs_type);
+    try std.testing.expectEqualStrings(xfs_mount.mount_point, overmount.mount_point);
+    try std.testing.expectEqual(@as(?u64, 51), xfs_mount.mount_id);
+    try std.testing.expectEqual(@as(?u64, 52), overmount.mount_id);
+}
+
+test "XFS probe rejects a mount directory with a different mount ID" {
+    try std.testing.expectError(error.mount_changed, readXfsGeometry("/", 0));
 }
 
 test "Listing ownership handles every allocation failure" {
@@ -337,7 +412,7 @@ test "Listing ownership handles every allocation failure" {
             );
             defer allocator.free(buffer);
             // Covers failures before ownership transfers to Listing.
-            const items = try parseMounts(allocator, buffer);
+            const items = try parseMounts(allocator, buffer, parseMount);
 
             var listing: Listing = .{
                 .items = items,
