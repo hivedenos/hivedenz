@@ -4,6 +4,7 @@ const types = @import("types.zig");
 const Config = @import("../../config.zig").Config;
 const fstab = @import("../../platform/linux/storage/fstab.zig");
 const loop = @import("../../platform/linux/storage/loop.zig");
+const format_jobs = @import("format_jobs.zig");
 
 const linux = std.os.linux;
 
@@ -68,6 +69,7 @@ pub const Service = struct {
     owned: std.StringHashMapUnmanaged(OwnedMount) = .empty,
     loop_root: ?linux.fd_t,
     loops: std.AutoHashMapUnmanaged(LoopId, LoopRecord) = .empty,
+    formatter: ?*format_jobs.State = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -100,6 +102,7 @@ pub const Service = struct {
         };
     }
     pub fn deinit(self: *Service) void {
+        if (self.formatter) |formatter| formatter.stop();
         var keys = self.owned.keyIterator();
         while (keys.next()) |key| {
             self.allocator.free(key.*);
@@ -115,6 +118,24 @@ pub const Service = struct {
         self.loops.deinit(self.allocator);
         if (self.loop_root) |root| loop.close(root);
         self.allocator.free(self.root);
+    }
+
+    pub fn startFormatting(self: *Service, config: Config, config_path: []const u8) !void {
+        if (!config.enable_ext4_format) return;
+        self.formatter = try format_jobs.State.start(
+            self.allocator,
+            self.io,
+            config.format_disk_ids,
+            config_path,
+            .{ config.token_file, config.state_root, self.root },
+        );
+    }
+
+    pub fn queueFormat(self: *Service, token: types.FormatId) !types.FormatId {
+        const formatter = self.formatter orelse return error.FormatDisabled;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return formatter.enqueue(token);
     }
 
     pub fn attachLoop(self: *Service, filename: []const u8, read_only: bool) !LoopView {
@@ -230,6 +251,9 @@ pub const Service = struct {
 
         if (self.owned.contains(options.name)) {
             return error.Conflict;
+        }
+        if (self.formatter) |formatter| {
+            if (formatter.overlapsMount(options.device_name)) return error.FormatTargetBusy;
         }
 
         const source = try allocator.printSentinel(

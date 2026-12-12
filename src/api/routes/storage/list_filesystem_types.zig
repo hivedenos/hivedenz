@@ -10,5 +10,14 @@ pub fn handle(
     var listing = try filesystems.list(res.arena, app.io);
     defer listing.deinit(res.arena);
 
-    try res.json(.{ .items = listing.items }, .{});
+    const format_targets: []const []const u8 = &.{ "disk", "partition" };
+    try res.json(.{
+        .items = listing.items,
+        .mount_allowlist = app.storage.allowed_filesystems,
+        .formatters = .{.{
+            .name = "ext4",
+            .supported_targets = format_targets,
+            .enabled_targets = if (app.storage.formatter != null) format_targets else &.{},
+        }},
+    }, .{});
 }

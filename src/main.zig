@@ -21,6 +21,7 @@ pub fn main(init: std.process.Init) !void {
 
         var app = try @import("app.zig").App.init(init.gpa, init.io, config.value);
         defer app.deinit();
+        try app.storage.startFormatting(config.value, config_path);
 
         return @import("api/server.zig").run(init.gpa, &app);
     }
@@ -68,4 +69,7 @@ test {
     _ = storage;
     _ = @import("platform/linux/storage/mounts.zig");
     _ = @import("platform/linux/storage/loop.zig");
+    _ = @import("platform/linux/storage/ext4.zig");
+    _ = @import("platform/linux/storage/block_targets.zig");
+    _ = @import("features/storage/format_jobs.zig");
 }

@@ -38,16 +38,17 @@ paths:
     get:
       operationId: listFilesystemTypes
       description: >
-        Reports /proc/filesystems. This is not a list of formatting tools
-        or an authorization to mount every reported filesystem.
+        Reports kernel filesystem types from /proc/filesystems, the daemon's
+        separate mount allowlist, and its supported and enabled formatter targets.
+        These lists do not establish that any particular device is eligible.
       responses:
         "200":
-          description: Filesystem types reported by the kernel.
+          description: Kernel, mount and formatter capabilities.
           content:
             application/json:
               schema:
                 type: object
-                required: [items]
+                required: [items, mount_allowlist, formatters]
                 properties:
                   items:
                     type: array
@@ -59,6 +60,153 @@ paths:
                           type: string
                         requires_device:
                           type: boolean
+                  mount_allowlist:
+                    type: array
+                    items: {type: string}
+                  formatters:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, supported_targets, enabled_targets]
+                      properties:
+                        name: {const: ext4}
+                        supported_targets:
+                          type: array
+                          items: {$ref: "#/components/schemas/FormatTargetKind"}
+                        enabled_targets:
+                          type: array
+                          items: {$ref: "#/components/schemas/FormatTargetKind"}
+        default:
+          $ref: "#/components/responses/Error"
+
+  /storage/format-targets:
+    get:
+      operationId: listFormatTargets
+      description: >
+        Lists disks and partitions with advisory eligibility. Formatting is
+        disabled by default. Target IDs name a device snapshot within this daemon
+        and must be submitted for preview before any formatting is authorized.
+      responses:
+        "200":
+          description: Candidate snapshot.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: "#/components/schemas/FormatTarget"}
+        default:
+          $ref: "#/components/responses/Error"
+
+  /storage/format-previews:
+    post:
+      operationId: previewFormat
+      description: >
+        Checks an eligible device and returns the details to show before erasing.
+        Does not write to the target. Confirmation tokens expire after two minutes,
+        may only be used once, and are scoped to this daemon and preview.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [target_id, fs_type]
+              properties:
+                target_id: {$ref: "#/components/schemas/FormatId"}
+                fs_type: {const: ext4}
+      responses:
+        "200":
+          description: Display the target and warning before asking for confirmation.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [confirmation_token, fs_type, warning, target]
+                properties:
+                  confirmation_token: {$ref: "#/components/schemas/FormatId"}
+                  fs_type: {const: ext4}
+                  warning: {type: string}
+                  target: {$ref: "#/components/schemas/FormatTarget"}
+        default:
+          $ref: "#/components/responses/Error"
+
+  /storage/format-jobs:
+    post:
+      operationId: createFormatJob
+      description: >
+        Erases the confirmed target after revalidation and creates an ext4
+        filesystem. Requires a valid single-use preview token. Only one job may
+        be active at a time. Formatting is not secure erase.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [confirmation_token, erase_confirmed]
+              properties:
+                confirmation_token: {$ref: "#/components/schemas/FormatId"}
+                erase_confirmed: {const: true}
+      responses:
+        "202":
+          description: Accepted, not yet formatted.
+          headers:
+            Location:
+              required: true
+              schema: {type: string}
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id]
+                properties:
+                  id: {$ref: "#/components/schemas/FormatId"}
+        default:
+          $ref: "#/components/responses/Error"
+
+  /storage/format-jobs/{id}:
+    get:
+      operationId: getFormatJob
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/FormatId"}
+      description: >
+        Status is in memory. An unknown or evicted job returns 404; jobs do not
+        resume after daemon restart. Inspect the target before submitting again
+        if status was lost or the job may have modified the device.
+      responses:
+        "200":
+          description: Formatting job status.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, state]
+                properties:
+                  id: {$ref: "#/components/schemas/FormatId"}
+                  state: {enum: [queued, running, succeeded, failed]}
+                  uuid:
+                    type: string
+                    format: uuid
+                    description: Present on success.
+                  size_bytes:
+                    type: integer
+                    description: Effective filesystem size, present on success.
+                  failure:
+                    type: object
+                    description: Present on failure.
+                    required: [code, target_may_have_changed]
+                    properties:
+                      code: {type: string}
+                      target_may_have_changed: {type: boolean}
         default:
           $ref: "#/components/responses/Error"
 
@@ -342,6 +490,36 @@ components:
           type: boolean
         read_only:
           type: boolean
+
+    FormatId:
+      type: string
+      pattern: "^[0-9a-f]{32}$"
+      description: Opaque value scoped to the current daemon and operation.
+
+    FormatTargetKind:
+      type: string
+      enum: [disk, partition]
+
+    FormatTarget:
+      type: object
+      required: [id, kind, device_name, device_path, parent_name, disk_id, model, serial, wwn, size_bytes, partition_number, start_bytes, eligible, reason]
+      properties:
+        id: {$ref: "#/components/schemas/FormatId"}
+        kind: {$ref: "#/components/schemas/FormatTargetKind"}
+        device_name: {type: string}
+        device_path:
+          type: string
+          description: Display only; not accepted as a formatting input.
+        parent_name: {type: string}
+        disk_id: {type: [string, "null"]}
+        model: {type: [string, "null"]}
+        serial: {type: [string, "null"]}
+        wwn: {type: [string, "null"]}
+        size_bytes: {type: integer, minimum: 0}
+        partition_number: {type: [integer, "null"], minimum: 1}
+        start_bytes: {type: [integer, "null"], minimum: 0}
+        eligible: {type: boolean}
+        reason: {type: [string, "null"]}
 
     LoopImage:
       type: string

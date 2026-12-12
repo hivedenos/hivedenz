@@ -7,6 +7,8 @@ pub const Config = struct {
     mount_root: [:0]const u8 = "/mnt/hivedenz",
     state_root: [:0]const u8 = "/run/hivedenz",
     loop_image_root: ?[:0]const u8 = null,
+    enable_ext4_format: bool = false,
+    format_disk_ids: []const []const u8 = &.{},
     allowed_filesystems: []const []const u8 = &.{
         "ext4",
     },
@@ -48,6 +50,26 @@ pub fn load(
             std.mem.indexOfScalar(u8, root, 0) != null)
         {
             return error.InvalidConfiguration;
+        }
+    }
+
+    if (config.enable_ext4_format) {
+        if (config.format_disk_ids.len == 0 or
+            !std.fs.path.isAbsolute(config.state_root) or
+            std.mem.indexOfScalar(u8, config.state_root, 0) != null)
+        {
+            return error.InvalidConfiguration;
+        }
+    }
+    if (config.format_disk_ids.len > 64) return error.InvalidConfiguration;
+    for (config.format_disk_ids, 0..) |id, index| {
+        if (id.len == 0 or id.len > 255) return error.InvalidConfiguration;
+        if (!std.mem.eql(u8, id, std.mem.trim(u8, id, " "))) return error.InvalidConfiguration;
+        for (id) |byte| {
+            if (byte < ' ' or byte > '~') return error.InvalidConfiguration;
+        }
+        for (config.format_disk_ids[0..index]) |previous| {
+            if (std.mem.eql(u8, previous, id)) return error.InvalidConfiguration;
         }
     }
 

@@ -112,6 +112,62 @@ pub fn from(res: *httpz.Response, err: anyerror) void {
             "The host kernel does not support the required loop ioctl.",
         ),
 
+        error.FormatDisabled => send(
+            res,
+            503,
+            "format_disabled",
+            "Ext4 formatting is disabled; configure the daemon to enable it.",
+        ),
+        error.FormatPreviewCapacity => send(
+            res,
+            503,
+            "format_preview_capacity",
+            "Too many outstanding format confirmations. Wait for them to expire.",
+        ),
+        error.FormatConfirmationInvalid => send(
+            res,
+            409,
+            "format_confirmation_invalid",
+            "The confirmation is unknown, expired, or already used.",
+        ),
+        error.FormatJobBusy, error.FormatTargetBusy => send(
+            res,
+            409,
+            "format_busy",
+            "A format job is active or the selected target is in use.",
+        ),
+        error.FormatTargetChanged => send(
+            res,
+            409,
+            "format_target_changed",
+            "The target is no longer available as shown. Refresh the target list.",
+        ),
+        error.FormatPersistentMount => send(
+            res,
+            409,
+            "format_persistent_mount",
+            "Remove the Hivedenz persistent mount configuration before formatting.",
+        ),
+        error.TargetMetadataUnavailable => send(
+            res,
+            503,
+            "format_target_unavailable",
+            "Required target identity or safety information is unavailable.",
+        ),
+        error.UnsupportedFormat => send(res, 422, "unsupported_format", "Only ext4 can be formatted."),
+        error.UnsupportedGeometry => send(
+            res,
+            422,
+            "unsupported_format_geometry",
+            "The target size or sector geometry is unsupported.",
+        ),
+        error.UnsupportedFormatTarget, error.TargetNotAllowed, error.ProtectedTarget, error.FormatReadOnly => send(
+            res,
+            422,
+            "format_target_ineligible",
+            "The target is protected, read-only, not allowed, or unsupported.",
+        ),
+
         error.UnsupportedMediaType => send(
             res,
             415,

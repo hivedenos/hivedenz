@@ -20,6 +20,27 @@ pub fn register(
         .{},
     );
 
+    try router.tryGet(
+        "/api/v1/storage/format-targets",
+        @import("routes/storage/list_format_targets.zig").handle,
+        .{},
+    );
+    try router.tryPost(
+        "/api/v1/storage/format-previews",
+        @import("routes/storage/preview_format.zig").handle,
+        .{},
+    );
+    try router.tryPost(
+        "/api/v1/storage/format-jobs",
+        @import("routes/storage/create_format_job.zig").handle,
+        .{},
+    );
+    try router.tryGet(
+        "/api/v1/storage/format-jobs/:id",
+        @import("routes/storage/get_format_job.zig").handle,
+        .{},
+    );
+
     try router.tryGet("/api/v1/storage/loops", loops.list, .{});
     try router.tryPost("/api/v1/storage/loops", loops.attach, .{});
     try router.tryDelete("/api/v1/storage/loops/:id", loops.release, .{});

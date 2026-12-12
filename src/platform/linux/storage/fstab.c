@@ -70,6 +70,7 @@ enum hv_fstab_operation {
     HV_FSTAB_LOOKUP,
     HV_FSTAB_ADD,
     HV_FSTAB_REMOVE,
+    HV_FSTAB_HAS_SOURCE,
 };
 
 struct file_image {
@@ -138,6 +139,25 @@ static int scan_table(
         if (!mnt || !mnt->mnt_fsname[0] || !mnt->mnt_dir[0] || !mnt->mnt_type[0] ||
             ftello(parser) != (off_t)end) {
             rc = -EINVAL; break;
+        }
+        if (operation == HV_FSTAB_HAS_SOURCE) {
+            if (strcmp(mnt->mnt_fsname, expected->source) == 0) {
+                const char prefix[] = "x-hivedenz.name=";
+                const char *opt = mnt->mnt_opts;
+                while (opt) {
+                    if (strncmp(opt, prefix, sizeof prefix - 1) == 0) {
+                        rc = copy_string(match->entry.source, sizeof match->entry.source,
+                                         mnt->mnt_fsname);
+                        if (!rc) match->found = 1;
+                        break;
+                    }
+                    opt = strchr(opt, ',');
+                    if (opt) ++opt;
+                }
+                if (rc || match->found) break;
+            }
+            begin = end;
+            continue;
         }
         char *tag = hasmntopt(mnt, owner);
         int owned = tag && (!tag[owner_length] || tag[owner_length] == ',');
@@ -249,9 +269,9 @@ int hv_fstab_edit(
     const struct hv_fstab_entry *expected,
     struct hv_fstab_entry *result
 ) {
-    if (operation < HV_FSTAB_LOOKUP || operation > HV_FSTAB_REMOVE ||
-        path[0] != '/' || strlen(path) > 4000 ||
-        (operation == HV_FSTAB_LOOKUP && !result)) return -EINVAL;
+    const int query = operation == HV_FSTAB_LOOKUP || operation == HV_FSTAB_HAS_SOURCE;
+    if (operation < HV_FSTAB_LOOKUP || operation > HV_FSTAB_HAS_SOURCE ||
+        path[0] != '/' || strlen(path) > 4000 || (query && !result)) return -EINVAL;
     if (result) result->source[0] = 0;
     char lock_path[4096];
     snprintf(lock_path, sizeof lock_path, "%s.hivedenz.lock", path);
@@ -269,7 +289,7 @@ int hv_fstab_edit(
     }
     CHECK(flock(lock, LOCK_EX));
     fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0 && errno == ENOENT && operation == HV_FSTAB_LOOKUP) goto done;
+    if (fd < 0 && errno == ENOENT && query) goto done;
     CHECK(fd);
     CHECK(fstat(fd, &original));
     if (!S_ISREG(original.st_mode) || original.st_nlink != 1) {
@@ -282,7 +302,7 @@ int hv_fstab_edit(
     if (rc) goto done;
     rc = scan_table(&image, operation, expected, &match);
     if (rc) goto done;
-    if (operation == HV_FSTAB_LOOKUP) {
+    if (query) {
         if (match.found) *result = match.entry;
         goto done;
     }

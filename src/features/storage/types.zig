@@ -1,5 +1,17 @@
 const std = @import("std");
 
+pub const FormatId = [32]u8;
+
+pub fn parseFormatId(value: []const u8) !FormatId {
+    if (value.len != @sizeOf(FormatId)) return error.InvalidRequest;
+    for (value) |byte| {
+        if (!std.ascii.isDigit(byte) and (byte < 'a' or byte > 'f')) {
+            return error.InvalidRequest;
+        }
+    }
+    return value[0..@sizeOf(FormatId)].*;
+}
+
 pub const MountOptions = struct {
     device_name: []const u8,
     name: []const u8,

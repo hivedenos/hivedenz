@@ -8,7 +8,7 @@ pub const Entry = extern struct {
     read_only: c_int = 0,
 };
 
-const Operation = enum(c_int) { lookup, add, remove };
+const Operation = enum(c_int) { lookup, add, remove, has_source };
 
 extern fn hv_fstab_edit(
     path: [*:0]const u8,
@@ -48,6 +48,14 @@ pub const Table = struct {
         var result: Entry = .{};
         try check(hv_fstab_edit(self.path, .lookup, &key, &result));
         return if (result.source[0] == 0) null else result;
+    }
+
+    pub fn hasManagedSource(self: Table, source: []const u8) !bool {
+        var key: Entry = .{};
+        try copy(&key.source, source);
+        var result: Entry = .{};
+        try check(hv_fstab_edit(self.path, .has_source, &key, &result));
+        return result.source[0] != 0;
     }
 
     pub fn add(self: Table, entry: *const Entry) !void {
@@ -163,6 +171,21 @@ test "persistent entry lookup survives replacement and removal preserves unrelat
     const removed = try fixture.read();
     defer std.testing.allocator.free(removed);
     try std.testing.expectEqualStrings(original, removed);
+}
+
+test "formatting detects Hivedenz persistent sources without matching unmanaged mounts" {
+    var fixture = try TestTable.init();
+    defer fixture.deinit();
+    try fixture.replace(
+        "/dev/root / ext4 defaults 0 1\n" ++
+            "/dev/data /data ext4 defaults,x-hivedenz.name=data 0 2\n" ++
+            "/dev/data2 /data2 ext4 defaults,random=x-hivedenz.name=data 0 2\n",
+    );
+    const table = fixture.table();
+    try std.testing.expect(try table.hasManagedSource("/dev/data"));
+    try std.testing.expect(!try table.hasManagedSource("/dev/data2"));
+    try std.testing.expect(!try table.hasManagedSource("/dev/root"));
+    try std.testing.expect(!try table.hasManagedSource("/dev/other"));
 }
 
 test "fstab conflicts and stale removals leave existing configuration unchanged" {
