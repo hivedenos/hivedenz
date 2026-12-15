@@ -91,6 +91,15 @@ pub fn build(b: *std.Build) void {
         .file = b.path("src/platform/linux/storage/fstab.c"),
         .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
     });
+    exe.root_module.addCSourceFile(.{
+        .file = b.path("src/platform/linux/storage/snapraid.c"),
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
+    });
+    // systemd.pc describes installation paths; libsystemd.pc supplies sd-bus.
+    exe.root_module.linkSystemLibrary("libsystemd", .{ .use_pkg_config = .force });
+    for ([_][]const u8{ "mount", "blkid", "curl" }) |library| {
+        exe.root_module.linkSystemLibrary(library, .{ .use_pkg_config = .yes });
+    }
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);

@@ -3,6 +3,13 @@ const block = @import("../../platform/linux/storage/block_targets.zig");
 const ext4 = @import("../../platform/linux/storage/ext4.zig");
 const fstab = @import("../../platform/linux/storage/fstab.zig");
 const types = @import("types.zig");
+const Guard = @import("snapraid_guard.zig").Guard;
+const sr = @import("snapraid.zig");
+const t = @import("snapraid_types.zig");
+const connection = @import("snapraid_activation.zig");
+const changes = @import("snapraid_changes.zig");
+const host = @import("../../platform/linux/storage/snapraid.zig");
+const engine = @import("snapraid_config.zig");
 
 const Blake3 = std.crypto.hash.Blake3;
 const Id = types.FormatId;
@@ -10,15 +17,20 @@ const expiry_ns = 120 * std.time.ns_per_s;
 const confirmation_capacity = 32;
 const history_capacity = 64;
 
+pub const RecoveryRequest = struct { array_id: []const u8, change_id: []const u8 };
+const Recovery = struct { slot: t.Slot, change_id: Id, member: t.Target };
+
 const Selection = struct {
     token: Id,
     deadline_ns: i96,
     target: block.Target,
+    recovery: ?Recovery,
 };
 
 pub const Preview = struct {
     token: Id,
     target: block.Target,
+    preserved_uuid: ?[]const u8 = null,
 };
 
 pub const ErrorCode = enum {
@@ -52,12 +64,14 @@ pub const Job = struct {
 const Work = struct {
     job: Job,
     target: block.Target,
+    recovery: ?Recovery,
 };
 
 pub const State = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     disk_ids: []const []const u8,
+    guard: Guard = .{},
     protected_paths: [4][:0]const u8,
     key: [Blake3.key_length]u8,
     mutex: std.Io.Mutex = .init,
@@ -75,6 +89,7 @@ pub const State = struct {
         disk_ids: []const []const u8,
         config_path: []const u8,
         other_paths: [3][:0]const u8,
+        guard: Guard,
     ) !*State {
         const path = try std.Io.Dir.cwd().realPathFileAlloc(io, config_path, allocator);
         errdefer allocator.free(path);
@@ -86,6 +101,7 @@ pub const State = struct {
             .allocator = allocator,
             .io = io,
             .disk_ids = disk_ids,
+            .guard = guard,
             .protected_paths = .{ path, other_paths[0], other_paths[1], other_paths[2] },
             .key = key,
             .thread = undefined,
@@ -105,11 +121,19 @@ pub const State = struct {
     }
 
     fn policy(self: *const State) block.Policy {
-        return .{ .disk_ids = self.disk_ids, .protected_paths = &self.protected_paths };
+        return .{
+            .disk_ids = self.disk_ids,
+            .protected_paths = &self.protected_paths,
+            .reservations = self.guard.reservations(),
+        };
     }
 
     pub fn candidates(self: *const State, scratch: std.mem.Allocator) ![]block.Candidate {
-        const items = try block.list(self.io, scratch, self.policy());
+        return self.listCandidates(scratch, self.policy());
+    }
+
+    fn listCandidates(self: *const State, scratch: std.mem.Allocator, rules: block.Policy) ![]block.Candidate {
+        const items = try block.list(self.io, scratch, rules);
         for (items) |*item| {
             if (item.reason != null) continue;
             ext4.validateGeometry(item.target.size_bytes, item.target.sector_bytes) catch {
@@ -137,11 +161,28 @@ pub const State = struct {
         return std.Io.Clock.boot.now(self.io).nanoseconds;
     }
 
-    pub fn preview(self: *State, scratch: std.mem.Allocator, id: Id) !Preview {
-        const items = try self.candidates(scratch);
+    pub fn preview(self: *State, scratch: std.mem.Allocator, id: Id, request: ?RecoveryRequest) !Preview {
+        var recovery: ?Recovery = null;
+        var rules = self.policy();
+        if (request) |input| {
+            const change_id = try types.parseFormatId(input.change_id);
+            const slot = for (self.guard.slots) |slot| {
+                if (sr.equal(slot.id, input.array_id)) break slot;
+            } else return error.SnapraidNotFound;
+            sr.lock(self.io, slot);
+            defer sr.unlock(self.io, slot);
+            const journal = try sr.Journal.load(scratch, self.guard.root, slot);
+            const member = try sr.replacementTarget(scratch, journal.state, self.guard.targets);
+            recovery = .{ .slot = slot, .change_id = change_id, .member = member };
+            _ = try self.recoveryState(scratch, recovery.?);
+            try block.verifyRecoveryIdentity(self.io, member, false);
+            rules.reservations.recovery_target_id = member.id;
+        }
+        const items = try self.listCandidates(scratch, rules);
         defer scratch.free(items);
         for (items) |*item| {
             if (!sameId(self.targetId(&item.target), id)) continue;
+            if (recovery) |value| try verifyDestination(&item.target, value.member);
             if (item.reason) |reason| return switch (reason) {
                 .metadata_unavailable => error.TargetMetadataUnavailable,
                 .unsupported_target, .has_partitions => error.UnsupportedFormatTarget,
@@ -156,33 +197,33 @@ pub const State = struct {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             if (self.stopping) return error.FormatDisabled;
-            try self.remember(token, item.target, self.now());
-            return .{ .token = token, .target = item.target };
+            try self.remember(token, item.target, self.now(), recovery);
+            return .{ .token = token, .target = item.target, .preserved_uuid = if (recovery) |value| value.member.uuid else null };
         }
         return error.FormatTargetChanged;
     }
 
-    fn remember(self: *State, token: Id, target: block.Target, now_ns: i96) !void {
+    fn remember(self: *State, token: Id, target: block.Target, now_ns: i96, recovery: ?Recovery) !void {
         for (&self.confirmations) |*slot| {
             if (slot.*) |entry| if (entry.deadline_ns > now_ns) continue;
-            slot.* = .{ .token = token, .target = target, .deadline_ns = now_ns + expiry_ns };
+            slot.* = .{ .token = token, .target = target, .deadline_ns = now_ns + expiry_ns, .recovery = recovery };
             return;
         }
         return error.FormatPreviewCapacity;
     }
 
     // Called with Service's mount mutex held to serialize reservation with mount.
-    pub fn enqueue(self: *State, token: Id) !Id {
+    pub fn enqueue(self: *State, token: Id, reservations: block.Reservations) !Id {
         const id = try self.randomId();
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.stopping) return error.FormatDisabled;
-        try self.reserve(token, id, self.now());
+        try self.reserve(token, id, self.now(), reservations);
         self.condition.signal(self.io);
         return id;
     }
 
-    fn reserve(self: *State, token: Id, id: Id, now_ns: i96) !void {
+    fn reserve(self: *State, token: Id, id: Id, now_ns: i96, reservations: block.Reservations) !void {
         for (&self.confirmations) |*slot| {
             const entry = slot.* orelse continue;
             if (!sameId(entry.token, token)) continue;
@@ -190,8 +231,14 @@ pub const State = struct {
                 slot.* = null;
                 return error.FormatConfirmationInvalid;
             }
+            var rules = reservations;
+            if (entry.recovery) |recovery| rules.recovery_target_id = recovery.member.id;
+            if (rules.protects(&entry.target)) {
+                slot.* = null;
+                return error.ProtectedTarget;
+            }
             if (self.active != null) return error.FormatJobBusy;
-            self.active = .{ .job = .{ .id = id }, .target = entry.target };
+            self.active = .{ .job = .{ .id = id }, .target = entry.target, .recovery = entry.recovery };
             slot.* = null;
             return;
         }
@@ -260,11 +307,64 @@ pub const State = struct {
         return job;
     }
 
+    fn recoveryState(self: *State, a: std.mem.Allocator, recovery: Recovery) !sr.Journal {
+        if (!recovery.slot.allow_management or !recovery.slot.allow_jobs or !recovery.slot.allow_recovery)
+            return error.SnapraidForbidden;
+        const j = try sr.Journal.load(a, self.guard.root, recovery.slot);
+        if (!j.state.managed or j.state.stage != .needs_replacement or
+            !sr.equal(j.state.change_id, &recovery.change_id) or !sr.equal(j.state.replacement orelse "", recovery.member.id))
+            return error.SnapraidReconcile;
+        _ = try sr.replacementTarget(a, j.state, self.guard.targets);
+        const bytes = try host.read(a, recovery.slot.config_path) orelse return error.SnapraidReconcile;
+        if (!sr.equal(j.state.revision, try sr.revision(a, bytes))) return error.SnapraidReconcile;
+        const conn: connection.Connection = .{ .a = a, .io = self.io, .slot = recovery.slot, .targets = self.guard.targets };
+        try host.requireRunning(recovery.slot.unit.?);
+        const observed = try conn.observe(j.state);
+        if (observed.schedule.len != 0) return error.SnapraidReconcile;
+        const def = try engine.parse(a, bytes, self.guard.targets);
+        try conn.requireMemberUuid(def, j.state.member.?, recovery.member, false);
+        try sr.verifyMembers(def, self.guard.targets, false, recovery.member.id);
+        return j;
+    }
+
     fn format(self: *State, work: *const Work, may_have_changed: *bool) !ext4.Metadata {
+        var uuid: [16]u8 = undefined;
+        if (work.recovery) |recovery| {
+            changes.topology.lockUncancelable(self.io);
+            defer changes.topology.unlock(self.io);
+            sr.lock(self.io, recovery.slot);
+            defer sr.unlock(self.io, recovery.slot);
+            var arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var journal = try self.recoveryState(a, recovery);
+            try verifyDestination(&work.target, recovery.member);
+            var rules = self.policy();
+            rules.reservations.recovery_target_id = recovery.member.id;
+            uuid = try t.replacementUuid(recovery.member.uuid);
+            const claim = try block.claim(self.io, self.allocator, work.target, rules);
+            defer claim.deinit();
+            try rejectPersistent(&work.target);
+            var prepared = try ext4.prepare(claim.fd, work.target.size_bytes, work.target.sector_bytes, uuid);
+            defer prepared.deinit();
+            try block.verifyRecoveryIdentity(self.io, recovery.member, false);
+            journal.state.stage = .applying;
+            try journal.save(a);
+            may_have_changed.* = true;
+            const metadata = prepared.run() catch |err| {
+                journal.state.stage = .reconciliation_required;
+                journal.state.warning = "Replacement format may have changed the disk. Inspect it before continuing.";
+                journal.save(a) catch |save_err| std.log.err("replacement journal: {s}", .{@errorName(save_err)});
+                return err;
+            };
+            journal.state.stage = .needs_mount;
+            journal.state.warning = "Mount the replacement at the original path, prepare empty member directories and confirm activation.";
+            try journal.save(a);
+            return metadata;
+        }
         const claim = try block.claim(self.io, self.allocator, work.target, self.policy());
         defer claim.deinit();
         try rejectPersistent(&work.target);
-        var uuid: [16]u8 = undefined;
         try self.io.randomSecure(&uuid);
         uuid[6] = uuid[6] & 0x0f | 0x40;
         uuid[8] = uuid[8] & 0x3f | 0x80;
@@ -280,6 +380,12 @@ pub const State = struct {
         return prepared.run();
     }
 };
+
+fn verifyDestination(target: *const block.Target, member: t.Target) !void {
+    if (!sr.equal(std.mem.sliceTo(&target.disk_id, 0), member.disk_id) or
+        target.size_bytes < (member.replacement_min_bytes orelse return error.SnapraidReconcile))
+        return error.SnapraidTargetMismatch;
+}
 
 fn rejectPersistent(target: *const block.Target) !void {
     var path: ["/dev/".len + 64]u8 = undefined;
@@ -301,7 +407,8 @@ fn errorCode(err: anyerror) ErrorCode {
     return switch (err) {
         error.TargetChanged, error.FileNotFound => .target_changed,
         error.Busy, error.FormatTargetBusy => .target_busy,
-        error.ProtectedTarget => .target_protected,
+        error.ProtectedTarget, error.SnapraidProtected => .target_protected,
+        error.SnapraidReconcile, error.SnapraidTargetMismatch => .target_changed,
         error.ReadOnly, error.FormatReadOnly => .target_read_only,
         error.AccessDenied, error.TargetMetadataUnavailable => .target_unavailable,
         error.UnsupportedTarget, error.TargetNotAllowed => .target_not_allowed,
@@ -326,13 +433,57 @@ test "format confirmation expires and an accepted confirmation cannot be replaye
     const first: Id = @splat('1');
     const second: Id = @splat('2');
     const job_id: Id = @splat('3');
-    try state.remember(first, target, 0);
-    try state.remember(second, target, 1);
-    try std.testing.expectError(error.FormatConfirmationInvalid, state.reserve(first, job_id, expiry_ns));
-    try state.remember(first, target, 1);
-    try state.reserve(second, job_id, expiry_ns);
-    try std.testing.expectError(error.FormatConfirmationInvalid, state.reserve(second, job_id, expiry_ns));
-    try std.testing.expectError(error.FormatJobBusy, state.reserve(first, job_id, expiry_ns));
+    try state.remember(first, target, 0, null);
+    try state.remember(second, target, 1, null);
+    try std.testing.expectError(error.FormatConfirmationInvalid, state.reserve(first, job_id, expiry_ns, .{}));
+    try state.remember(first, target, 1, null);
+    try state.reserve(second, job_id, expiry_ns, .{});
+    try std.testing.expectError(error.FormatConfirmationInvalid, state.reserve(second, job_id, expiry_ns, .{}));
+    try std.testing.expectError(error.FormatJobBusy, state.reserve(first, job_id, expiry_ns, .{}));
     state.active = null;
-    try state.reserve(first, job_id, expiry_ns);
+    try state.reserve(first, job_id, expiry_ns, .{});
+}
+
+test "snapraid recovery format requires the approved physical disk and original capacity" {
+    const member: t.Target = .{
+        .id = "bay",
+        .disk_id = "new-wwid",
+        .retired_disk_id = "old-wwid",
+        .replacement_min_bytes = 16 * 1024 * 1024,
+        .uuid = "104dc2b8-2f2c-4c44-9941-b6f55677b1bc",
+        .mountpoint = "/mnt/bay",
+    };
+    var candidate: block.Target = .{ .size_bytes = member.replacement_min_bytes.? };
+    @memcpy(candidate.disk_id[0..member.retired_disk_id.?.len], member.retired_disk_id.?);
+    try std.testing.expectError(error.SnapraidTargetMismatch, verifyDestination(&candidate, member));
+    @memcpy(candidate.disk_id[0..member.disk_id.len], member.disk_id);
+    candidate.size_bytes -= 512;
+    try std.testing.expectError(error.SnapraidTargetMismatch, verifyDestination(&candidate, member));
+    candidate.size_bytes += 512;
+    try verifyDestination(&candidate, member);
+}
+
+test "snapraid protection invalidates a stale format confirmation before enqueue" {
+    var state: State = .{
+        .allocator = std.testing.allocator,
+        .io = std.testing.io,
+        .disk_ids = &.{},
+        .protected_paths = undefined,
+        .key = @splat(1),
+        .thread = undefined,
+    };
+    var target: block.Target = .{ .kind = .partition };
+    target.disk_id[0..3].* = "abc".*;
+    const token: Id = @splat('1');
+    const job: Id = @splat('2');
+    try state.remember(token, target, 0, null);
+    const reservations: block.Reservations = .{ .targets = &.{.{
+        .id = "bay",
+        .disk_id = "abc",
+        .uuid = "absent",
+        .mountpoint = "/offline",
+    }} };
+    try std.testing.expectError(error.ProtectedTarget, state.reserve(token, job, 1, reservations));
+    try std.testing.expect(state.active == null);
+    try std.testing.expectError(error.FormatConfirmationInvalid, state.reserve(token, job, 1, .{}));
 }

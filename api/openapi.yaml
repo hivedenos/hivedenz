@@ -13,6 +13,8 @@ paths:
   /storage/drives:
     get:
       operationId: listDrives
+      parameters:
+        - $ref: "#/components/parameters/IncludeSnapraidInfo"
       description: >
         Lists whole block devices, including virtual and mounted devices.
         Excludes partitions. Results are sorted by kernel name.
@@ -37,6 +39,8 @@ paths:
   /storage/partitions:
     get:
       operationId: listPartitions
+      parameters:
+        - $ref: "#/components/parameters/IncludeSnapraidInfo"
       description: >
         Lists present Linux block-device partitions, including mounted and
         virtual partitions, sorted by kernel name. Available independently of
@@ -98,6 +102,7 @@ paths:
         Read-only preview on an authorized disk. Tokens expire after two
         minutes, are single-use, and bind the operation, disk identity, table
         and exact partition. Changes are disabled by default.
+        SnapRAID reservations protect the entire parent disk at preview and apply.
       requestBody:
         required: true
         content:
@@ -145,6 +150,7 @@ paths:
         Formatting is ext4-only. The mergerfs capability object reports policy,
         helper configuration, and current prerequisites independently of kernel
         inventory. These checks do not guarantee that any particular mount succeeds.
+        SnapRAID is a separate integration, never a filesystem or a formatter.
       responses:
         "200":
           description: Kernel, mount and formatter capabilities.
@@ -152,8 +158,16 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [items, mount_allowlist, formatters, mergerfs]
+                required: [items, mount_allowlist, formatters, mergerfs, snapraid]
                 properties:
+                  snapraid:
+                    type: object
+                    required: [configured, instances]
+                    properties:
+                      configured: {type: boolean}
+                      instances:
+                        type: array
+                        items: {$ref: "#/components/schemas/SnapraidInstance"}
                   items:
                     type: array
                     items:
@@ -198,6 +212,7 @@ paths:
         Lists disks and partitions with advisory eligibility. Formatting is
         disabled by default. Target IDs name a device snapshot within this daemon
         and must be submitted for preview before any formatting is authorized.
+        SnapRAID reservations make overlapping devices ineligible, even offline.
       responses:
         "200":
           description: Candidate snapshot.
@@ -231,6 +246,14 @@ paths:
               properties:
                 target_id: {$ref: "#/components/schemas/FormatId"}
                 fs_type: {const: ext4}
+                snapraid_recovery:
+                  type: object
+                  additionalProperties: false
+                  required: [array_id, change_id]
+                  properties:
+                    array_id: {type: string}
+                    change_id: {$ref: "#/components/schemas/FormatId"}
+                  description: UUID-preserving ext4 provisioning for the approved destination of a change at needs_replacement.
       responses:
         "422":
           description: An unsupported filesystem such as mergerfs returns unsupported_format and no confirmation token.
@@ -248,6 +271,7 @@ paths:
                   confirmation_token: {$ref: "#/components/schemas/FormatId"}
                   fs_type: {const: ext4}
                   warning: {type: string}
+                  preserved_uuid: {type: string, format: uuid, description: Present only for UUID-preserving recovery.}
                   target: {$ref: "#/components/schemas/FormatTarget"}
         default:
           $ref: "#/components/responses/Error"
@@ -259,6 +283,7 @@ paths:
         Erases the confirmed target after revalidation and creates an ext4
         filesystem. Requires a valid single-use preview token. Only one job may
         be active at a time. Formatting is not secure erase.
+        SnapRAID protection is checked again on submission and worker claim.
       requestBody:
         required: true
         content:
@@ -399,6 +424,7 @@ paths:
         Releases a managed attachment by its opaque ID without deleting the image.
         Unmount Hivedenz-managed mounts first. Other open references can keep
         the loop device attached after this operation returns.
+        A backing device reserved by SnapRAID cannot be released.
       parameters:
         - name: id
           in: path
@@ -437,6 +463,7 @@ paths:
         string is informational; a mergerfs instance can set its own source label.
         A probe failure does not affect capacity reporting or remove the item.
       parameters:
+        - $ref: "#/components/parameters/IncludeSnapraidInfo"
         - name: include_xfs_geometry
           in: query
           description: Include geometry fields only on items with fs_type xfs.
@@ -502,6 +529,8 @@ paths:
                           enum: [null, statvfs_failed, capacity_overflow]
                         capacity_errno:
                           type: [integer, "null"]
+                        snapraid_info: {$ref: "#/components/schemas/SnapraidMemberships"}
+                        snapraid_info_error: {type: [string, "null"]}
                         xfs_geometry:
                           type: [object, "null"]
                           description: Present on opt-in XFS items; null if the probe failed.
@@ -565,6 +594,7 @@ paths:
         an ordered list of configured branch IDs. It accepts neither a device
         name nor a subvolume selector. Paths and raw options cannot be submitted.
         Persistence is limited to branches with verified boot-stable configuration.
+        Mounts must not shadow protected SnapRAID paths or expose reserved metadata.
       requestBody:
         required: true
         content:
@@ -614,6 +644,7 @@ paths:
         this daemon. The branches field replaces the entire ordered list.
         Read-only pools cannot be updated. This operation never edits fstab;
         after remounting from fstab, the saved startup configuration applies.
+        Branches must respect SnapRAID reservations. Pool changes never edit array membership.
       parameters:
         - name: name
           in: path
@@ -675,6 +706,7 @@ paths:
         systemctl daemon-reload manually after changing persistent entries.
         A branch used by a managed mergerfs pool cannot be unmounted. Unmounting
         the pool does not unmount its branches or remove their data.
+        SnapRAID backing mounts and their persistent entries are protected even during outages.
       parameters:
         - name: name
           in: path
@@ -695,6 +727,456 @@ paths:
         default:
           $ref: "#/components/responses/Error"
 
+  /storage/snapraid/slots:
+    get:
+      operationId: listSnapraidSlots
+      description: Administrator-provisioned slots, including empty slots. No URLs, secrets or unit names.
+      responses:
+        "200":
+          description: Local slot inventory; empty when disabled.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, configured, managed, allow_management]
+                      properties:
+                        id: {$ref: "#/components/schemas/Name"}
+                        configured: {type: boolean}
+                        managed: {type: boolean}
+                        allow_management: {type: boolean}
+        default: {$ref: "#/components/responses/Error"}
+
+  /storage/snapraid/targets:
+    get:
+      operationId: listSnapraidTargets
+      description: Approved physical targets. Only IDs, never paths, are accepted in definitions.
+      responses:
+        "200":
+          description: Configured identities and observed mount capacity; empty when disabled.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, disk_id, uuid, mounted, total_bytes, available_bytes, data, parity, content, arrays]
+                      properties:
+                        id: {$ref: "#/components/schemas/Name"}
+                        disk_id: {type: string}
+                        uuid: {type: string}
+                        mounted: {type: boolean}
+                        data: {type: boolean, description: Approved data directory configured.}
+                        parity: {type: boolean, description: Approved parity file configured.}
+                        content: {type: boolean, description: Approved content file configured.}
+                        arrays: {type: array, items: {type: string}, description: Array IDs currently referencing the target.}
+                        total_bytes: {type: [integer, "null"], minimum: 0}
+                        available_bytes: {type: [integer, "null"], minimum: 0}
+        default: {$ref: "#/components/responses/Error"}
+
+  /storage/snapraid/array-previews:
+    post:
+      operationId: previewSnapraidChange
+      description: >
+        Preflight only. Inspect the topology, stage and warning before applying
+        the identical proposal with its single-use token and file precondition.
+        A token cannot authorize a different action, slot, revision or change.
+        Daemon 2.2 refuses tasks after a recorded UUID changes. Such remaps
+        return 422 snapraid_uuid_change_unsupported before any file edit.
+        For data retirement, specify the original evacuated target after moving
+        its content replica elsewhere.
+        For UUID-preserving ext4 recovery, use recover with preserve_uuid and
+        the original logical target ID. The journal holds maintenance before
+        a separate format preview and confirmation. SnapRAID and mergerfs paths
+        are unchanged.
+      requestBody: {$ref: "#/components/requestBodies/SnapraidProposal"}
+      responses:
+        "200":
+          description: Local proposal; no restart, file replacement or parity operation.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, revision, before, after, warning, stage, observation, expires_in_seconds]
+                properties:
+                  token: {type: string}
+                  revision: {$ref: "#/components/schemas/SnapraidRevision"}
+                  before: {$ref: "#/components/schemas/SnapraidOptionalDefinition"}
+                  after: {$ref: "#/components/schemas/SnapraidOptionalDefinition"}
+                  member: {type: [string, "null"]}
+                  expires_in_seconds: {const: 120}
+                  observation:
+                    type: object
+                    description: Preflight inputs; offline defaults for a new inactive slot are not health observations.
+                    properties:
+                      schedule: {type: string}
+                      health: {type: string}
+                      last: {type: integer, description: Last daemon task number.}
+                      deletes: {type: integer, description: Deletion threshold.}
+                      updates: {type: integer, description: Update threshold.}
+                      added: {type: integer}
+                      removed: {type: integer}
+                      updated: {type: integer}
+                  warning: {type: string}
+                  stage: {$ref: "#/components/schemas/SnapraidStage"}
+        default: {$ref: "#/components/responses/Error"}
+
+  /storage/snapraid/arrays:
+    get:
+      operationId: listSnapraidArrays
+      description: Per-slot daemon observations. One failed instance does not hide the rest.
+      responses:
+        "200":
+          description: SnapRAID Daemon capability and health snapshots.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: "#/components/schemas/SnapraidInstance"}
+        default: {$ref: "#/components/responses/Error"}
+    post:
+      operationId: createSnapraidArray
+      description: Apply a create proposal to an empty slot. Never implicitly sync or overwrite existing metadata.
+      parameters:
+        - $ref: "#/components/parameters/SnapraidConfirmation"
+        - $ref: "#/components/parameters/SnapraidAbsent"
+      requestBody: {$ref: "#/components/requestBodies/SnapraidProposal"}
+      responses:
+        "202": {$ref: "#/components/responses/SnapraidAccepted"}
+        default: {$ref: "#/components/responses/Error"}
+
+  /storage/snapraid/arrays/{id}:
+    parameters:
+      - $ref: "#/components/parameters/SnapraidId"
+    get:
+      operationId: getSnapraidArray
+      description: >
+        Observed state, last recorded differences, sync and scrub information
+        and disk health. This is not a new scan. For the desired topology use /config.
+      parameters:
+        - name: limit_diffs
+          in: query
+          schema: {$ref: "#/components/schemas/SnapraidLimit"}
+        - name: limit_fixes
+          in: query
+          schema: {$ref: "#/components/schemas/SnapraidLimit"}
+      responses:
+        "200":
+          description: Bounded daemon observations, distinct from local configuration.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, state, array, disks, observed_at, stale, differences_cached, differences_available]
+                properties:
+                  id: {type: string}
+                  state:
+                    type: object
+                    properties:
+                      health: {type: string}
+                      active_command: {type: string}
+                      next_command: {type: string}
+                      progress: {type: integer, minimum: 0, maximum: 100}
+                  array:
+                    type: object
+                    description: SnapRAID Daemon v1 array metadata.
+                    properties:
+                      daemon_version: {type: string}
+                      engine_version: {type: string}
+                      health: {type: string}
+                      last_sync_at: {type: string}
+                      last_scrub_at: {type: string}
+                      last_diff_at: {type: string}
+                      diff_removed: {type: integer}
+                      diff_updated: {type: integer}
+                      diffs: {type: array, items: {type: object}}
+                      fixes: {type: array, items: {type: object}}
+                  disks:
+                    type: object
+                    description: SnapRAID Daemon v2 disk inventory, including split parity.
+                    properties:
+                      data_disks: {type: array, items: {$ref: "#/components/schemas/SnapraidDisk"}}
+                      parity_disks: {type: array, items: {$ref: "#/components/schemas/SnapraidDisk"}}
+                  observed_at: {$ref: "#/components/schemas/SnapraidTimestamp"}
+                  stale: {type: boolean}
+                  differences_cached: {const: true}
+                  differences_available: {type: boolean}
+        default: {$ref: "#/components/responses/Error"}
+    put:
+      operationId: replaceSnapraidDefinition
+      description: Apply a confirmed edit proposal with the complete typed managed definition.
+      parameters:
+        - $ref: "#/components/parameters/SnapraidConfirmation"
+        - $ref: "#/components/parameters/SnapraidMatch"
+      requestBody: {$ref: "#/components/requestBodies/SnapraidProposal"}
+      responses:
+        "202": {$ref: "#/components/responses/SnapraidAccepted"}
+        default: {$ref: "#/components/responses/Error"}
+    patch:
+      operationId: editSnapraidDefinition
+      description: Apply a confirmed edit with patch. Each supplied section replaces that section in full.
+      parameters:
+        - $ref: "#/components/parameters/SnapraidConfirmation"
+        - $ref: "#/components/parameters/SnapraidMatch"
+      requestBody: {$ref: "#/components/requestBodies/SnapraidProposal"}
+      responses:
+        "202": {$ref: "#/components/responses/SnapraidAccepted"}
+        default: {$ref: "#/components/responses/Error"}
+    delete:
+      operationId: archiveSnapraidArray
+      description: >
+        Repeat the delete proposal in the request body. Stop and archive only
+        a managed array. Data, parity and content files are not erased.
+      parameters:
+        - $ref: "#/components/parameters/SnapraidConfirmation"
+        - $ref: "#/components/parameters/SnapraidMatch"
+      requestBody: {$ref: "#/components/requestBodies/SnapraidProposal"}
+      responses:
+        "202": {$ref: "#/components/responses/SnapraidAccepted"}
+        default: {$ref: "#/components/responses/Error"}
+
+  /storage/snapraid/arrays/{id}/config:
+    parameters:
+      - $ref: "#/components/parameters/SnapraidId"
+    get:
+      operationId: getSnapraidConfig
+      description: Read desired topology from disk even if the daemon is unreachable. No raw file or backup contents.
+      responses:
+        "200":
+          description: Revision and lifecycle state, not evidence that parity is current.
+          headers:
+            ETag:
+              description: Quoted file revision for If-Match.
+              schema: {type: string}
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, revision, previous_revision, managed, definition, stage, compatible, drift, change_id]
+                properties:
+                  id: {type: string}
+                  revision: {$ref: "#/components/schemas/SnapraidRevision"}
+                  managed: {type: boolean}
+                  definition: {$ref: "#/components/schemas/SnapraidOptionalDefinition"}
+                  previous_revision: {$ref: "#/components/schemas/SnapraidRevision"}
+                  compatible: {type: boolean}
+                  drift: {type: boolean, description: Managed file differs from its recorded revision.}
+                  change_id: {type: string, description: Current change ID; empty when none is recorded.}
+                  stage: {$ref: "#/components/schemas/SnapraidStage"}
+        default: {$ref: "#/components/responses/Error"}
+
+  /storage/snapraid/arrays/{id}/changes:
+    parameters:
+      - $ref: "#/components/parameters/SnapraidId"
+    post:
+      operationId: applySnapraidChange
+      description: >
+        Apply adopt, release, replace, retire, recover, finish_recovery, restore
+        or rollback. For restore supply If-None-Match only; for all other
+        actions supply If-Match only. Restoring a file does not restore parity.
+      parameters:
+        - $ref: "#/components/parameters/SnapraidConfirmation"
+        - name: If-Match
+          in: header
+          description: Required except for restore. Quoted current revision.
+          schema: {type: string}
+        - name: If-None-Match
+          in: header
+          description: Required for restore only.
+          schema: {const: "*"}
+      requestBody: {$ref: "#/components/requestBodies/SnapraidProposal"}
+      responses:
+        "202": {$ref: "#/components/responses/SnapraidAccepted"}
+        default: {$ref: "#/components/responses/Error"}
+
+  /storage/snapraid/changes/{change_id}:
+    parameters:
+      - $ref: "#/components/parameters/SnapraidChangeId"
+    get:
+      operationId: getSnapraidChange
+      description: Poll a durable configuration change, not a daemon task number.
+      responses:
+        "200":
+          description: Current recorded stage. Reconcile uncertain outcomes before proceeding.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/SnapraidChange"}
+        default: {$ref: "#/components/responses/Error"}
+
+  /storage/snapraid/changes/{change_id}/confirm:
+    parameters:
+      - $ref: "#/components/parameters/SnapraidChangeId"
+    post:
+      operationId: confirmSnapraidStage
+      description: >
+        Review the current stage and obtain a fresh array preview with action
+        confirm, id and change_id. Approves only the next stage.
+      parameters:
+        - $ref: "#/components/parameters/SnapraidConfirmation"
+        - $ref: "#/components/parameters/SnapraidMatch"
+      requestBody: {$ref: "#/components/requestBodies/SnapraidProposal"}
+      responses:
+        "202": {$ref: "#/components/responses/SnapraidAccepted"}
+        default: {$ref: "#/components/responses/Error"}
+
+  /storage/snapraid/arrays/{id}/tasks:
+    parameters:
+      - $ref: "#/components/parameters/SnapraidId"
+    get:
+      operationId: listSnapraidTasks
+      description: All work, including external and scheduled tasks. Numbers belong to this daemon, not Hivedenz.
+      parameters:
+        - name: limit_history
+          in: query
+          schema: {$ref: "#/components/schemas/SnapraidLimit"}
+        - name: limit_messages
+          in: query
+          schema: {$ref: "#/components/schemas/SnapraidLimit"}
+      responses:
+        "200":
+          description: Task collection and current or most recent activity.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, tasks, activity, observed_at, stale]
+                properties:
+                  id: {type: string}
+                  tasks:
+                    type: object
+                    properties:
+                      pending: {type: array, items: {$ref: "#/components/schemas/SnapraidTask"}}
+                      active: {type: array, items: {$ref: "#/components/schemas/SnapraidTask"}}
+                      history: {type: array, items: {$ref: "#/components/schemas/SnapraidTask"}}
+                  activity:
+                    oneOf:
+                      - $ref: "#/components/schemas/SnapraidTask"
+                      - type: "null"
+                  observed_at: {$ref: "#/components/schemas/SnapraidTimestamp"}
+                  stale: {type: boolean}
+        default: {$ref: "#/components/responses/Error"}
+
+  /storage/snapraid/arrays/{id}/settings:
+    parameters:
+      - $ref: "#/components/parameters/SnapraidId"
+    get:
+      operationId: getSnapraidSettings
+      description: Read only allowlisted effective daemon settings, not snapraidd.conf.
+      responses:
+        "200": {$ref: "#/components/responses/SnapraidSettings"}
+        default: {$ref: "#/components/responses/Error"}
+    patch:
+      operationId: updateSnapraidSettings
+      description: >
+        Requires settings authorization. Preview with operation settings, then
+        submit just the settings object with the token. Hooks, notifications,
+        raw arguments and disabling protective thresholds are not supported.
+      parameters:
+        - $ref: "#/components/parameters/SnapraidConfirmation"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/SnapraidSettingsPatch"}
+      responses:
+        "200": {$ref: "#/components/responses/SnapraidSettings"}
+        default: {$ref: "#/components/responses/Error"}
+
+  /storage/snapraid/arrays/{id}/previews:
+    parameters:
+      - $ref: "#/components/parameters/SnapraidId"
+    post:
+      operationId: previewSnapraidOperation
+      description: Inspect the operation and current daemon state without submitting work.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: "#/components/schemas/SnapraidJob"
+                - type: object
+                  additionalProperties: false
+                  required: [operation, settings]
+                  properties:
+                    operation: {const: settings}
+                    settings: {$ref: "#/components/schemas/SnapraidSettingsPatch"}
+      responses:
+        "200":
+          description: Single-use confirmation bound to this instance, scope and observed state.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, operation, scope, side_effects, health, settings, warnings, confirmation_token, expires_in_seconds]
+                properties:
+                  id: {type: string}
+                  operation: {type: string}
+                  scope:
+                    type: object
+                    description: Normalized operation, including the requested settings or recovery filters.
+                  side_effects: {type: string}
+                  diff_removed: {type: integer}
+                  diff_updated: {type: integer}
+                  health: {type: string}
+                  settings: {$ref: "#/components/schemas/SnapraidSettings"}
+                  warnings: {type: array, items: {type: string}}
+                  confirmation_token: {type: string}
+                  expires_in_seconds: {const: 120}
+        default: {$ref: "#/components/responses/Error"}
+
+  /storage/snapraid/arrays/{id}/jobs:
+    parameters:
+      - $ref: "#/components/parameters/SnapraidId"
+    post:
+      operationId: createSnapraidJob
+      description: >
+        Submit a typed job to SnapRAID Daemon. Repeat the preview body for
+        confirmed jobs. Maintenance includes protected sync and may scrub and
+        run finalizers. Standalone sync requires a successful recent diff,
+        passing health and enabled thresholds. No arbitrary fix is available.
+        On an uncertain submission inspect tasks rather than resubmitting.
+      parameters:
+        - name: X-Confirmation-Token
+          in: header
+          description: Required for sync, scrub, maintenance, undelete and heal.
+          schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/SnapraidJob"}
+      responses:
+        "202":
+          description: Accepted, not completed. No task number is inferred.
+          headers:
+            Location:
+              required: true
+              schema: {type: string}
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, operation, tasks_url]
+                properties:
+                  id: {type: string}
+                  operation: {type: string}
+                  tasks_url: {type: string}
+        default: {$ref: "#/components/responses/Error"}
+
 components:
   securitySchemes:
     apiToken:
@@ -702,6 +1184,42 @@ components:
       scheme: bearer
 
   parameters:
+    IncludeSnapraidInfo:
+      name: include_snapraid_info
+      in: query
+      description: >
+        Include SnapRAID membership and resolution errors. A matching mergerfs
+        branch does not mean the entire pool is protected.
+      schema: {type: boolean, default: false}
+    SnapraidId:
+      name: id
+      in: path
+      required: true
+      description: Administrator-defined instance ID.
+      schema: {$ref: "#/components/schemas/Name"}
+    SnapraidChangeId:
+      name: change_id
+      in: path
+      required: true
+      description: Opaque Hivedenz lifecycle change identifier.
+      schema: {type: string}
+    SnapraidConfirmation:
+      name: X-Confirmation-Token
+      in: header
+      required: true
+      description: Single-use token from the corresponding preview; never a bearer credential.
+      schema: {type: string}
+    SnapraidMatch:
+      name: If-Match
+      in: header
+      required: true
+      description: Quoted current file revision from the preview.
+      schema: {type: string}
+    SnapraidAbsent:
+      name: If-None-Match
+      in: header
+      required: true
+      schema: {const: "*"}
     PartitionConfirmation:
       name: X-Confirmation-Token
       in: header
@@ -709,7 +1227,312 @@ components:
       description: Single-use token from the preview for this exact operation.
       schema: {$ref: "#/components/schemas/FormatId"}
 
+  requestBodies:
+    SnapraidProposal:
+      required: true
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/SnapraidProposal"}
+
   schemas:
+    SnapraidMemberships:
+      type: array
+      description: Opt-in only. Unresolved or reserved targets are not proof of current parity coverage.
+      items:
+        type: object
+        properties:
+          array_id: {type: [string, "null"]}
+          target_id: {type: string}
+          logical_name: {type: [string, "null"]}
+          role: {enum: [data, parity, content, reserved]}
+          relationship: {enum: [direct, parent, branch]}
+          branch: {type: [string, "null"]}
+          health: {type: [string, "null"]}
+          resolution_error: {type: [string, "null"]}
+
+    SnapraidInstance:
+      type: object
+      required: [id, configured, reachable, compatible, observed_at, stale, permitted_operations, recovery_enabled]
+      properties:
+        id: {type: string}
+        configured: {type: boolean}
+        reachable: {type: boolean}
+        compatible: {type: boolean}
+        health: {type: [string, "null"]}
+        observed_at: {$ref: "#/components/schemas/SnapraidTimestamp"}
+        stale: {type: boolean}
+        error: {type: [string, "null"]}
+        permitted_operations: {type: array, items: {type: string}}
+        recovery_enabled: {type: boolean}
+
+    SnapraidTimestamp:
+      type: integer
+      description: Observation time in Unix seconds.
+
+    SnapraidLimit:
+      type: integer
+      minimum: 0
+      maximum: 100
+      default: 20
+
+    SnapraidRevision:
+      type: string
+      description: SHA-256 digest of the exact file bytes, or absent when no active file exists.
+      pattern: "^(absent|[0-9a-f]{64})$"
+
+    SnapraidStage:
+      type: string
+      enum: [active, external, archived, needs_replacement, needs_mount, needs_sync, needs_diff, needs_check, needs_fix, needs_acceptance, verifying, reconciliation_required, applying]
+
+    SnapraidAction:
+      type: string
+      enum: [create, adopt, edit, replace, retire, recover, finish_recovery, release, delete, restore, rollback, confirm]
+
+    SnapraidProposal:
+      type: object
+      additionalProperties: false
+      required: [action, id]
+      description: >
+        The slot must match the path. Use definition for create or PUT,
+        patch for PATCH. Migration proposals refer to an existing logical member
+        and, when replacing it, an approved target ID. Rollback selects a saved
+        revision; confirm selects an outstanding change.
+      properties:
+        action: {$ref: "#/components/schemas/SnapraidAction"}
+        id: {$ref: "#/components/schemas/Name"}
+        definition: {$ref: "#/components/schemas/SnapraidDefinition"}
+        patch:
+          $ref: "#/components/schemas/SnapraidSections"
+          minProperties: 1
+          description: Supply complete replacement values for only the sections being changed.
+          not: {required: [unknown_directives]}
+        member: {type: string}
+        target_id: {$ref: "#/components/schemas/Name"}
+        revision: {type: string, pattern: "^[0-9a-f]{64}$"}
+        change_id: {type: string}
+        writers_quiescent:
+          type: boolean
+          description: Confirm that other clients and writers have been stopped, not a request to stop them.
+        preserve_uuid:
+          type: boolean
+          default: false
+          description: With recover, provision an approved ext4 replacement in place, keeping the recorded filesystem UUID and logical member paths.
+      allOf:
+        - if: {required: [preserve_uuid], properties: {preserve_uuid: {const: true}}}
+          then: {properties: {action: {const: recover}}}
+        - if: {properties: {action: {const: create}}}
+          then: {required: [definition], not: {required: [patch]}}
+        - if: {properties: {action: {const: edit}}}
+          then:
+            oneOf:
+              - required: [definition]
+              - required: [patch]
+        - if: {properties: {action: {enum: [recover, retire, replace, finish_recovery]}}}
+          then:
+            required: [writers_quiescent]
+            properties: {writers_quiescent: {const: true}}
+        - if: {properties: {action: {const: rollback}}}
+          then: {required: [revision]}
+        - if: {properties: {action: {enum: [confirm, finish_recovery]}}}
+          then: {required: [change_id]}
+        - if: {properties: {action: {enum: [retire, replace, recover]}}}
+          then: {required: [member]}
+        - if: {properties: {action: {enum: [replace, recover]}}}
+          then: {required: [target_id]}
+      example:
+        action: create
+        id: media
+        definition:
+          data: [{name: d1, target_id: bay1}]
+          parity: [{level: 1, targets: [bay2]}]
+          content: [bay1, bay2]
+          rules: [{exclude: "*.tmp"}]
+
+    SnapraidOptionalDefinition:
+      oneOf:
+        - $ref: "#/components/schemas/SnapraidDefinition"
+        - type: "null"
+
+    SnapraidDefinition:
+      $ref: "#/components/schemas/SnapraidSections"
+      required: [data, parity, content]
+
+    SnapraidSections:
+      type: object
+      additionalProperties: false
+      properties:
+        data:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            additionalProperties: false
+            required: [name, target_id]
+            properties:
+              name: {type: string, pattern: "^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$", description: Parity names are reserved.}
+              target_id: {$ref: "#/components/schemas/Name"}
+        parity:
+          type: array
+          minItems: 1
+          maxItems: 6
+          description: Contiguous levels on independent disks. Targets within a level are ordered splits.
+          items:
+            type: object
+            additionalProperties: false
+            required: [level, targets]
+            properties:
+              level: {type: integer, minimum: 1, maximum: 6}
+              targets:
+                type: array
+                minItems: 1
+                maxItems: 8
+                uniqueItems: true
+                items: {$ref: "#/components/schemas/Name"}
+              z_parity: {type: boolean, default: false, description: Alternate third level for exactly three levels.}
+        content:
+          type: array
+          minItems: 2
+          uniqueItems: true
+          description: At least one more copy than parity levels, on distinct disks.
+          items: {$ref: "#/components/schemas/Name"}
+        rules:
+          type: array
+          maxItems: 4096
+          description: Evaluated in order. Set exactly one pattern per rule (at most 4087 bytes).
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              include: {type: [string, "null"]}
+              exclude: {type: [string, "null"]}
+            oneOf:
+              - required: [include]
+                properties: {include: {type: string}, exclude: {type: "null"}}
+              - required: [exclude]
+                properties: {exclude: {type: string}, include: {type: "null"}}
+        options:
+          type: object
+          additionalProperties: false
+          properties:
+            snapshot: {type: boolean, default: false}
+            nohidden: {type: boolean, default: false}
+            blocksize: {type: [integer, "null"], minimum: 1, maximum: 16384, description: Power of two in KiB.}
+            hashsize: {enum: [4, 8, 16, null]}
+            autosave: {type: [integer, "null"], minimum: 0, maximum: 4294967295, description: GB.}
+            temp_limit: {type: [integer, "null"], minimum: 40, maximum: 70, description: Degrees Celsius.}
+            temp_sleep: {type: [integer, "null"], minimum: 3, maximum: 120, description: Minutes.}
+        unknown_directives:
+          type: integer
+          minimum: 0
+          readOnly: true
+          description: Count only. Unvalidated directives cannot be submitted or edited.
+
+    SnapraidChange:
+      type: object
+      required: [id, change_id, revision, stage, managed, action, warning]
+      properties:
+        id: {type: string}
+        change_id: {type: string}
+        revision: {$ref: "#/components/schemas/SnapraidRevision"}
+        stage: {$ref: "#/components/schemas/SnapraidStage"}
+        managed: {type: boolean}
+        action: {$ref: "#/components/schemas/SnapraidAction"}
+        warning: {type: string}
+        previous_revision: {$ref: "#/components/schemas/SnapraidRevision"}
+        task: {type: [string, "null"]}
+        member: {type: [string, "null"]}
+        replacement_target_id: {type: [string, "null"]}
+        next: {$ref: "#/components/schemas/SnapraidStage"}
+
+    SnapraidDisk:
+      type: object
+      required: [name, health, devices, splits]
+      properties:
+        name: {type: string}
+        health: {type: string}
+        devices: {type: array, items: {type: object}}
+        splits:
+          type: array
+          items:
+            type: object
+            properties:
+              path: {type: string}
+              uuid: {type: string}
+
+    SnapraidTask:
+      type: object
+      description: Daemon task. Numbers may be reused across daemon restarts.
+      properties:
+        number: {type: integer}
+        command: {type: string}
+        high_command: {type: string}
+        status: {enum: [queued, starting, processing, finalizing, stopping, terminated, signaled, canceled]}
+        health: {type: string}
+        percentage: {type: number}
+        exit_code: {type: integer}
+        exit_sig: {type: integer}
+        exit_msg: {type: string}
+        finished_at: {type: string}
+        messages: {type: array, items: {type: object}}
+
+    SnapraidSettings:
+      type: object
+      additionalProperties: false
+      properties:
+        maintenance_schedule: {type: string, description: Empty when no automatic maintenance is scheduled.}
+        sync_threshold_deletes: {type: integer, minimum: 0}
+        sync_threshold_updates: {type: integer, minimum: 0}
+        scrub_percentage: {type: number, minimum: 0, maximum: 100}
+        scrub_older_than: {type: integer, minimum: 0, maximum: 1000}
+
+    SnapraidSettingsPatch:
+      allOf:
+        - $ref: "#/components/schemas/SnapraidSettings"
+        - type: object
+          minProperties: 1
+          properties:
+            maintenance_schedule:
+              type: string
+              description: Daily HH:MM, or empty to disable automatic maintenance.
+              pattern: "^(([01][0-9]|2[0-3]):[0-5][0-9])?$"
+            sync_threshold_deletes: {type: integer, minimum: 1, maximum: 10000}
+            sync_threshold_updates: {type: integer, minimum: 1, maximum: 10000}
+            scrub_percentage: {type: number, multipleOf: 0.01}
+
+    SnapraidJob:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [operation]
+          properties:
+            operation: {enum: [diff, check, refresh, scrub, sync, maintenance]}
+        - type: object
+          additionalProperties: false
+          required: [operation, writers_quiescent]
+          description: Array-wide corruption repair and targeted scrub. No disk filter.
+          properties:
+            operation: {const: heal}
+            writers_quiescent: {const: true}
+        - type: object
+          additionalProperties: false
+          required: [operation, writers_quiescent, filter_disks]
+          properties:
+            operation: {const: undelete}
+            writers_quiescent: {const: true}
+            filter_disks:
+              type: array
+              minItems: 1
+              maxItems: 16
+              uniqueItems: true
+              items: {type: string, pattern: "^[a-zA-Z0-9_.][a-zA-Z0-9_.-]{0,63}$"}
+            filters:
+              type: array
+              minItems: 1
+              maxItems: 16
+              description: Literal relative paths only; no globs, option syntax or dot components.
+              uniqueItems: true
+              items: {type: string, minLength: 1, maxLength: 240, pattern: "^[a-zA-Z0-9_.][a-zA-Z0-9_./-]*$"}
+
     Name:
       type: string
       minLength: 1
@@ -844,6 +1667,8 @@ components:
           type: boolean
         read_only:
           type: boolean
+        snapraid_info: {$ref: "#/components/schemas/SnapraidMemberships"}
+        snapraid_info_error: {type: [string, "null"]}
 
     Partition:
       type: object
@@ -865,6 +1690,8 @@ components:
           minimum: 0
           description: Byte offset on the parent device.
         read_only: {type: boolean}
+        snapraid_info: {$ref: "#/components/schemas/SnapraidMemberships"}
+        snapraid_info_error: {type: [string, "null"]}
 
     PartitionEditTarget:
       type: object
@@ -953,13 +1780,36 @@ components:
               minimum: 0
 
   responses:
+    SnapraidAccepted:
+      description: Change recorded. Follow Location; file activation does not imply parity completion.
+      headers:
+        Location:
+          required: true
+          schema: {type: string}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/SnapraidChange"}
+    SnapraidSettings:
+      description: Allowlisted effective settings, read back after mutation.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [id, settings]
+            properties:
+              id: {type: string}
+              settings: {$ref: "#/components/schemas/SnapraidSettings"}
     Error:
       description: >
         Application errors use JSON: 400 invalid request, 401 invalid token,
-        404 missing resource or route, 409 conflict or unverified ownership,
-        415 unsupported media type, 422 invalid mount, 500 host failure,
-        or 503 exhausted capacity. HTTP parser/transport rejections may
-        occur before application error handling.
+        403 operation disabled, 404 missing resource or route, 409 conflict
+        or unverified ownership, 412 revision changed, 415 unsupported media
+        type, 422 invalid or unsupported operation, 500 host failure,
+        502 upstream authentication, incompatible binding/schema or unknown
+        mutation outcome, 503 unavailable or busy, 504 upstream timeout.
+        For snapraid_outcome_unknown inspect tasks and effective state before
+        taking further action. HTTP parser/transport rejections may occur
+        before application error handling.
       content:
         application/json:
           schema:

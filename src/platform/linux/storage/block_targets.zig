@@ -1,6 +1,7 @@
 const std = @import("std");
 const blkid = @import("ext4_native");
 const btrfs = @import("btrfs.zig");
+const snapraid = @import("../../../features/storage/snapraid_types.zig");
 const linux = std.os.linux;
 const Dir = std.Io.Dir;
 const Allocator = std.mem.Allocator;
@@ -111,9 +112,33 @@ pub const Candidate = struct {
     reason: ?Reason = null,
 };
 
+/// Reserve the whole backing disk even when the filesystem is offline, the array
+/// has been archived, or the administrator has not yet assigned the target.
+pub const Reservations = struct {
+    targets: []const snapraid.Target = &.{},
+    unresolved: bool = false,
+    recovery_target_id: ?[]const u8 = null,
+
+    pub fn protects(self: Reservations, disk: *const Target) bool {
+        if (self.unresolved) return true;
+        for (self.targets) |target| {
+            if (target.retired_disk_id) |retired| {
+                if (matchesDiskId(disk, retired)) return true;
+                if (self.recovery_target_id) |id| {
+                    if (same(target.id, id) and same(std.mem.sliceTo(&disk.disk_id, 0), target.disk_id))
+                        continue;
+                }
+            }
+            if (matchesDiskId(disk, target.disk_id)) return true;
+        }
+        return false;
+    }
+};
+
 pub const Policy = struct {
     disk_ids: []const []const u8,
     protected_paths: []const [:0]const u8,
+    reservations: Reservations = .{},
 };
 
 pub const Claim = struct {
@@ -130,7 +155,7 @@ pub fn list(io: std.Io, allocator: Allocator, policy: Policy) ![]Candidate {
     try discover(io, allocator, policy, &items);
     for (items.items) |candidate| {
         if (candidate.reason == null) {
-            try applySystemChecks(io, allocator, policy.protected_paths, items.items);
+            try applySystemChecks(io, allocator, policy, items.items);
             try checkPartitionTables(items.items);
             break;
         }
@@ -157,7 +182,10 @@ fn discover(
         try discoverDisk(io, allocator, root, name, items, &complete_ids);
     }
     for (items.items) |*candidate| {
-        candidate.reason = authorize(candidate, items.items, complete_ids, policy.disk_ids);
+        candidate.reason = if (policy.reservations.protects(&candidate.target))
+            .protected_device
+        else
+            authorize(candidate, items.items, complete_ids, policy.disk_ids);
     }
 }
 
@@ -263,7 +291,7 @@ fn checkEditSystem(
     group: []Candidate,
 ) !void {
     try checkEditCandidates(group);
-    try applySystemChecks(io, allocator, policy.protected_paths, group);
+    try applySystemChecks(io, allocator, policy, group);
     for (group) |*candidate| try enforce(candidate.reason);
 }
 
@@ -330,6 +358,114 @@ fn enforce(reason: ?Reason) !void {
         .read_only => error.ReadOnly,
         .busy => error.Busy,
     };
+}
+
+/// A udev link is a conservative guard/hint, never proof of a positive match.
+pub fn uuidDevice(target: snapraid.Target) !?linux.Statx {
+    var buffer: [linux.PATH_MAX]u8 = undefined;
+    const path = std.mem.printSentinel(&buffer, "/dev/disk/by-uuid/{s}", .{target.uuid}, 0) catch
+        return error.SnapraidProtected;
+    var stat: linux.Statx = undefined;
+    switch (linux.errno(linux.statx(linux.AT.FDCWD, path, 0, .{ .TYPE = true }, &stat))) {
+        .NOENT => return null,
+        .SUCCESS => {},
+        else => return error.SnapraidProtected,
+    }
+    if (!stat.mask.TYPE or stat.mode & linux.S.IFMT != linux.S.IFBLK)
+        return error.SnapraidProtected;
+    return stat;
+}
+
+/// Scan the kernel inventory, including partitions and virtual devices. A udev
+/// link can expose a conflict but cannot prove either absence or uniqueness.
+pub fn verifyRecoveryIdentity(io: std.Io, target: snapraid.Target, allow_present: bool) !void {
+    const retired = target.retired_disk_id orelse return error.SnapraidProtected;
+    if (retired.len == 0 or !isUuid(target.uuid)) return error.SnapraidProtected;
+
+    const blocks = try Dir.openDirAbsolute(io, "/sys/dev/block", .{ .iterate = true });
+    defer blocks.close(io);
+    var replacement_seq: ?u64 = null;
+    var match_seq: ?u64 = null;
+    var match_device: ?Device = null;
+    var iterator = blocks.iterate();
+    while (try iterator.next(io)) |entry| {
+        const dir = try blocks.openDir(io, entry.name, .{});
+        defer dir.close(io);
+        const device = try Device.parse(entry.name);
+        if (!device.eql(try readDevice(io, dir))) return error.TargetChanged;
+        var buffer: [linux.PATH_MAX]u8 = undefined;
+        const event = try readValue(dir, io, "uevent", &buffer);
+        const name = try kernelName(try eventValue(event, "DEVNAME=") orelse return error.TargetChanged);
+        const kind = try eventValue(event, "DEVTYPE=") orelse return error.TargetChanged;
+        const seq = try decimal(u64, try eventValue(event, "DISKSEQ=") orelse return error.TargetChanged);
+        if (seq == 0) return error.TargetChanged;
+        if (same(kind, "disk")) {
+            var disk: Target = .{};
+            try readDiskId(io, dir, &disk);
+            if (matchesDiskId(&disk, retired)) return error.SnapraidProtected;
+            if (matchesDiskId(&disk, target.disk_id)) {
+                if (replacement_seq != null or !same(std.mem.sliceTo(&disk.disk_id, 0), target.disk_id))
+                    return error.SnapraidProtected;
+                const n = try blocks.readLink(io, entry.name, &buffer);
+                if (!try physicalPath(buffer[0..n], "../../devices/") or try hasEntries(dir, io, "slaves"))
+                    return error.SnapraidProtected;
+                replacement_seq = seq;
+            }
+        } else if (!same(kind, "partition")) return error.TargetChanged;
+
+        const bytes = try sectorBytes(try readValue(dir, io, "size", &buffer));
+        // Unbound loop devices have no readable sectors or backing store.
+        if (bytes == 0 and device.major == 7) continue;
+        const fd = try openMember(std.mem.sliceTo(&name, 0), device.major, device.minor);
+        defer close(fd);
+        if (device.major == 11) {
+            // An empty SCSI optical drive can report nonzero capacity.
+            switch (try checked(linux.ioctl(fd, 0x5326, std.math.maxInt(c_int)))) { // CDROM_DRIVE_STATUS
+                1, 2 => continue, // CDS_NO_DISC, CDS_TRAY_OPEN
+                4 => {}, // CDS_DISC_OK
+                else => return error.TargetMetadataUnavailable,
+            }
+        }
+        if (bytes == 0 or try blockIoctl(fd, linux.IOCTL.IOR(0x12, 114, usize), u64) != bytes)
+            return error.TargetChanged;
+        const matched = try probeRecoveryUuid(fd, target.uuid);
+        if (try blockIoctl(fd, linux.IOCTL.IOR(0x12, 128, u64), u64) != seq)
+            return error.TargetChanged;
+        if (!matched) continue;
+        if (!allow_present or match_seq != null) return error.SnapraidProtected;
+        match_seq = seq;
+        match_device = device;
+    }
+    // DISKSEQ identifies one disk generation and is shared by its partitions.
+    if (replacement_seq == null or (allow_present and match_seq != replacement_seq))
+        return error.SnapraidProtected;
+    if (try uuidDevice(target)) |stat| {
+        const device = match_device orelse return error.SnapraidProtected;
+        if (!device.eql(.node(stat))) return error.SnapraidProtected;
+    }
+}
+
+fn probeRecoveryUuid(fd: linux.fd_t, uuid: []const u8) !bool {
+    const probe = blkid.blkid_new_probe() orelse return error.TargetMetadataUnavailable;
+    defer blkid.blkid_free_probe(probe);
+    if (blkid.blkid_probe_set_device(probe, fd, 0, 0) != 0 or
+        blkid.blkid_probe_enable_superblocks(probe, 1) != 0 or
+        blkid.blkid_probe_set_superblocks_flags(probe, blkid.BLKID_SUBLKS_UUID | blkid.BLKID_SUBLKS_TYPE) != 0)
+        return error.TargetMetadataUnavailable;
+    switch (blkid.blkid_do_safeprobe(probe)) {
+        1 => return false, // No signature.
+        0 => {},
+        else => return error.TargetMetadataUnavailable, // Ambiguous or unreadable.
+    }
+    if (blkid.blkid_probe_has_value(probe, "UUID") == 0) return false;
+    var actual: [*c]const u8 = null;
+    if (blkid.blkid_probe_lookup_value(probe, "UUID", &actual, null) != 0)
+        return error.TargetMetadataUnavailable;
+    return std.ascii.eqlIgnoreCase(try blkidText(actual), uuid);
+}
+
+pub fn openMember(name: [:0]const u8, major: u32, minor: u32) !linux.fd_t {
+    return openDevice(name, .{ .major = major, .minor = minor }, .{ .NONBLOCK = true });
 }
 
 fn openDevice(name: [:0]const u8, expected: Device, flags: linux.O) !linux.fd_t {
@@ -451,6 +587,71 @@ fn readDiskId(io: std.Io, dir: Dir, target: *Target) !void {
     target.disk_id = if (target.wwn[0] != 0) target.wwn else target.serial;
 }
 
+fn matchesDiskId(disk: *const Target, id: []const u8) bool {
+    return id.len != 0 and (same(id, std.mem.sliceTo(&disk.disk_id, 0)) or
+        same(id, std.mem.sliceTo(&disk.wwn, 0)) or same(id, std.mem.sliceTo(&disk.serial, 0)));
+}
+
+/// In contrast to destructive authorization, a secondary ID collision is
+/// sufficient to reserve a disk, but never sufficient to identify a member.
+pub fn findDisk(io: std.Io, id: []const u8) !KernelName {
+    const root = try Dir.openDirAbsolute(io, "/sys/block", .{ .iterate = true });
+    defer root.close(io);
+    var result: ?KernelName = null;
+    var iterator = root.iterate();
+    while (try iterator.next(io)) |entry| {
+        const dir = try root.openDir(io, entry.name, .{});
+        defer dir.close(io);
+        var disk: Target = .{};
+        try readDiskId(io, dir, &disk);
+        if (!matchesDiskId(&disk, id)) continue;
+        if (result != null or !same(std.mem.sliceTo(&disk.disk_id, 0), id))
+            return error.TargetMetadataUnavailable;
+        var link: [linux.PATH_MAX]u8 = undefined;
+        const n = try root.readLink(io, entry.name, &link);
+        if (!try physicalPath(link[0..n], "../devices/") or try hasEntries(dir, io, "slaves"))
+            return error.UnsupportedTarget;
+        result = try kernelName(entry.name);
+    }
+    return result orelse error.DeviceNotFound;
+}
+
+pub fn deviceName(io: std.Io, major: u32, minor: u32, parent: bool) !KernelName {
+    var path: [64]u8 = undefined;
+    const sys = try std.mem.print(&path, "/sys/dev/block/{d}:{d}", .{ major, minor });
+    const dir = try Dir.openDirAbsolute(io, sys, .{});
+    defer dir.close(io);
+    const device = try readDevice(io, dir);
+    if (device.major != major or device.minor != minor) return error.TargetChanged;
+    var buffer: [linux.PATH_MAX]u8 = undefined;
+    const event = try readValue(dir, io, "uevent", &buffer);
+    if (parent and same(try eventValue(event, "DEVTYPE=") orelse "", "partition")) {
+        const disk = try dir.openDir(io, "..", .{});
+        defer disk.close(io);
+        const info = try readValue(disk, io, "uevent", &buffer);
+        return kernelName(try eventValue(info, "DEVNAME=") orelse return error.TargetChanged);
+    }
+    return kernelName(try eventValue(event, "DEVNAME=") orelse return error.TargetChanged);
+}
+
+pub fn verifyParentDisk(io: std.Io, major: u32, minor: u32, disk_id: []const u8) !void {
+    const expected = try findDisk(io, disk_id);
+    const parent = try deviceName(io, major, minor, true);
+    if (!sameZ(&parent, &expected)) return error.TargetChanged;
+}
+
+pub fn reservedDisk(io: std.Io, name: []const u8, reservations: Reservations) !bool {
+    if (reservations.unresolved) return true;
+    if (reservations.targets.len == 0) return false;
+    var path: [96]u8 = undefined;
+    const sys = try std.mem.print(&path, "/sys/block/{s}", .{name});
+    const dir = try Dir.openDirAbsolute(io, sys, .{});
+    defer dir.close(io);
+    var disk: Target = .{};
+    try readDiskId(io, dir, &disk);
+    return reservations.protects(&disk);
+}
+
 fn readDisk(io: std.Io, root: Dir, dir: Dir, disk: *Candidate) !void {
     const target = &disk.target;
     var text: [linux.PATH_MAX]u8 = undefined;
@@ -534,8 +735,7 @@ fn authorize(
     if (!complete_ids) return .metadata_unavailable;
     for (items) |*other| {
         if (other.target.kind != .disk or sameZ(&other.target.name, &target.parent_name)) continue;
-        if (same(id, std.mem.sliceTo(&other.target.wwn, 0)) or
-            same(id, std.mem.sliceTo(&other.target.serial, 0))) return .ambiguous_disk_id;
+        if (matchesDiskId(&other.target, id)) return .ambiguous_disk_id;
     }
     return candidate.reason;
 }
@@ -750,7 +950,7 @@ const System = struct {
     protected: DeviceSet = .empty,
     journals_checked: bool = false,
 
-    fn init(self: *System, protected_paths: []const [:0]const u8) !void {
+    fn init(self: *System, policy: Policy) !void {
         var lines = std.mem.tokenizeScalar(u8, self.mounts, '\n');
         while (lines.next()) |line| {
             const mount = try Mount.parse(line);
@@ -761,7 +961,12 @@ const System = struct {
         for ([_][:0]const u8{ "/", "/boot", "/boot/efi", "/efi" }) |path| {
             try self.protectPath(path);
         }
-        for (protected_paths) |path| try self.protectPath(path);
+        for (policy.protected_paths) |path| try self.protectPath(path);
+        // Keep the observed device guarded as well as the expected ID on drift.
+        for (policy.reservations.targets) |target| {
+            try self.protectPath(target.mountpoint);
+            if (try uuidDevice(target)) |stat| try self.protectDevice(.node(stat), 0);
+        }
     }
 
     fn readSwap(self: *System) !void {
@@ -937,7 +1142,7 @@ const System = struct {
 fn applySystemChecks(
     io: std.Io,
     allocator: Allocator,
-    paths: []const [:0]const u8,
+    policy: Policy,
     candidates: []Candidate,
 ) !void {
     const mounts = readProc(io, allocator, "/proc/self/mountinfo") catch |err| {
@@ -955,7 +1160,7 @@ fn applySystemChecks(
     var system: System = .{ .io = io, .allocator = allocator, .mounts = mounts, .blocks = blocks };
     defer system.busy.deinit(allocator);
     defer system.protected.deinit(allocator);
-    system.init(paths) catch |err| {
+    system.init(policy) catch |err| {
         try checkMetadataError(err);
         markUnavailable(candidates);
         return;
@@ -1184,6 +1389,57 @@ fn checkMetadataError(err: anyerror) !void {
         error.Canceled, error.OutOfMemory, error.SystemResources => return err,
         else => {}, // The caller marks the affected authorization data unavailable.
     }
+}
+
+test "snapraid reserves offline parents, child partitions and secondary identity aliases" {
+    const reservations: Reservations = .{ .targets = &.{.{
+        .id = "bay",
+        .disk_id = "aaa",
+        .uuid = "absent",
+        .mountpoint = "/offline",
+    }} };
+    var target: Target = .{ .disk_id = try fixed(Text, "aaa") };
+    try std.testing.expect(reservations.protects(&target));
+    target.kind = .partition;
+    try std.testing.expect(reservations.protects(&target));
+    target.disk_id = try fixed(Text, "bbb");
+    try std.testing.expect(!reservations.protects(&target));
+    target.serial = try fixed(Text, "aaa");
+    try std.testing.expect(reservations.protects(&target));
+}
+
+test "recovery exempts only the replacement and never an old alias or another reservation" {
+    const recovery: snapraid.Target = .{
+        .id = "bay",
+        .disk_id = "new",
+        .retired_disk_id = "old",
+        .uuid = "absent",
+        .mountpoint = "/offline",
+    };
+    var reservations: Reservations = .{ .targets = &.{recovery} };
+    var disk: Target = .{ .disk_id = try fixed(Text, "new") };
+    try std.testing.expect(reservations.protects(&disk));
+    reservations.recovery_target_id = recovery.id;
+    try std.testing.expect(!reservations.protects(&disk));
+    disk.serial = try fixed(Text, "old");
+    try std.testing.expect(reservations.protects(&disk));
+    disk.disk_id = try fixed(Text, "other");
+    disk.serial = try fixed(Text, "new");
+    try std.testing.expect(reservations.protects(&disk));
+    disk.disk_id = try fixed(Text, "new");
+    reservations.unresolved = true;
+    try std.testing.expect(reservations.protects(&disk));
+    reservations.unresolved = false;
+    reservations.targets = &.{ recovery, .{
+        .id = "sibling",
+        .disk_id = "new",
+        .uuid = "other",
+        .mountpoint = "/sibling",
+    } };
+    try std.testing.expect(reservations.protects(&disk));
+    reservations.recovery_target_id = "sibling";
+    reservations.targets = reservations.targets[1..];
+    try std.testing.expect(reservations.protects(&disk));
 }
 
 fn testFingerprint(target: *const Target) [32]u8 {

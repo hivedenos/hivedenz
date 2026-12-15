@@ -62,6 +62,30 @@ pub fn register(
         .{},
     );
 
+    const arrays = @import("routes/storage/snapraid_arrays.zig");
+    const daemon = @import("routes/storage/snapraid_daemon.zig");
+    const base = "/api/v1/storage/snapraid";
+    const collection = base ++ "/arrays";
+    const item = collection ++ "/:id";
+    try router.tryGet(base ++ "/slots", arrays.slots, .{});
+    try router.tryGet(base ++ "/targets", arrays.targets, .{});
+    try router.tryPost(base ++ "/array-previews", arrays.preview, .{});
+    try router.tryGet(collection, daemon.list, .{});
+    try router.tryPost(collection, arrays.create, .{});
+    try router.tryGet(item, daemon.detail, .{});
+    try router.tryPut(item, arrays.edit, .{});
+    try router.tryPatch(item, arrays.edit, .{});
+    try router.tryDelete(item, arrays.remove, .{});
+    try router.tryGet(item ++ "/config", arrays.config, .{});
+    try router.tryPost(item ++ "/changes", arrays.change, .{});
+    try router.tryGet(base ++ "/changes/:change_id", arrays.status, .{});
+    try router.tryPost(base ++ "/changes/:change_id/confirm", arrays.confirm, .{});
+    try router.tryGet(item ++ "/tasks", daemon.tasks, .{});
+    try router.tryGet(item ++ "/settings", daemon.settings, .{});
+    try router.tryPatch(item ++ "/settings", daemon.patchSettings, .{});
+    try router.tryPost(item ++ "/previews", daemon.preview, .{});
+    try router.tryPost(item ++ "/jobs", daemon.jobs, .{});
+
     try router.tryGet("/api/v1/storage/loops", loops.list, .{});
     try router.tryPost("/api/v1/storage/loops", loops.attach, .{});
     try router.tryDelete("/api/v1/storage/loops/:id", loops.release, .{});

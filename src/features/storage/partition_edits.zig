@@ -68,8 +68,12 @@ pub const State = struct {
         self.allocator.free(self.protected_paths[0]);
     }
 
-    fn policy(self: *const State) block.Policy {
-        return .{ .disk_ids = self.disk_ids, .protected_paths = &self.protected_paths };
+    fn policy(self: *const State, reservations: block.Reservations) block.Policy {
+        return .{
+            .disk_ids = self.disk_ids,
+            .protected_paths = &self.protected_paths,
+            .reservations = reservations,
+        };
     }
 
     fn now(self: *const State) i96 {
@@ -93,9 +97,10 @@ pub const State = struct {
         scratch: std.mem.Allocator,
         disk_name: []const u8,
         request: Request,
+        reservations: block.Reservations,
     ) !Preview {
         const slot = try self.slotForPreview(self.now());
-        const targets = try block.editTargets(self.io, self.allocator, self.policy(), disk_name);
+        const targets = try block.editTargets(self.io, self.allocator, self.policy(reservations), disk_name);
         errdefer self.allocator.free(targets);
         const disk = &targets[0];
         var delete_name: ?[64:0]u8 = null;
@@ -114,7 +119,7 @@ pub const State = struct {
                 return error.PartitionNotFound;
             },
         };
-        const claim = try block.claimEdit(self.io, scratch, targets, self.policy());
+        const claim = try block.claimEdit(self.io, scratch, targets, self.policy(reservations));
         defer claim.deinit();
         try rejectPersistent(targets);
         var prepared = try table.prepare(claim.fd, disk.size_bytes, disk.sector_bytes, action);
@@ -159,11 +164,13 @@ pub const State = struct {
         scratch: std.mem.Allocator,
         token: Id,
         delete_name: ?[]const u8,
+        reservations: block.Reservations,
     ) !Details {
         const selection = try self.take(token, delete_name, self.now());
         defer self.allocator.free(selection.targets);
         const disk = &selection.targets[0];
-        const claim = try block.claimEdit(self.io, scratch, selection.targets, self.policy());
+        if (reservations.protects(disk)) return error.ProtectedTarget;
+        const claim = try block.claimEdit(self.io, scratch, selection.targets, self.policy(reservations));
         defer claim.deinit();
         try rejectPersistent(selection.targets);
         // A table change after preview must be treated as a stale confirmation, including
@@ -205,6 +212,31 @@ fn rejectPersistent(targets: []const block.Target) !void {
         const path = try std.fmt.bufPrint(&buffer, "/dev/{s}", .{std.mem.sliceTo(&target.name, 0)});
         if (try fstab.system.hasManagedSource(path)) return error.PartitionPersistentMount;
     }
+}
+
+test "snapraid ambiguity invalidates an already confirmed partition edit before claim" {
+    const allocator = std.testing.allocator;
+    var state: State = .{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .disk_ids = &.{},
+        .protected_paths = undefined,
+    };
+    const token: Id = @splat('1');
+    const targets = try allocator.alloc(block.Target, 1);
+    targets[0] = .{};
+    state.pending[0] = .{
+        .token = token,
+        .deadline_ns = state.now() + expiry_ns,
+        .targets = targets,
+        .action = .{ .create = .{ .start_bytes = 1024, .size_bytes = 1024 } },
+        .expected = std.mem.zeroes(table.Preview),
+        .delete_name = null,
+    };
+    try std.testing.expectError(error.ProtectedTarget, state.apply(allocator, token, null, .{
+        .unresolved = true,
+    }));
+    try std.testing.expectError(error.PartitionConfirmationInvalid, state.apply(allocator, token, null, .{}));
 }
 
 test "partition confirmations are single-use, operation-bound and expire" {

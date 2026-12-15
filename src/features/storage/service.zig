@@ -9,6 +9,9 @@ const btrfs = @import("../../platform/linux/storage/btrfs.zig");
 const drives = @import("../../platform/linux/storage/drives.zig");
 const format_jobs = @import("format_jobs.zig");
 const partition_edits = @import("partition_edits.zig");
+const snapraid = @import("snapraid_types.zig");
+const Guard = @import("snapraid_guard.zig").Guard;
+const block = @import("../../platform/linux/storage/block_targets.zig");
 const mergerfs = @import("../../platform/linux/storage/mergerfs.zig");
 const mergerfs_host = @import("../../platform/linux/storage/mergerfs_host.zig");
 const mount_inventory = @import("../../platform/linux/storage/mounts.zig");
@@ -199,11 +202,11 @@ const LoopRecord = struct {
 const OwnedMount = struct {
     mount_id: ?u64 = null,
     loop_id: ?LoopId = null,
-    btrfs_source: ?linux.fd_t = null,
+    pinned_source: ?linux.fd_t = null,
     pool: ?*Pool = null,
 
     fn closeSource(self: OwnedMount, allocator: std.mem.Allocator) void {
-        if (self.btrfs_source) |fd| _ = linux.close(fd);
+        if (self.pinned_source) |fd| _ = linux.close(fd);
         if (self.pool) |pool| pool.deinit(allocator);
     }
 };
@@ -287,6 +290,9 @@ pub const Service = struct {
     allowed_filesystems: []const []const u8,
     mergerfs_executable: ?[:0]const u8,
     mergerfs_branches: []const config_types.MergerfsBranch,
+    snapraid_slots: []const snapraid.Slot,
+    snapraid_targets: []const snapraid.Target,
+    snapraid_root: [:0]const u8,
     mutex: std.Io.Mutex = .init,
     owned: std.StringHashMapUnmanaged(OwnedMount) = .empty,
     loop_root: ?linux.fd_t,
@@ -324,6 +330,9 @@ pub const Service = struct {
             .allowed_filesystems = config.allowed_filesystems,
             .mergerfs_executable = config.mergerfs_executable,
             .mergerfs_branches = config.mergerfs_branches,
+            .snapraid_slots = config.snapraid_slots,
+            .snapraid_targets = config.snapraid_targets,
+            .snapraid_root = config.snapraid_root,
         };
     }
     pub fn deinit(self: *Service) void {
@@ -348,6 +357,10 @@ pub const Service = struct {
         self.allocator.free(self.root);
     }
 
+    fn guard(self: *const Service) Guard {
+        return .{ .slots = self.snapraid_slots, .targets = self.snapraid_targets, .root = self.snapraid_root };
+    }
+
     pub fn startFormatting(self: *Service, config: Config, config_path: []const u8) !void {
         if (!config.enable_ext4_format) return;
         self.formatter = try format_jobs.State.start(
@@ -356,6 +369,7 @@ pub const Service = struct {
             config.format_disk_ids,
             config_path,
             .{ config.token_file, config.state_root, self.root },
+            self.guard(),
         );
     }
 
@@ -376,11 +390,13 @@ pub const Service = struct {
         disk_name: []const u8,
         request: partition_edits.Request,
     ) !partition_edits.Preview {
+        const reservations = self.guard().reservations();
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const editor = if (self.partition_editor) |*state| state else return error.PartitionEditsDisabled;
         try self.checkPartitionEditAvailability();
-        return editor.preview(scratch, disk_name, request) catch |err| return partitionError(err);
+        return editor.preview(scratch, disk_name, request, reservations) catch |err|
+            return partitionError(err);
     }
 
     pub fn applyPartitionEdit(
@@ -389,11 +405,13 @@ pub const Service = struct {
         token: types.FormatId,
         delete_name: ?[]const u8,
     ) !partition_edits.Details {
+        const reservations = self.guard().reservations();
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const editor = if (self.partition_editor) |*state| state else return error.PartitionEditsDisabled;
         try self.checkPartitionEditAvailability();
-        return editor.apply(scratch, token, delete_name) catch |err| return partitionError(err);
+        return editor.apply(scratch, token, delete_name, reservations) catch |err|
+            return partitionError(err);
     }
 
     fn checkPartitionEditAvailability(self: *Service) !void {
@@ -404,9 +422,10 @@ pub const Service = struct {
 
     pub fn queueFormat(self: *Service, token: types.FormatId) !types.FormatId {
         const formatter = self.formatter orelse return error.FormatDisabled;
+        const reservations = self.guard().reservations();
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        return formatter.enqueue(token);
+        return formatter.enqueue(token, reservations);
     }
 
     pub fn attachLoop(self: *Service, filename: []const u8, read_only: bool) !LoopView {
@@ -459,6 +478,18 @@ pub const Service = struct {
         if (text.len != @sizeOf(LoopId)) return error.FileNotFound;
         if (self.loop_root == null) return error.LoopDisabled;
         const id: LoopId = text[0..@sizeOf(LoopId)].*;
+        if (self.guard().reservations().unresolved) return error.SnapraidProtected;
+        if (self.snapraid_targets.len != 0) {
+            // Loop IDs are never reassigned. Look up the same ID again at release.
+            const index = blk: {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                const record = self.loops.get(id) orelse return error.FileNotFound;
+                break :blk record.attachment.index;
+            };
+            var buffer: [loop.name_max]u8 = undefined;
+            try self.guard().checkLoop(self.io, loop.name(index, &buffer));
+        }
 
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -532,13 +563,6 @@ pub const Service = struct {
         if (!self.allowsFilesystem(options.fs_type) or
             std.mem.eql(u8, options.fs_type, "mergerfs")) return error.UnsupportedFilesystem;
 
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-
-        if (self.owned.contains(options.name)) {
-            return error.Conflict;
-        }
-
         const source = try allocator.printSentinel(
             "/dev/{s}",
             .{options.device_name},
@@ -555,16 +579,38 @@ pub const Service = struct {
             0,
         );
 
+        const expected = try self.guard().expectedMount(target);
+        if (expected) |member| {
+            if (options.subvolume_id != null or
+                (member.retired_disk_id != null and (!std.mem.eql(u8, options.fs_type, "ext4") or options.read_only)))
+                return error.SnapraidProtected;
+        }
+        // Pin before probing the filesystem outside the storage mutex. The held
+        // descriptor is compared with the selected device again under the lock.
+        var pinned_source: ?linux.fd_t = null;
+        defer if (pinned_source) |fd| {
+            _ = linux.close(fd);
+        };
+        if (self.snapraid_targets.len != 0) {
+            const node = try mounts.inspect(source);
+            if (node.mode & linux.S.IFMT != linux.S.IFBLK) return error.NotBlockDevice;
+            const major = node.rdev_major;
+            const minor = node.rdev_minor;
+            const parent = block.deviceName(self.io, major, minor, true) catch
+                return error.SnapraidProtected;
+            const fd = try block.openMember(source["/dev/".len..], major, minor);
+            pinned_source = fd;
+            try self.guard().verifyMount(self.io, expected, std.mem.sliceTo(&parent, 0), fd, major, minor);
+        }
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.owned.contains(options.name)) return error.Conflict;
         var parent_buffer: [linux.PATH_MAX]u8 = undefined;
         const selected = try self.validateDevice(options, source, &parent_buffer);
         if (self.formatter) |formatter| {
             if (formatter.overlapsMount(options.device_name, selected.parent_name)) return error.FormatTargetBusy;
         }
         const loop_id = try self.loopForDevice(selected.parent_name orelse options.device_name);
-        var btrfs_source: ?linux.fd_t = null;
-        defer if (btrfs_source) |fd| {
-            _ = linux.close(fd);
-        };
         var pinned_path: [64]u8 = undefined;
         var uuid: [36]u8 = undefined;
         var btrfs_use: BtrfsUse = .{
@@ -574,25 +620,19 @@ pub const Service = struct {
             .children_of = if (selected.parent == null) options.device_name else null,
         };
         if (try btrfs_use.contains()) return error.Conflict;
-        const mount_source = if (is_btrfs) src: {
-            const result = linux.openat(linux.AT.FDCWD, source, .{
-                .CLOEXEC = true,
-                .NONBLOCK = true,
-                .NOFOLLOW = true,
-            }, 0);
-            switch (linux.errno(result)) {
-                .SUCCESS => {},
-                .NOENT, .NXIO, .NODEV => return error.DeviceNotFound,
-                .ACCES, .PERM => return error.AccessDenied,
-                .LOOP => return error.NotBlockDevice,
-                else => return error.IoFailure,
-            }
-            const fd: linux.fd_t = @intCast(result);
-            btrfs_source = fd;
+        const mount_source = if (is_btrfs or pinned_source != null) src: {
+            const fd = pinned_source orelse try block.openMember(
+                source["/dev/".len..],
+                selected.device.major,
+                selected.device.minor,
+            );
+            pinned_source = fd;
             if (!std.meta.eql(selected.device, try blockIdentity(fd))) return error.Conflict;
-            uuid = try btrfs.standaloneUuid(fd);
-            btrfs_use.uuid = &uuid;
-            if (try btrfs_use.contains()) return error.Conflict;
+            if (is_btrfs) {
+                uuid = try btrfs.standaloneUuid(fd);
+                btrfs_use.uuid = &uuid;
+                if (try btrfs_use.contains()) return error.Conflict;
+            }
             // Keep the source name resolvable for the lifetime of this owned mount.
             break :src try std.fmt.bufPrintSentinel(
                 &pinned_path,
@@ -626,7 +666,7 @@ pub const Service = struct {
         errdefer if (!registered) self.allocator.free(key);
 
         try self.owned.ensureUnusedCapacity(self.allocator, 1);
-        const created_directory = try self.prepareMountTarget(target, already_persistent);
+        const created_directory = try self.prepareMountTarget(target, already_persistent or expected != null);
 
         mounts.mount(
             mount_source,
@@ -643,8 +683,8 @@ pub const Service = struct {
 
             return err;
         };
-        self.owned.putAssumeCapacity(key, .{ .loop_id = loop_id, .btrfs_source = btrfs_source });
-        btrfs_source = null;
+        self.owned.putAssumeCapacity(key, .{ .loop_id = loop_id, .pinned_source = pinned_source });
+        pinned_source = null;
         registered = true;
 
         const stat = try mounts.inspect(target);
@@ -738,6 +778,7 @@ pub const Service = struct {
                 else => return error.InvalidMount,
             };
             errdefer pin.close();
+            try self.guard().checkBranch(config.path, pin.stat);
             for (resolved.items()) |prior| {
                 if (mergerfs_host.sameInode(pin.stat, prior.pin.stat) or
                     types.pathWithin(prior.path, config.path) or
@@ -815,6 +856,7 @@ pub const Service = struct {
         defer root.close();
         if (root.stat.mode & 0o022 != 0) return error.InvalidMount;
         const target = try allocator.printSentinel("{s}/{s}", .{ self.root, options.name }, 0);
+        try self.guard().checkPath(target);
         const existing = try fstab.system.find(options.name, target);
         const persistent = options.persistent or existing != null;
         var boot_mounts: BootMounts = .{};
@@ -1018,6 +1060,7 @@ pub const Service = struct {
             .create_policy => |policy| if (!mergerfs.validPolicy(policy)) return error.InvalidRequest,
         }
         const target = try allocator.printSentinel("{s}/{s}", .{ self.root, name }, 0);
+        try self.guard().checkPath(target);
         const claim: struct { ?*Pool, u64 } = claimed: {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
@@ -1155,6 +1198,7 @@ pub const Service = struct {
     ) !void {
         try types.validateName(name);
         const target = try scratch.printSentinel("{s}/{s}", .{ self.root, name }, 0);
+        try self.guard().checkPath(target);
         self.mutex.lockUncancelable(self.io);
         if (self.owned.get(name)) |record| {
             if (record.pool) |pool| {

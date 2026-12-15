@@ -21,6 +21,7 @@ pub fn main(init: std.process.Init) !void {
 
         var app = try @import("app.zig").App.init(init.gpa, init.io, config.value);
         defer app.deinit();
+        try @import("features/storage/snapraid.zig").startup(init.gpa, init.io, config.value);
         try app.storage.startFormatting(config.value, config_path);
         try app.storage.startPartitionEdits(config.value, config_path);
 
@@ -65,6 +66,16 @@ pub fn main(init: std.process.Init) !void {
 }
 
 test {
+    _ = @import("features/storage/snapraid.zig");
+    _ = @import("features/storage/snapraid_migrations.zig");
+    _ = @import("features/storage/snapraid_changes.zig");
+    _ = @import("features/storage/snapraid_activation.zig");
+    _ = @import("features/storage/snapraid_types.zig");
+    _ = @import("features/storage/snapraid_inventory.zig");
+    _ = @import("features/storage/snapraid_client.zig");
+    _ = @import("features/storage/snapraid_config.zig");
+    _ = @import("platform/linux/storage/snapraid.zig");
+    _ = @import("api/routes/storage/snapraid_daemon.zig");
     _ = filesystems;
     _ = drives;
     _ = storage;

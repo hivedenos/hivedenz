@@ -16,6 +16,26 @@ pub fn send(
 
 pub fn from(res: *httpz.Response, err: anyerror) void {
     switch (err) {
+        error.SnapraidAuth => send(res, 502, "snapraid_auth", "SnapRAID Daemon rejected the configured credentials."),
+        error.SnapraidIncompatible => send(res, 502, "snapraid_incompatible", "Unexpected SnapRAID Daemon protocol or configuration binding."),
+        error.SnapraidTimeout => send(res, 504, "snapraid_timeout", "SnapRAID Daemon did not respond in time."),
+        error.SnapraidUnreachable => send(res, 503, "snapraid_unreachable", "SnapRAID Daemon is unavailable."),
+        error.SnapraidConflict => send(res, 409, "snapraid_conflict", "Check the array revision, ownership and current operation."),
+        error.SnapraidUuidChange => send(res, 422, "snapraid_uuid_change_unsupported", "SnapRAID Daemon 2.2 blocks tasks when a member UUID differs from stored content. Configuration unchanged."),
+        error.SnapraidOutcomeUnknown => send(res, 502, "snapraid_outcome_unknown", "Check daemon tasks, settings and configuration before retrying."),
+        error.SnapraidNotFound => send(res, 404, "snapraid_not_found", "SnapRAID resource not found."),
+        error.SnapraidForbidden => send(res, 403, "snapraid_forbidden", "Operation disabled for this instance."),
+        error.SnapraidUnsupported, error.UnsupportedSnapraidConfig => send(res, 422, "snapraid_unsupported", "The requested operation or configuration cannot be applied safely."),
+        error.InvalidSnapraidConfig => send(res, 422, "snapraid_invalid_config", "Check array members, rules, options and approved target paths."),
+        error.SnapraidConfirmationInvalid => send(res, 409, "snapraid_confirmation_invalid", "Preview again. Confirmation expired, changed or already used."),
+        error.SnapraidBusy => send(res, 503, "snapraid_busy", "SnapRAID has pending work or reached capacity."),
+        error.SnapraidProtected => send(res, 409, "snapraid_protected", "A SnapRAID reservation protects this storage."),
+        error.SnapraidTargetMismatch => send(res, 409, "snapraid_target_mismatch", "Verify backing mount, filesystem identity, capacity and destination contents."),
+        error.SnapraidServiceFailure => send(res, 503, "snapraid_service_failure", "Cannot verify the approved SnapRAID service state."),
+        error.SnapraidIoFailure => send(res, 500, "snapraid_io_failure", "Cannot access SnapRAID configuration or journal."),
+        error.SnapraidDurabilityUnknown => send(res, 500, "snapraid_durability_unknown", "Inspect configuration and journal before continuing."),
+        error.SnapraidPrecondition => send(res, 412, "snapraid_revision_changed", "Check If-Match or If-None-Match against the preview."),
+        error.SnapraidReconcile => send(res, 409, "snapraid_reconciliation_required", "Maintenance held. Inspect the change, daemon tasks and on-disk configuration."),
         error.MountedButPersistenceFailed => send(
             res,
             500,

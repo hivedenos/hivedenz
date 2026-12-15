@@ -2,16 +2,21 @@ const std = @import("std");
 const httpz = @import("httpz");
 const App = @import("../../../app.zig").App;
 const mounts = @import("../../../platform/linux/storage/mounts.zig");
+const snapraid = @import("snapraid_info.zig");
 
 pub fn handle(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const query = req.query() catch |err| switch (err) {
         error.InvalidEscapeSequence => return error.InvalidRequest,
         else => return err,
     };
+    const xfs = try snapraid.flag(query.get("include_xfs_geometry"));
+    const btrfs = try snapraid.flag(query.get("include_btrfs_info"));
+    const mergerfs = try snapraid.flag(query.get("include_mergerfs_info"));
+    const info = try snapraid.snapshot(app, req);
     var listing = try mounts.list(res.arena, app.io, .{
-        .include_xfs_geometry = try parseFlag(query.get("include_xfs_geometry")),
-        .include_btrfs_info = try parseFlag(query.get("include_btrfs_info")),
-        .include_mergerfs_info = try parseFlag(query.get("include_mergerfs_info")),
+        .include_xfs_geometry = xfs,
+        .include_btrfs_info = btrfs,
+        .include_mergerfs_info = mergerfs or (info != null and app.storage.snapraid_targets.len != 0),
     });
     defer listing.deinit(res.arena);
 
@@ -60,12 +65,15 @@ pub fn handle(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
             try json.objectField("btrfs_info_error");
             try json.write(if (result == .failed) @as(?[]const u8, @errorName(result.failed)) else null);
         }
-        if (item.mergerfs_info) |result| {
-            try json.objectField("mergerfs_info");
-            try json.write(if (result == .available) result.available else null);
-            try json.objectField("mergerfs_info_error");
-            try json.write(if (result == .failed) @as(?[]const u8, @errorName(result.failed)) else null);
+        if (mergerfs) {
+            if (item.mergerfs_info) |result| {
+                try json.objectField("mergerfs_info");
+                try json.write(if (result == .available) result.available else null);
+                try json.objectField("mergerfs_info_error");
+                try json.write(if (result == .failed) @as(?[]const u8, @errorName(result.failed)) else null);
+            }
         }
+        if (info) |*snapshot| try snapshot.write(&json, .{ .mount = &item });
         try json.endObject();
     }
 
@@ -74,9 +82,3 @@ pub fn handle(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     res.content_type = .JSON;
 }
 
-fn parseFlag(value: ?[]const u8) !bool {
-    const flag = value orelse return false;
-    if (std.mem.eql(u8, flag, "true")) return true;
-    if (std.mem.eql(u8, flag, "false")) return false;
-    return error.InvalidRequest;
-}

@@ -1,5 +1,6 @@
 const std = @import("std");
 const types = @import("features/storage/types.zig");
+const snapraid = @import("features/storage/snapraid_types.zig");
 
 pub const MergerfsBranch = struct {
     id: []const u8,
@@ -10,6 +11,9 @@ pub const MergerfsBranch = struct {
 
 pub const Config = struct {
     port: u16 = 5882,
+    snapraid_slots: []const snapraid.Slot = &.{},
+    snapraid_targets: []const snapraid.Target = &.{},
+    snapraid_root: [:0]const u8 = "/var/lib/hivedenz/snapraid",
     token_file: [:0]const u8,
     mount_root: [:0]const u8 = "/mnt/hivedenz",
     state_root: [:0]const u8 = "/run/hivedenz",
@@ -47,6 +51,11 @@ pub fn load(
     errdefer parsed.deinit();
 
     const config = parsed.value;
+    try snapraid.validate(config.snapraid_root, config.snapraid_slots, config.snapraid_targets);
+    for (config.snapraid_slots) |slot| {
+        if (std.mem.eql(u8, slot.config_path, path) or std.mem.eql(u8, slot.config_path, config.token_file))
+            return error.InvalidConfiguration;
+    }
     if (config.port == 0 or !std.fs.path.isAbsolute(config.token_file) or
         !std.fs.path.isAbsolute(config.mount_root) or std.mem.eql(u8, config.mount_root, "/") or
         std.mem.indexOfScalar(u8, config.token_file, 0) != null or
