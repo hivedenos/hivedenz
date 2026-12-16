@@ -1,10 +1,10 @@
 const std = @import("std");
-const t = @import("snapraid_types.zig");
-const sr = @import("snapraid.zig");
-const engine = @import("snapraid_config.zig");
-const migration = @import("snapraid_migrations.zig");
-const client = @import("snapraid_client.zig");
-const host = @import("../../platform/linux/storage/snapraid.zig");
+const t = @import("types.zig");
+const sr = @import("state.zig");
+const engine = @import("config.zig");
+const migration = @import("migrations.zig");
+const client = @import("client.zig");
+const host = @import("../../../platform/linux/storage/snapraid.zig");
 const Text = []const u8;
 const Value = std.json.Value;
 const eq = sr.equal;

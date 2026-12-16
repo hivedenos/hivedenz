@@ -1,6 +1,6 @@
 const std = @import("std");
 const types = @import("features/storage/types.zig");
-const snapraid = @import("features/storage/snapraid_types.zig");
+const snapraid = @import("features/storage/snapraid/types.zig");
 
 pub const MergerfsBranch = struct {
     id: []const u8,

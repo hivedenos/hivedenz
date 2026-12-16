@@ -1,10 +1,10 @@
 const std = @import("std");
 const httpz = @import("httpz");
 const App = @import("../../../app.zig").App;
-const t = @import("../../../features/storage/snapraid_types.zig");
-const sr = @import("../../../features/storage/snapraid.zig");
-const changes = @import("../../../features/storage/snapraid_changes.zig");
-const engine = @import("../../../features/storage/snapraid_config.zig");
+const t = @import("../../../features/storage/snapraid/types.zig");
+const sr = @import("../../../features/storage/snapraid/state.zig");
+const changes = @import("../../../features/storage/snapraid/changes.zig");
+const engine = @import("../../../features/storage/snapraid/config.zig");
 const host = @import("../../../platform/linux/storage/snapraid.zig");
 const format = @import("format_http.zig");
 const Text = []const u8;

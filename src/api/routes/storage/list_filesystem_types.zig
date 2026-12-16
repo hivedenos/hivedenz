@@ -1,5 +1,5 @@
 const std = @import("std");
-const client = @import("../../../features/storage/snapraid_client.zig");
+const client = @import("../../../features/storage/snapraid/client.zig");
 const httpz = @import("httpz");
 const App = @import("../../../app.zig").App;
 const filesystems = @import("../../../platform/linux/storage/filesystem.zig");

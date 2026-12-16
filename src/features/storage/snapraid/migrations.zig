@@ -1,8 +1,8 @@
 const std = @import("std");
-const t = @import("snapraid_types.zig");
-const sr = @import("snapraid.zig");
-const engine = @import("snapraid_config.zig");
-const host = @import("../../platform/linux/storage/snapraid.zig");
+const t = @import("types.zig");
+const sr = @import("state.zig");
+const engine = @import("config.zig");
+const host = @import("../../../platform/linux/storage/snapraid.zig");
 const A = std.mem.Allocator;
 const Text = []const u8;
 const Definition = engine.Definition;

@@ -2,7 +2,7 @@
 const std = @import("std");
 const c = @import("linux_libc");
 const linux = std.os.linux;
-const t = @import("snapraid_types.zig");
+const t = @import("types.zig");
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 

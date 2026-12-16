@@ -1,15 +1,15 @@
 //! A request-scoped snapshot. Configured roles survive outages; only an observed
 //! split on the verified local filesystem can contribute daemon health.
 const std = @import("std");
-const t = @import("snapraid_types.zig");
-const engine = @import("snapraid_config.zig");
-const client = @import("snapraid_client.zig");
-const host = @import("../../platform/linux/storage/snapraid.zig");
-const block = @import("../../platform/linux/storage/block_targets.zig");
-const mounts = @import("../../platform/linux/storage/mounts.zig");
-const inspect = @import("../../platform/linux/mounts.zig").inspect;
-const within = @import("types.zig").pathWithin;
-const validateBranch = @import("types.zig").validateMergerfsPath;
+const t = @import("types.zig");
+const engine = @import("config.zig");
+const client = @import("client.zig");
+const host = @import("../../../platform/linux/storage/snapraid.zig");
+const block = @import("../../../platform/linux/storage/block_targets.zig");
+const mounts = @import("../../../platform/linux/storage/mounts.zig");
+const inspect = @import("../../../platform/linux/mounts.zig").inspect;
+const within = @import("../types.zig").pathWithin;
+const validateBranch = @import("../types.zig").validateMergerfsPath;
 const Allocator = std.mem.Allocator;
 const Text = []const u8;
 const Value = std.json.Value;

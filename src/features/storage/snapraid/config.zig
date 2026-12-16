@@ -1,6 +1,6 @@
 const std = @import("std");
-const t = @import("snapraid_types.zig");
-const types = @import("types.zig");
+const t = @import("types.zig");
+const types = @import("../types.zig");
 
 const Allocator = std.mem.Allocator;
 const Text = []const u8;

@@ -1,7 +1,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const blocks = @import("block_targets.zig");
-const t = @import("../../../features/storage/snapraid_types.zig");
+const t = @import("../../../features/storage/snapraid/types.zig");
 
 // The journal can contain multiple revisions. Always bound reads before allocating.
 const max_bytes = 8 * 1024 * 1024;

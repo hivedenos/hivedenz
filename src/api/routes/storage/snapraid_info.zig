@@ -1,7 +1,7 @@
 const std = @import("std");
 const httpz = @import("httpz");
 const App = @import("../../../app.zig").App;
-const inventory = @import("../../../features/storage/snapraid_inventory.zig");
+const inventory = @import("../../../features/storage/snapraid/inventory.zig");
 
 pub fn flag(value: ?[]const u8) !bool {
     const text = value orelse return false;

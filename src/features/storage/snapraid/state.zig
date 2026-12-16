@@ -1,8 +1,8 @@
 const std = @import("std");
-const t = @import("snapraid_types.zig");
-const engine = @import("snapraid_config.zig");
-const platform = @import("../../platform/linux/storage/snapraid.zig");
-const block = @import("../../platform/linux/storage/block_targets.zig");
+const t = @import("types.zig");
+const engine = @import("config.zig");
+const platform = @import("../../../platform/linux/storage/snapraid.zig");
+const block = @import("../../../platform/linux/storage/block_targets.zig");
 const A = std.mem.Allocator;
 const Text = []const u8;
 
@@ -95,7 +95,7 @@ pub const Journal = struct {
     }
 };
 
-pub fn startup(gpa: A, io: std.Io, config: @import("../../config.zig").Config) !void {
+pub fn startup(gpa: A, io: std.Io, config: @import("../../../config.zig").Config) !void {
     _ = io;
     for (config.snapraid_slots) |slot| {
         if (!slot.allow_management and !slot.allow_recovery and !slot.allow_jobs and !slot.allow_settings) continue;
@@ -182,7 +182,7 @@ pub fn ensureReady(a: A, io: std.Io, root: [:0]const u8, slot: t.Slot, targets: 
                 try block.verifyRecoveryIdentity(io, member, true);
         }
         try verify(def, targets, false);
-        const connection = @import("snapraid_activation.zig").Connection{ .a = a, .io = io, .slot = slot, .targets = targets };
+        const connection = @import("activation.zig").Connection{ .a = a, .io = io, .slot = slot, .targets = targets };
         try connection.verifyObserved(def, disks);
     }
     return bytes;
@@ -222,7 +222,7 @@ test "snapraid restart keeps interrupted writes blocked and preserves the origin
     const base = try tmp.dir.realPathFileAlloc(io, ".", a);
     const root = try a.printSentinel("{s}/journal", .{base}, 0);
     const slot = t.Slot{ .id = "media", .origin = "http://127.0.0.1:7627", .config_path = try a.printSentinel("{s}/media.conf", .{base}, 0), .allow_jobs = true };
-    const config = @import("../../config.zig").Config{ .token_file = "/etc/token", .snapraid_root = root, .snapraid_slots = &.{slot} };
+    const config = @import("../../../config.zig").Config{ .token_file = "/etc/token", .snapraid_root = root, .snapraid_slots = &.{slot} };
     try startup(a, io, config);
     var first = try Journal.load(a, root, slot);
     var stale = first;

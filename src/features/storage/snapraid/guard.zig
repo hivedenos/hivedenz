@@ -1,10 +1,10 @@
 const std = @import("std");
-const t = @import("snapraid_types.zig");
-const engine = @import("snapraid_config.zig");
-const host = @import("../../platform/linux/storage/snapraid.zig");
-const block = @import("../../platform/linux/storage/block_targets.zig");
-const mounts = @import("../../platform/linux/mounts.zig");
-const within = @import("types.zig").pathWithin;
+const t = @import("types.zig");
+const engine = @import("config.zig");
+const host = @import("../../../platform/linux/storage/snapraid.zig");
+const block = @import("../../../platform/linux/storage/block_targets.zig");
+const mounts = @import("../../../platform/linux/mounts.zig");
+const within = @import("../types.zig").pathWithin;
 const linux = std.os.linux;
 
 /// The administrator's immutable target list is the union of current, proposed,
