@@ -1,0 +1,13 @@
+pkgname=hivedenz
+pkgver=$HIVEDENZ_VERSION
+pkgrel=1
+pkgdesc='Linux storage manager with an embedded web interface'
+arch=('x86_64' 'aarch64')
+license=('LicenseRef-NotProvided')
+depends=('glibc' 'btrfs-progs' 'curl' 'e2fsprogs' 'systemd-libs' 'util-linux-libs')
+optdepends=('mergerfs: mergerfs pool management')
+options=('!strip' '!debug')
+
+package() {
+    install -Dm755 "$startdir/zig-out/bin/hivedenz" "$pkgdir/usr/bin/hivedenz"
+}

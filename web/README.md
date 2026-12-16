@@ -28,6 +28,46 @@ Open `/` on the same origin as the daemon. The Zig build embeds the prebuilt `we
 
 Client-side routes use the URL fragment (`/#/drives`, for example), so they can be opened directly without making `/api` or missing assets fall back to HTML.
 
+## Install or run a CI build
+
+Download native packages from **Releases**, or download and extract an artifact from the **Build packages and Docker image** GitHub Actions run. Packages and Docker images are built for amd64 and arm64 and include the embedded frontend. Native packages install `/usr/bin/hivedenz`; they do not enable a service or create credentials.
+
+To cut a release, push a `vMAJOR.MINOR.PATCH` tag that matches the version in `build.zig.zon` (for example, `v0.0.2` for `0.0.2`). Once all six packages build, the workflow creates the GitHub release with generated notes and attaches packages for both architectures. The Docker archives remain Actions artifacts.
+
+| Target | Install |
+| --- | --- |
+| Arch Linux (x86-64) or Arch Linux ARM (AArch64) | `sudo pacman -U ./hivedenz-*.pkg.tar.*` |
+| Debian 13 (Trixie) | `sudo apt install ./hivedenz_*.deb` |
+| Fedora 44 | `sudo dnf install ./hivedenz-*.rpm` |
+| Docker on Linux | `docker load -i hivedenz-linux-amd64.tar.gz` or `docker load -i hivedenz-linux-arm64.tar.gz` |
+
+Download only the native package matching your distribution and architecture. Debian uses `amd64` and `arm64` in filenames; Arch and Fedora use `x86_64` and `aarch64`.
+
+Download `SHA256SUMS` and `SHA256SUMS.sigstore.json` from the same release as the package. With [Cosign](https://docs.sigstore.dev/cosign/system_config/installation/) installed, verify the signature first, then the package checksum. Replace `OWNER/REPOSITORY` with the exact GitHub repository path and `v0.0.2` with the release tag you downloaded:
+
+```sh
+cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity 'https://github.com/OWNER/REPOSITORY/.github/workflows/build.yml@refs/tags/v0.0.2' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS \
+  && sha256sum --check --ignore-missing SHA256SUMS
+```
+
+GitHub Actions supplies an OIDC identity to Sigstore, which issues a short-lived certificate for Cosign's temporary signing key. The bundle proves that the release workflow signed the checksum file; the checksums then verify the package bytes. No long-lived signing key is stored in GitHub. Sigstore's public transparency logs record the signing identity and metadata, not the package contents. This is separate from native package-manager signing and does not sign the GHCR images.
+
+The workflow publishes both tested image architectures under the same tags at `ghcr.io/OWNER/REPOSITORY`, so Docker selects the right architecture when pulling. Default-branch pushes set `latest` and the full commit SHA. A successful GitHub release also publishes the matching image tag (for example, `v0.0.2`) without changing `latest`. Replace `OWNER/REPOSITORY` with the lowercase GitHub repository path. New GHCR packages are private by default; authenticate to pull a private image or change its visibility in GitHub Packages if anonymous pulls are intended.
+
+For a native install, run `hivedenz serve /path/to/config.json` with an existing config and token file. For Docker, mount a directory containing `config.json` and the token, and set `token_file` to its absolute path inside the mount (for example, `/etc/hivedenz/token`):
+
+```sh
+docker run --rm --network host \
+  --mount "type=bind,src=/absolute/path/to/config-dir,dst=/etc/hivedenz,readonly" \
+  hivedenz:ci-amd64
+```
+
+Use `hivedenz:ci-arm64` if you loaded the arm64 archive, or substitute the GHCR image reference.
+
+Open `http://localhost:5882/` unless the config changes the port. The daemon binds to loopback, so the Docker example uses Linux host networking rather than port publishing. The container does not automatically get access to host devices, mounts, or systemd. Use a native install for host storage administration.
+
 ## Implemented surfaces
 
 | Area | Behavior |

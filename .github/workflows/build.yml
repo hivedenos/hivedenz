@@ -1,0 +1,183 @@
+name: Build packages and Docker image
+
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  packages:
+    name: ${{ matrix.name }} package (${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        distro: [arch, debian, fedora]
+        include:
+          - distro: arch
+            name: Arch Linux
+            files: '*.pkg.tar.*'
+          - distro: debian
+            name: Debian
+            files: '*.deb'
+          - distro: fedora
+            name: Fedora
+            files: '*.rpm'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build native package
+        env:
+          DISTRO: ${{ matrix.distro }}
+          ARCH: ${{ matrix.arch }}
+        run: docker buildx build --platform "linux/$ARCH" --target "$DISTRO-package" --output type=local,dest=out .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: hivedenz-package-${{ matrix.distro }}-${{ matrix.arch }}
+          path: out/${{ matrix.files }}
+          if-no-files-found: error
+          compression-level: 0
+
+  docker:
+    name: Docker image (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build and smoke-test image
+        run: |
+          docker buildx build --platform "linux/$ARCH" --load -t "hivedenz:ci-$ARCH" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" .
+          config=$(mktemp -d)
+          printf '%s\n' 'ci-smoke-token' > "$config/token"
+          printf '%s\n' '{"port":35882,"token_file":"/etc/hivedenz/token"}' > "$config/config.json"
+          container=$(docker run --detach --rm --network host \
+            --mount "type=bind,src=$config,dst=/etc/hivedenz,readonly" "hivedenz:ci-$ARCH")
+          trap 'docker stop --time 1 "$container" >/dev/null' EXIT
+          index=$(curl -fsS --retry 5 --retry-connrefused --retry-delay 1 http://127.0.0.1:35882/)
+          asset=$(sed -nE 's|.*src="(/assets/[^"]+\.js)".*|\1|p' <<< "$index")
+          test -n "$asset"
+          curl -fsS "http://127.0.0.1:35882$asset" -o "$config/frontend.js"
+          test -s "$config/frontend.js"
+      - name: Export image
+        run: docker save "hivedenz:ci-$ARCH" | gzip -c > "hivedenz-linux-$ARCH.tar.gz"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: hivedenz-docker-${{ matrix.arch }}
+          path: hivedenz-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    name: Publish to GHCR
+    needs: [docker, release]
+    if: >-
+      !cancelled() && needs.docker.result == 'success' &&
+      (needs.release.result == 'success' ||
+      (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: hivedenz-docker-*
+          path: images
+      - name: Push multi-platform image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tags=("$GITHUB_REF_NAME")
+          else
+            tags=("$GITHUB_SHA" latest)
+          fi
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+          sources=()
+          for arch in amd64 arm64; do
+            archive="images/hivedenz-docker-$arch/hivedenz-linux-$arch.tar.gz"
+            docker load -i "$archive"
+            source="hivedenz:ci-$arch"
+            test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$source")" = "linux/$arch"
+            ref="$image:${tags[0]}-$arch"
+            docker tag "$source" "$ref"
+            docker push "$ref"
+            sources+=("$ref")
+          done
+          manifest_tags=()
+          for tag in "${tags[@]}"; do
+            manifest_tags+=(--tag "$image:$tag")
+          done
+          docker buildx imagetools create "${manifest_tags[@]}" "${sources[@]}"
+
+  release:
+    name: Publish native packages to GitHub Releases
+    needs: packages
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: hivedenz-package-*
+          path: release-assets
+          merge-multiple: true
+      - name: Sign checksums and create the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Release tags must use vMAJOR.MINOR.PATCH." >&2
+            exit 1
+          fi
+          version=${GITHUB_REF_NAME#v}
+          assets=(
+            release-assets/hivedenz-"$version"-*-{x86_64,aarch64}.pkg.tar.*
+            release-assets/hivedenz_"$version"-*_{amd64,arm64}.deb
+            release-assets/hivedenz-"$version"-*.{x86_64,aarch64}.rpm
+          )
+          if (( ${#assets[@]} != 6 )); then
+            echo "Expected one amd64 and one arm64 package per distribution." >&2
+            exit 1
+          fi
+          for asset in "${assets[@]}"; do
+            if [[ ! -s "$asset" ]]; then
+              echo "Missing package for $GITHUB_REF_NAME: $asset. Check the version in build.zig.zon." >&2
+              exit 1
+            fi
+          done
+          sums=release-assets/SHA256SUMS
+          bundle="$sums.sigstore.json"
+          (cd release-assets && sha256sum -- "${assets[@]##*/}" > SHA256SUMS)
+          cosign sign-blob --yes --oidc-provider github-actions --bundle "$bundle" "$sums"
+          cosign verify-blob --bundle "$bundle" \
+            --certificate-identity "$GITHUB_SERVER_URL/$GITHUB_WORKFLOW_REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com "$sums"
+          gh release create --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            "$GITHUB_REF_NAME" "${assets[@]}" "$sums" "$bundle"
