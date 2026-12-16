@@ -3,6 +3,7 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const web = b.option(bool, "web", "Embed the frontend built in web/dist") orelse false;
 
     const httpz = b.dependency("httpz", .{
         .target = target,
@@ -87,6 +88,19 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    const options = b.addOptions();
+    options.addOption(bool, "web", web);
+    exe.root_module.addOptions("build_options", options);
+    if (web) addWebAssets(b, exe.root_module) catch |err| {
+        const message = switch (err) {
+            error.FileNotFound,
+            error.InvalidWebIndex,
+            => "Cannot embed web/dist; run `npm --prefix web run build` first.",
+            else => b.fmt("Cannot embed web/dist: {s}", .{@errorName(err)}),
+        };
+        options.step.dependOn(&b.addFail(message).step);
+    };
+
     exe.root_module.addCSourceFile(.{
         .file = b.path("src/platform/linux/storage/fstab.c"),
         .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
@@ -118,4 +132,77 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
+}
+
+fn addWebAssets(b: *std.Build, root_module: *std.Build.Module) !void {
+    const dist_path = "web/dist";
+    const assets_path = dist_path ++ "/assets";
+    const index_path = dist_path ++ "/index.html";
+    const io = b.graph.io;
+
+    b.dependOnDirectoryContents(b.path(dist_path));
+    const dist = try b.root.openDir(io, dist_path, .{ .follow_symlinks = false });
+    defer dist.close(io);
+    const index = try dist.statFile(io, "index.html", .{ .follow_symlinks = false });
+    if (index.kind != .file) return error.InvalidWebIndex;
+
+    b.dependOnDirectoryContents(b.path(assets_path));
+    const assets = try dist.openDir(io, "assets", .{ .iterate = true, .follow_symlinks = false });
+    defer assets.close(io);
+    var walker = try assets.walk(b.allocator);
+    defer walker.deinit();
+
+    var paths: std.ArrayList([]const u8) = .empty;
+    while (try walker.next(io)) |entry| {
+        switch (entry.kind) {
+            .directory => b.dependOnDirectoryContents(
+                b.path(b.fmt("{s}/{s}", .{ assets_path, entry.path })),
+            ),
+            .file => {
+                const path = try b.allocator.dupe(u8, entry.path);
+                if (std.Io.Dir.path.sep != '/') {
+                    std.mem.replaceScalar(u8, path, std.Io.Dir.path.sep, '/');
+                }
+                for (path) |char| {
+                    if (std.ascii.isAlphanumeric(char)) continue;
+                    switch (char) {
+                        '/', '-', '_', '.', '~' => {},
+                        else => return error.InvalidWebAssetName,
+                    }
+                }
+                try paths.append(b.allocator, path);
+            },
+            else => return error.InvalidWebAssetType,
+        }
+    }
+    std.mem.sort([]const u8, paths.items, {}, struct {
+        fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
+            return std.mem.lessThan(u8, lhs, rhs);
+        }
+    }.lessThan);
+
+    var source: std.Io.Writer.Allocating = .init(b.allocator);
+    const writer = &source.writer;
+    try writer.writeAll(
+        \\const Asset = struct { path: []const u8, body: []const u8 };
+        \\pub const assets = [_]Asset{
+        \\    .{ .path = "/", .body = @embedFile("index") },
+        \\
+    );
+    for (paths.items, 0..) |path, i| {
+        try writer.print("    .{{ .path = \"/assets/{s}\", .body = @embedFile(\"a{d}\") }},\n", .{
+            path, i,
+        });
+    }
+    try writer.writeAll("};\n");
+
+    const output = b.addWriteFiles().add("web_assets.zig", source.written());
+    const manifest = b.createModule(.{ .root_source_file = output });
+    manifest.addAnonymousImport("index", .{ .root_source_file = b.path(index_path) });
+    for (paths.items, 0..) |path, i| {
+        manifest.addAnonymousImport(b.fmt("a{d}", .{i}), .{
+            .root_source_file = b.path(b.fmt("{s}/{s}", .{ assets_path, path })),
+        });
+    }
+    root_module.addImport("web_assets", manifest);
 }

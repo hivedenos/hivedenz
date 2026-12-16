@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const httpz = @import("httpz");
 const App = @import("../app.zig").App;
 const routes = @import("routes.zig");
@@ -38,6 +39,10 @@ pub fn run(allocator: std.mem.Allocator, app: *App) !void {
     const router = try server.router(.{});
 
     try routes.register(router);
+    if (build_options.web) {
+        try @import("web.zig").register(router);
+        std.log.info("Web UI available at http://localhost:{d}/", .{app.port});
+    }
 
     std.log.info("Listening on http://localhost:{d}/api/v1", .{app.port});
 
