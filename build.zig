@@ -10,6 +10,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    const dockerz = b.dependency("dockerz", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const dockerz_module = dockerzModule(b, dockerz);
+
     const linux_libc = b.addTranslateC(.{
         .root_source_file = b.path("src/platform/linux/bindings/libc.h"),
         .target = target,
@@ -64,6 +70,10 @@ pub fn build(b: *std.Build) void {
                 .{
                     .name = "httpz",
                     .module = httpz.module("httpz"),
+                },
+                .{
+                    .name = "dockerz",
+                    .module = dockerz_module,
                 },
                 .{
                     .name = "linux_libc",
@@ -132,6 +142,102 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
+
+    const docker_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/docker_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{
+                    .name = "httpz",
+                    .module = httpz.module("httpz"),
+                },
+                .{
+                    .name = "dockerz",
+                    .module = dockerz_module,
+                },
+            },
+        }),
+    });
+    const run_docker_tests = b.addRunArtifact(docker_tests);
+
+    const docker_test_step = b.step("test-docker", "Run Docker feature and route unit tests");
+    docker_test_step.dependOn(&run_docker_tests.step);
+}
+
+// Overlay only the pinned upstream sources needed by the Compose executor.
+fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
+    const containers = "engine/containers/root.zig";
+    const options = "compose/execution/options.zig";
+    const images = "compose/execution/images.zig";
+    const up = "compose/execution/up.zig";
+    const system = "engine/system/root.zig";
+    const overlay = b.addWriteFiles();
+    _ = overlay.addCopyDirectory(dep.path("src"), "src", .{
+        .exclude_extensions = &.{ containers, options, images, up, system },
+    });
+    patchDockerz(b, dep, overlay, containers, &.{
+        .{ "inline for (std.meta.fieldNames", "inline for (comptime std.meta.fieldNames" },
+    });
+    patchDockerz(b, dep, overlay, options, &.{
+        .{ "pub const Options = struct {", "pub const Options = struct {\n    image_pull_timeout: @import(\"std\").Io.Timeout = .none," },
+    });
+    patchDockerz(b, dep, overlay, images, &.{
+        .{ "fn resolveImage(", "pub fn resolveImage(" },
+        .{ ".auth = options.auth,", ".auth = options.auth,\n                .timeout = options.image_pull_timeout," },
+    });
+    patchDockerz(b, dep, overlay, up, &.{
+        .{ "const Value = std.json.Value;", "const Value = std.json.Value;\nconst images = @import(\"images.zig\");\nconst cleanup = @import(\"cleanup.zig\");" },
+        .{ ".init(client.client.allocator)", ".init(client.allocator)" },
+        .{ "client.resolveImage(", "images.resolveImage(client," },
+        .{ "client.removeContainer(", "cleanup.removeContainer(client," },
+        .{ "client.removeNetwork(", "cleanup.removeNetwork(client," },
+        .{ ".Labels = try setLabels(\n", ".Labels = try setLabels(\n                        labels,\n" },
+        .{ "!isOwned(labels, network_value.Labels, network_label, network.key)", "!labelIs(network_value.Labels, network_label, network.key)" },
+    });
+    // Dirty or oversized event frames must not grow the subscriber's memory.
+    patchDockerz(b, dep, overlay, system, &.{
+        .{
+            \\        var line: std.Io.Writer.Allocating = .init(self.client.allocator);
+            \\        defer line.deinit();
+            ,
+            "        var line_buffer: [16 * 1024]u8 = undefined;",
+        },
+        .{ "            line.clearRetainingCapacity();", "            var line: std.Io.Writer = .fixed(&line_buffer);" },
+        .{ "&line.writer,", "&line," },
+        .{ "line.writer.buffered(),", "line.buffered()," },
+    });
+    const module = dep.module("dockerz");
+    module.root_source_file = overlay.getDirectory().path(b, "src/root.zig");
+    return module;
+}
+
+fn patchDockerz(
+    b: *std.Build,
+    dep: *std.Build.Dependency,
+    overlay: *std.Build.Step.WriteFile,
+    relative_path: []const u8,
+    replacements: []const struct { []const u8, []const u8 },
+) void {
+    const path = b.fmt("src/{s}", .{relative_path});
+    b.dependOnFileContents(dep.path(path));
+    const actual = dep.builder.root.joinString(b.allocator, path) catch @panic("OOM");
+    var source = std.Io.Dir.cwd().readFileAlloc(
+        b.graph.io,
+        actual,
+        b.allocator,
+        .limited(256 * 1024),
+    ) catch |err| std.debug.panic("Cannot read dockerz {s}: {s}", .{ path, @errorName(err) });
+    for (replacements) |replacement| {
+        const from, const to = replacement;
+        if (std.mem.count(u8, source, from) != 1)
+            std.debug.panic("Revisit the dockerz compatibility patch for {s}", .{path});
+        const patched = std.mem.replaceOwned(u8, b.allocator, source, from, to) catch @panic("OOM");
+        b.allocator.free(source);
+        source = patched;
+    }
+    _ = overlay.add(path, source);
 }
 
 fn addWebAssets(b: *std.Build, root_module: *std.Build.Module) !void {

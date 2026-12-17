@@ -4,6 +4,7 @@ const httpz = @import("httpz");
 const Config = @import("config.zig").Config;
 const Storage = @import("features/storage/service.zig").Service;
 const Auth = @import("features/auth/service.zig").Service;
+const Docker = @import("features/docker/service.zig").Service;
 const middleware = @import("api/middleware.zig");
 const errors = @import("api/errors.zig");
 
@@ -12,6 +13,7 @@ pub const App = struct {
     port: u16,
     auth: Auth,
     storage: Storage,
+    docker: Docker,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -20,15 +22,22 @@ pub const App = struct {
     ) !App {
         const auth = try Auth.init(io, allocator, config.token_file);
 
+        var storage = try Storage.init(allocator, io, config);
+        errdefer storage.deinit();
+
+        const docker = try Docker.init(allocator, io, config.docker);
+
         return .{
             .io = io,
             .port = config.port,
             .auth = auth,
-            .storage = try Storage.init(allocator, io, config),
+            .storage = storage,
+            .docker = docker,
         };
     }
 
     pub fn deinit(self: *App) void {
+        self.docker.deinit();
         self.storage.deinit();
     }
 

@@ -10,6 +10,129 @@ security:
   - apiToken: []
 
 paths:
+  /docker/events:
+    get:
+      operationId: pollDockerEvents
+      description: >
+        Polls recent Docker events from a single server-side subscriber. Set
+        docker.enable_events to true in the server configuration to enable it.
+        Without after, returns the latest retained events (at most 64).
+        Pass the returned cursor as after to receive newer events. If reset_required
+        is true, refresh Docker inventory and continue with the new cursor. A
+        disconnect, restart, or retention overflow can lose events; this is not an
+        audit log. Docker actor attributes are not returned.
+      parameters:
+        - name: after
+          in: query
+          schema: { type: string, pattern: "^[0-9a-f]{16}-[0-9]{1,20}$" }
+      responses:
+        "200":
+          description: Snapshot of the in-memory Docker event feed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cursor, reset_required, items]
+                properties:
+                  cursor: { type: string }
+                  reset_required: { type: boolean }
+                  items:
+                    type: array
+                    maxItems: 64
+                    items:
+                      type: object
+                      properties:
+                        type: { type: string }
+                        action: { type: string }
+                        resource_id: { type: string }
+                        time_ns: { type: integer, format: int64 }
+        "503": { $ref: "#/components/responses/Error" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/images/pull:
+    post:
+      operationId: submitDockerImagePull
+      description: Pulls a public image. An untagged reference requests only latest.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reference]
+              properties:
+                reference: { type: string, minLength: 1, maxLength: 255 }
+      responses:
+        "202": { $ref: "#/components/responses/DockerJobAccepted" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/system/disk-usage:
+    post:
+      operationId: submitDockerDiskUsage
+      description: Collects Docker disk usage. The result uses Docker Engine disk-usage fields.
+      responses:
+        "202": { $ref: "#/components/responses/DockerJobAccepted" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/compose/{project}/up:
+    parameters:
+      - $ref: "#/components/parameters/DockerProjectName"
+    post:
+      operationId: submitDockerComposeUp
+      description: >
+        Applies inline Compose YAML; the path overrides its project name. Definitions
+        are not saved. Supports image, command, environment and network configuration
+        in the dockerz subset. Resolve interpolation before submitting. Unsupported
+        declarations return 422 without queuing a job.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [yaml]
+              properties:
+                yaml:
+                  type: string
+                  description: At most 192 KiB of decoded YAML.
+      responses:
+        "202": { $ref: "#/components/responses/DockerJobAccepted" }
+        "422": { $ref: "#/components/responses/Error" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/compose/{project}/down:
+    parameters:
+      - $ref: "#/components/parameters/DockerProjectName"
+    post:
+      operationId: submitDockerComposeDown
+      description: Removes project containers and networks owned under the configured Compose labels.
+      responses:
+        "202": { $ref: "#/components/responses/DockerJobAccepted" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/jobs/{id}:
+    get:
+      operationId: getDockerJob
+      description: >
+        Jobs are processed serially, with room for eight pending jobs and sixteen
+        completed jobs. History is in memory only. Unknown, expired and pre-restart
+        IDs return 404. A failed operation may have changed Docker state; inspect
+        the resources and Compose cleanup errors before retrying.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, pattern: "^[0-9a-f]{32}$" }
+      responses:
+        "200":
+          description: Snapshot of queued, running or completed work.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DockerJob" }
+        "404": { $ref: "#/components/responses/Error" }
+        default: { $ref: "#/components/responses/Error" }
   /storage/drives:
     get:
       operationId: listDrives
@@ -1184,6 +1307,12 @@ components:
       scheme: bearer
 
   parameters:
+    DockerProjectName:
+      name: project
+      in: path
+      required: true
+      schema: { type: string, pattern: "^[a-z0-9][a-z0-9_-]{0,63}$" }
+
     IncludeSnapraidInfo:
       name: include_snapraid_info
       in: query
@@ -1235,6 +1364,28 @@ components:
           schema: {$ref: "#/components/schemas/SnapraidProposal"}
 
   schemas:
+    DockerJob:
+      type: object
+      required: [id, kind, state, progress_events]
+      properties:
+        id: { type: string, pattern: "^[0-9a-f]{32}$" }
+        kind: { enum: [image_pull, disk_usage, compose_up, compose_down] }
+        state: { enum: [queued, running, succeeded, failed] }
+        progress_events:
+          type: integer
+          minimum: 0
+          description: Number of image pull progress records received.
+        failure:
+          type: string
+          description: Error code present when state is failed.
+        result:
+          type: object
+          description: >
+            Docker disk usage, or a Compose report with created_containers and
+            created_networks counts and cleanup_errors. A failed Compose job can
+            include a report.
+          additionalProperties: true
+
     SnapraidMemberships:
       type: array
       description: Opt-in only. Unresolved or reserved targets are not proof of current parity coverage.
@@ -1780,6 +1931,16 @@ components:
               minimum: 0
 
   responses:
+    DockerJobAccepted:
+      description: Job queued. Poll Location for its status. A full queue returns 503.
+      headers:
+        Location:
+          required: true
+          schema: { type: string }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/DockerJob" }
+
     SnapraidAccepted:
       description: Change recorded. Follow Location; file activation does not imply parity completion.
       headers:

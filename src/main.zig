@@ -91,4 +91,9 @@ test {
     _ = @import("features/storage/format_jobs.zig");
     _ = @import("features/storage/partition_edits.zig");
     _ = @import("platform/linux/storage/partition_table.zig");
+    _ = @import("features/docker/types.zig");
+    _ = @import("features/docker/client_pool.zig");
+    _ = @import("features/docker/service.zig");
+    _ = @import("api/routes/docker/http.zig");
+    _ = @import("api/routes/docker/jobs.zig");
 }

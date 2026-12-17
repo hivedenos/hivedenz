@@ -1,6 +1,7 @@
 const std = @import("std");
 const types = @import("features/storage/types.zig");
 const snapraid = @import("features/storage/snapraid/types.zig");
+const docker = @import("features/docker/types.zig");
 
 pub const MergerfsBranch = struct {
     id: []const u8,
@@ -27,6 +28,7 @@ pub const Config = struct {
     allowed_filesystems: []const []const u8 = &.{
         "ext4",
     },
+    docker: ?docker.Config = null,
 };
 
 pub fn load(
@@ -52,6 +54,9 @@ pub fn load(
 
     const config = parsed.value;
     try snapraid.validate(config.snapraid_root, config.snapraid_slots, config.snapraid_targets);
+    if (config.docker) |docker_config| {
+        try docker.validate(docker_config);
+    }
     for (config.snapraid_slots) |slot| {
         if (std.mem.eql(u8, slot.config_path, path) or std.mem.eql(u8, slot.config_path, config.token_file))
             return error.InvalidConfiguration;

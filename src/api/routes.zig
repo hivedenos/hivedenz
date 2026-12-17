@@ -113,4 +113,64 @@ pub fn register(
         @import("routes/storage/unmount.zig").handle,
         .{},
     );
+
+    const docker_base = "/api/v1/docker";
+    const docker_jobs = @import("routes/docker/jobs.zig");
+    try router.tryGet(docker_jobs.status_path ++ ":id", docker_jobs.handle(.status), .{});
+    try router.tryPost(docker_base ++ "/images/pull", docker_jobs.handle(.pull), .{});
+    try router.tryPost(docker_base ++ "/system/disk-usage", docker_jobs.handle(.disk_usage), .{});
+    try router.tryPost(docker_base ++ "/compose/:project/up", docker_jobs.handle(.up), .{});
+    try router.tryPost(docker_base ++ "/compose/:project/down", docker_jobs.handle(.down), .{});
+    const docker_system = @import("routes/docker/system.zig");
+    try router.tryGet(docker_base ++ "/system/ping", docker_system.ping, .{});
+    try router.tryGet(docker_base ++ "/system/version", docker_system.version, .{});
+    try router.tryGet(docker_base ++ "/system/info", docker_system.info, .{});
+    try router.tryGet(docker_base ++ "/events", docker_system.events, .{});
+
+    const docker_containers = @import("routes/docker/containers.zig");
+    const containers_path = docker_base ++ "/containers";
+    const container_item = containers_path ++ "/:id";
+    try router.tryGet(containers_path, docker_containers.list, .{});
+    try router.tryPost(containers_path, docker_containers.create, .{});
+    try router.tryPost(containers_path ++ "/prune", docker_containers.prune, .{});
+    try router.tryGet(container_item, docker_containers.get, .{});
+    try router.tryPost(container_item ++ "/start", docker_containers.start, .{});
+    try router.tryPost(container_item ++ "/stop", docker_containers.stop, .{});
+    try router.tryPost(container_item ++ "/restart", docker_containers.restart, .{});
+    try router.tryPost(container_item ++ "/pause", docker_containers.pause, .{});
+    try router.tryPost(container_item ++ "/unpause", docker_containers.unpause, .{});
+    try router.tryPost(container_item ++ "/kill", docker_containers.kill, .{});
+    try router.tryPost(container_item ++ "/rename", docker_containers.rename, .{});
+    try router.tryDelete(container_item, docker_containers.remove, .{});
+
+    const docker_images = @import("routes/docker/images.zig");
+    const images_path = docker_base ++ "/images";
+    const image_item = images_path ++ "/:id";
+    try router.tryGet(images_path, docker_images.list, .{});
+    try router.tryGet(images_path ++ "/search", docker_images.search, .{});
+    try router.tryPost(images_path ++ "/prune", docker_images.prune, .{});
+    try router.tryGet(image_item, docker_images.get, .{});
+    try router.tryGet(image_item ++ "/history", docker_images.history, .{});
+    try router.tryPost(image_item ++ "/tag", docker_images.tag, .{});
+    try router.tryDelete(image_item, docker_images.remove, .{});
+
+    const docker_networks = @import("routes/docker/networks.zig");
+    const networks_path = docker_base ++ "/networks";
+    const network_item = networks_path ++ "/:id";
+    try router.tryGet(networks_path, docker_networks.list, .{});
+    try router.tryPost(networks_path, docker_networks.create, .{});
+    try router.tryPost(networks_path ++ "/prune", docker_networks.prune, .{});
+    try router.tryGet(network_item, docker_networks.get, .{});
+    try router.tryDelete(network_item, docker_networks.remove, .{});
+    try router.tryPost(network_item ++ "/connect", docker_networks.connect, .{});
+    try router.tryPost(network_item ++ "/disconnect", docker_networks.disconnect, .{});
+
+    const docker_volumes = @import("routes/docker/volumes.zig");
+    const volumes_path = docker_base ++ "/volumes";
+    const volume_item = volumes_path ++ "/:name";
+    try router.tryGet(volumes_path, docker_volumes.list, .{});
+    try router.tryPost(volumes_path, docker_volumes.create, .{});
+    try router.tryPost(volumes_path ++ "/prune", docker_volumes.prune, .{});
+    try router.tryGet(volume_item, docker_volumes.get, .{});
+    try router.tryDelete(volume_item, docker_volumes.remove, .{});
 }

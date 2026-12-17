@@ -1,5 +1,6 @@
 const std = @import("std");
 const httpz = @import("httpz");
+const docker = @import("../features/docker/types.zig");
 
 pub fn send(
     res: *httpz.Response,
@@ -12,6 +13,28 @@ pub fn send(
     res.content_type = .JSON;
     res.body = "{\"error\":{\"code\":\"" ++ code ++
         "\",\"message\":\"" ++ message ++ "\"}}";
+}
+
+pub fn sendDynamic(
+    res: *httpz.Response,
+    status: u16,
+    code: []const u8,
+    message: []const u8,
+) void {
+    res.clearWriter();
+    res.status = status;
+    res.json(.{
+        .@"error" = .{
+            .code = code,
+            .message = message,
+        },
+    }, .{}) catch {
+        send(res, 503, "capacity_exhausted", "Resources temporarily exhausted.");
+    };
+}
+
+pub fn sendDocker(res: *httpz.Response, diag: *const docker.Diagnostic) void {
+    sendDynamic(res, diag.status, diag.code, diag.message());
 }
 
 pub fn from(res: *httpz.Response, err: anyerror) void {
@@ -328,6 +351,71 @@ pub fn from(res: *httpz.Response, err: anyerror) void {
             422,
             "invalid_mount",
             "The device, filesystem, or mount options are not supported.",
+        ),
+
+        error.DockerEventsDisabled => send(res, 503, "docker_events_disabled", "Enable Docker events in the server configuration."),
+        error.DockerJobsBusy => send(res, 503, "docker_jobs_busy", "The Docker job queue is full."),
+        error.DockerJobNotFound => send(res, 404, "docker_job_not_found", "Docker job is unknown or expired."),
+        error.DockerComposeInvalid => send(res, 422, "docker_compose_invalid", "Invalid or unsupported Compose definition."),
+        error.DockerDisabled => send(
+            res,
+            503,
+            "docker_disabled",
+            "Docker integration is disabled; configure docker in config.json to enable it.",
+        ),
+        error.DockerUnavailable => send(
+            res,
+            503,
+            "docker_unavailable",
+            "Docker daemon is unreachable.",
+        ),
+        error.DockerTimeout => send(
+            res,
+            504,
+            "docker_timeout",
+            "Docker daemon did not respond in time.",
+        ),
+        error.DockerNotFound => send(
+            res,
+            404,
+            "docker_not_found",
+            "Docker resource not found.",
+        ),
+        error.DockerConflict => send(
+            res,
+            409,
+            "docker_conflict",
+            "Docker resource state conflict.",
+        ),
+        error.DockerBadRequest => send(
+            res,
+            400,
+            "docker_bad_request",
+            "Docker rejected the request parameters.",
+        ),
+        error.DockerUnauthorized => send(
+            res,
+            502,
+            "docker_unauthorized",
+            "Docker rejected the registry or daemon credentials.",
+        ),
+        error.DockerForbidden => send(
+            res,
+            403,
+            "docker_forbidden",
+            "Docker denied the requested operation.",
+        ),
+        error.DockerApiError => send(
+            res,
+            502,
+            "docker_api_error",
+            "Docker daemon returned an unexpected error.",
+        ),
+        error.DockerIncompatible => send(
+            res,
+            502,
+            "docker_incompatible",
+            "Docker daemon API version or response is incompatible.",
         ),
 
         error.OutOfMemory, error.SystemResources => send(

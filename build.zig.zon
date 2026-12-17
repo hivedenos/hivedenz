@@ -65,6 +65,10 @@
             .url = "git+https://github.com/karlseguin/http.zig?ref=master#1bb71ff128a044b1645df91046473c38abbf965c",
             .hash = "httpz-0.0.0-PNVzrFNMCQBySpfunggKlQQoD_FvF3yADlqg3xfbdX8p",
         },
+        .dockerz = .{
+            .url = "git+https://github.com/ermalguni/dockerz#6c86e52b80428baf72a5dd3682fbd1455ab33589",
+            .hash = "dockerz-0.1.0-IZo1-WVUAwBbUDsawocN4qDQgcihjmcy1ZP4_HQmMYyu",
+        },
     },
     // Specifies the set of files and directories that are included in this package.
     // Only files and directories listed here are included in the `hash` that

@@ -21,7 +21,7 @@ pub fn run(allocator: std.mem.Allocator, app: *App) !void {
                 .buffer_size = 8192,
             },
             .request = .{
-                .max_body_size = 8192,
+                .max_body_size = 256 * 1024,
                 .buffer_size = 4096,
                 .max_header_count = 32,
             },

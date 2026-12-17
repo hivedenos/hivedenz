@@ -1,0 +1,259 @@
+const std = @import("std");
+const httpz = @import("httpz");
+const compose = @import("dockerz").compose;
+const App = @import("../../../app.zig").App;
+const Service = @import("../../../features/docker/service.zig").Service;
+const jobs = @import("../../../features/docker/jobs.zig");
+const http = @import("http.zig");
+
+pub const status_path = "/api/v1/docker/jobs/";
+const Action = enum { pull, disk_usage, up, down, status };
+
+pub fn handle(comptime action: Action) httpz.Action(*App) {
+    return struct {
+        fn call(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+            return serve(action, &app.docker, req, res);
+        }
+    }.call;
+}
+
+fn serve(comptime action: Action, service: *Service, req: *httpz.Request, res: *httpz.Response) !void {
+    const worker = service.jobs orelse return error.DockerDisabled;
+    switch (action) {
+        .pull => {
+            const body = try http.requiredBody(req, struct { reference: []const u8 });
+            try jobs.validateImage(body.reference);
+            const text = try service.allocator.dupe(u8, body.reference);
+            const status = worker.submit(.{ .image_pull = text }) catch |err| {
+                service.allocator.free(text);
+                return err;
+            };
+            try accepted(req, res, status);
+        },
+        .disk_usage => try accepted(req, res, try worker.submit(.disk_usage)),
+        .up => {
+            const project = try http.pathParam(req, "project");
+            try jobs.validateProject(project);
+            const body = try http.requiredBody(req, struct { yaml: []const u8 });
+            if (body.yaml.len > jobs.yaml_limit) return error.InvalidRequest;
+            var loaded = compose.load(service.allocator, body.yaml, .{ .name = project }) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.DockerComposeInvalid,
+            };
+            const status = worker.submit(.{ .compose_up = loaded }) catch |err| {
+                loaded.deinit();
+                return err;
+            };
+            try accepted(req, res, status);
+        },
+        .down => {
+            const project = try http.pathParam(req, "project");
+            try jobs.validateProject(project);
+            const name = try service.allocator.dupe(u8, project);
+            const status = worker.submit(.{ .compose_down = name }) catch |err| {
+                service.allocator.free(name);
+                return err;
+            };
+            try accepted(req, res, status);
+        },
+        .status => {
+            const id = req.param("id") orelse return error.DockerJobNotFound;
+            if (id.len != @sizeOf(jobs.Id)) return error.DockerJobNotFound;
+            for (id) |byte| {
+                if (!std.ascii.isDigit(byte) and (byte < 'a' or byte > 'f')) return error.DockerJobNotFound;
+            }
+            try http.writeJson(res, 200, try worker.get(req.arena, id));
+        },
+    }
+}
+
+fn accepted(req: *httpz.Request, res: *httpz.Response, status: jobs.Status) !void {
+    res.header("Location", try req.arena.print(status_path ++ "{s}", .{&status.id}));
+    try http.writeJson(res, 202, status);
+}
+
+const Reply = struct {
+    method: std.http.Method = .GET,
+    target: []const u8,
+    query_prefix: bool = false,
+    status: std.http.Status = .ok,
+    body: []const u8 = "",
+};
+
+fn mockEngine(io: std.Io, listener: *std.Io.net.Server, replies: []const Reply) !void {
+    for (replies) |reply| {
+        const stream = try listener.accept(io);
+        defer stream.close(io);
+        var input: [4096]u8 = undefined;
+        var output: [2048]u8 = undefined;
+        var reader = stream.reader(io, &input);
+        var writer = stream.writer(io, &output);
+        var server = std.http.Server.init(&reader.interface, &writer.interface);
+        var request = try server.receiveHead();
+        try std.testing.expectEqual(reply.method, request.head.method);
+        if (reply.query_prefix) {
+            try std.testing.expect(std.mem.startsWith(u8, request.head.target, reply.target));
+            try std.testing.expect(std.mem.find(u8, request.head.target, "com.docker.compose.project") != null);
+            try std.testing.expect(std.mem.find(u8, request.head.target, "io.dockerz.managed") != null);
+        } else {
+            try std.testing.expectEqualStrings(reply.target, request.head.target);
+        }
+        try request.respond(reply.body, .{ .status = reply.status, .keep_alive = false });
+    }
+}
+
+fn submitTest(comptime action: Action, service: *Service, body: anytype, project: ?[]const u8) !jobs.Id {
+    var wt = httpz.testing.init(.{});
+    defer wt.deinit();
+    if (@TypeOf(body) != @TypeOf(null)) {
+        wt.header("content-type", "application/json");
+        wt.json(body);
+    }
+    if (project) |name| wt.param("project", name);
+    try serve(action, service, wt.req, wt.res);
+    try wt.expectStatus(202);
+    const value = try wt.getJson();
+    const id = value.object.get("id").?.string;
+    try wt.expectHeader("Location", try wt.arena.print(status_path ++ "{s}", .{id}));
+    try std.testing.expectEqualStrings("queued", value.object.get("state").?.string);
+    try std.testing.expectEqual(@sizeOf(jobs.Id), id.len);
+    return id[0..@sizeOf(jobs.Id)].*;
+}
+
+fn expectFinished(service: *Service, id: jobs.Id, expected: anytype) !void {
+    for (0..500) |_| {
+        var wt = httpz.testing.init(.{});
+        defer wt.deinit();
+        wt.param("id", &id);
+        try serve(.status, service, wt.req, wt.res);
+        try wt.expectStatus(200);
+        const value = try wt.getJson();
+        const state = value.object.get("state").?.string;
+        if (std.mem.eql(u8, state, "succeeded") or std.mem.eql(u8, state, "failed")) {
+            try wt.expectJson(expected);
+            return;
+        }
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(2), .awake);
+    }
+    return error.JobDidNotComplete;
+}
+
+test "Docker job API queues work, retains an owned result and reports streamed pull failures" {
+    const io = std.testing.io;
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const replies = [_]Reply{
+        .{ .target = "/version", .body = "{\"ApiVersion\":\"1.55\",\"MinAPIVersion\":\"1.44\"}" },
+        .{ .method = .POST, .target = "/v1.55/images/create?fromImage=alpine&tag=latest", .body = "{\"status\":\"Pulling\"}\n{\"error\":\"registry denied\"}\n" },
+        .{ .target = "/v1.55/system/df", .body = "{\"LayersSize\":42}" },
+    };
+    var mock = try io.concurrent(mockEngine, .{ io, &listener, &replies });
+    defer mock.cancel(io) catch {};
+
+    var service = try Service.init(std.testing.allocator, io, .{
+        .tcp = .{ .host = "127.0.0.1", .port = listener.socket.address.getPort() },
+    });
+    defer service.deinit();
+
+    const pull_id = try submitTest(.pull, &service, .{ .reference = "alpine" }, null);
+    const usage_id = try submitTest(.disk_usage, &service, null, null);
+    try expectFinished(&service, pull_id, .{
+        .id = @as([]const u8, &pull_id),
+        .kind = "image_pull",
+        .state = "failed",
+        .progress_events = @as(u64, 2),
+        .failure = "RegistryOperationFailed",
+    });
+    try expectFinished(&service, usage_id, .{
+        .id = @as([]const u8, &usage_id),
+        .kind = "disk_usage",
+        .state = "succeeded",
+        .progress_events = @as(u64, 0),
+        .result = .{ .LayersSize = 42 },
+    });
+    try mock.await(io);
+}
+
+test "Docker Compose job consumes a validated definition after the request is released" {
+    const io = std.testing.io;
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const replies = [_]Reply{
+        .{ .target = "/version", .body = "{\"ApiVersion\":\"1.55\",\"MinAPIVersion\":\"1.44\"}" },
+        .{ .target = "/v1.55/networks/demo_default", .status = .not_found, .body = "{\"message\":\"missing\"}" },
+        .{ .target = "/v1.55/images/alpine/json", .body = "{\"Id\":\"sha256:abc\"}" },
+        .{ .target = "/v1.55/containers/demo-web-1/json", .status = .not_found, .body = "{\"message\":\"missing\"}" },
+        .{ .method = .POST, .target = "/v1.55/networks/create", .status = .created, .body = "{\"Id\":\"network\",\"Warning\":\"\"}" },
+        .{ .method = .POST, .target = "/v1.55/containers/create?name=demo-web-1", .status = .created, .body = "{\"Id\":\"container\",\"Warnings\":[]}" },
+        .{ .method = .POST, .target = "/v1.55/containers/container/start", .status = .no_content },
+        .{
+            .target = "/v1.55/containers/json?all=true&filters=",
+            .query_prefix = true,
+            .body = "[{\"Id\":\"container\",\"Labels\":{\"io.dockerz.managed\":\"true\",\"com.docker.compose.project\":\"demo\",\"com.docker.compose.service\":\"web\"}},{\"Id\":\"foreign\",\"Labels\":{}}]",
+        },
+        .{ .target = "/v1.55/networks?filters=", .query_prefix = true, .body = "[]" },
+        .{
+            .method = .POST,
+            .target = "/v1.55/containers/container/stop?t=10",
+            .status = .internal_server_error,
+            .body = "{\"message\":\"stop failed\"}",
+        },
+    };
+    var mock = try io.concurrent(mockEngine, .{ io, &listener, &replies });
+    defer mock.cancel(io) catch {};
+
+    var service = try Service.init(std.testing.allocator, io, .{
+        .tcp = .{ .host = "127.0.0.1", .port = listener.socket.address.getPort() },
+    });
+    defer service.deinit();
+
+    {
+        var wt = httpz.testing.init(.{});
+        defer wt.deinit();
+        wt.param("project", "demo");
+        wt.header("content-type", "application/json");
+        wt.json(.{ .yaml = "services:\n  web:\n    image: alpine\n    privileged: true\n" });
+        try std.testing.expectError(error.DockerComposeInvalid, serve(.up, &service, wt.req, wt.res));
+    }
+    const id = try submitTest(.up, &service, .{ .yaml = "services:\n  web:\n    image: alpine\n" }, "demo");
+    try expectFinished(&service, id, .{
+        .id = @as([]const u8, &id),
+        .kind = "compose_up",
+        .state = "succeeded",
+        .progress_events = @as(u64, 0),
+        .result = .{ .created_containers = 1, .created_networks = 1, .cleanup_errors = [0][]const u8{} },
+    });
+    const down_id = try submitTest(.down, &service, null, "demo");
+    try expectFinished(&service, down_id, .{
+        .id = @as([]const u8, &down_id),
+        .kind = "compose_down",
+        .state = "failed",
+        .progress_events = @as(u64, 0),
+        .failure = "UnexpectedHttpStatus",
+        .result = .{
+            .created_containers = 0,
+            .created_networks = 0,
+            .cleanup_errors = .{.{
+                .kind = "container",
+                .id = "container",
+                .operation = "stop",
+                .error_code = "UnexpectedHttpStatus",
+            }},
+        },
+    });
+    try mock.await(io);
+}
+
+test "Docker job status rejects unknown IDs; disabled routes never submit work" {
+    var wt = httpz.testing.init(.{});
+    defer wt.deinit();
+    wt.param("id", "00000000000000000000000000000000");
+    var disabled = try Service.init(std.testing.allocator, std.testing.io, null);
+    defer disabled.deinit();
+    try std.testing.expectError(error.DockerDisabled, serve(.disk_usage, &disabled, wt.req, wt.res));
+    var enabled = try Service.init(std.testing.allocator, std.testing.io, .{});
+    defer enabled.deinit();
+    try std.testing.expectError(error.DockerJobNotFound, serve(.status, &enabled, wt.req, wt.res));
+}
