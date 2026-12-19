@@ -144,7 +144,7 @@ pub const ClientPool = struct {
             out_diag: ?*types.Diagnostic,
         ) types.Error {
             if (self.client.last_error) |last| {
-                const status_code: u16 = std.math.cast(u16, @intFromEnum(last.status)) orelse 502;
+                const status_code: u16 = std.math.cast(u16, @backingInt(last.status)) orelse 502;
                 const mapped = mapHttpStatus(status_code);
                 if (out_diag) |diag| {
                     const msg = last.message orelse mapped.default_message;
@@ -198,7 +198,7 @@ pub const ClientPool = struct {
     }
 
     pub fn acquire(self: *ClientPool, out_diag: ?*types.Diagnostic) !Lease {
-        const index = self.reserveSlot();
+        const index = try self.reserveSlot();
         const slot = &self.slots[index];
 
         if (slot.client == null) {
@@ -230,8 +230,8 @@ pub const ClientPool = struct {
         return lease;
     }
 
-    fn reserveSlot(self: *ClientPool) usize {
-        self.mutex.lockUncancelable(self.io);
+    fn reserveSlot(self: *ClientPool) std.Io.Cancelable!usize {
+        try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
 
         while (true) {
@@ -241,7 +241,7 @@ pub const ClientPool = struct {
                     return index;
                 }
             }
-            self.condition.waitUncancelable(self.io, &self.mutex);
+            try self.condition.wait(self.io, &self.mutex);
         }
     }
 

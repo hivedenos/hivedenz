@@ -2,7 +2,7 @@ import '@mantine/core/styles.css';
 import './desktop.css';
 import { ActionIcon, Alert, Anchor, AppShell, Badge, Box, Button, createTheme, Group, MantineProvider, NavLink, Paper, PasswordInput, Stack, Text, Title } from '@mantine/core';
 import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query';
-import { Boxes, CircleHelp, Container, Database, Disc3, FolderOpen, Grid2X2, HardDrive, Info, Layers, LogOut, Maximize, Minus, RefreshCw, ShieldCheck, X } from 'lucide-react';
+import { Bell, Boxes, CircleHelp, Container, Database, Disc3, FolderOpen, Grid2X2, HardDrive, Info, Layers, LogOut, Maximize, Minus, RefreshCw, ShieldCheck, X } from 'lucide-react';
 import { Component, lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { FormEvent, PointerEvent, ReactNode, RefObject } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -11,6 +11,7 @@ import { createStorage, StorageContext } from './api';
 import type { StorageSession } from './api';
 import { ErrorNotice, QueryState } from './ui';
 import { PinnedApps, usePinnedApps } from './docker-apps';
+import { AlertsPage, DesktopAlertsBanner, HostAlertsPanel, useHostAlerts } from './alerts-ui';
 
 const Drives = lazy(() => import('./devices').then(m => ({ default: m.Drives })));
 const Partitions = lazy(() => import('./devices').then(m => ({ default: m.Partitions })));
@@ -29,6 +30,7 @@ const theme = createTheme({
 });
 const pages = [
   { path: '/', name: 'Overview', icon: Grid2X2, component: Overview },
+  { path: '/alerts', name: 'Alerts', icon: Bell, component: AlertsPage },
   { path: '/drives', name: 'Drives', icon: HardDrive, component: Drives },
   { path: '/partitions', name: 'Partitions', icon: Database, component: Partitions },
   { path: '/mounts', name: 'Mounts', icon: FolderOpen, component: Mounts },
@@ -48,6 +50,7 @@ const tasks = [
 
 function Overview() {
   return <Stack gap="xl">
+    <HostAlertsPanel compact />
     <Paper className="protection-highlight" p="lg" withBorder>
       <Box className="shortcut-icon"><ShieldCheck size={26} /></Box>
       <Stack gap="xs" align="start">
@@ -65,7 +68,7 @@ function Overview() {
         <span aria-hidden="true">→</span>
       </Link>)}</div>
     </section>
-    <details><summary>More storage tools</summary><Group mt="sm" gap="xs">{pages.slice(6, 9).map(page => <Button key={page.path} component={Link} to={page.path} variant="default">{page.name}</Button>)}</Group></details>
+    <details><summary>More storage tools</summary><Group mt="sm" gap="xs">{pages.slice(7, 10).map(page => <Button key={page.path} component={Link} to={page.path} variant="default">{page.name}</Button>)}</Group></details>
   </Stack>;
 }
 
@@ -208,12 +211,17 @@ function DesktopWorkspace({ dirtyRef }: { dirtyRef: RefObject<boolean> }) {
   }, [location, onDocker, onHome, onStorage, pathname]);
   const storageRoute = onStorage ? location : storageLocation.current;
   const storageTitle = pages.find(page => page.path === storageRoute?.pathname)?.name ?? 'Page not found';
-  const toolsOpen = pages.slice(6, 9).some(page => page.path === storageRoute?.pathname);
+  const toolsOpen = pages.slice(7, 10).some(page => page.path === storageRoute?.pathname);
+  const hostAlerts = useHostAlerts();
   const storageUrl = storageRoute ? `${storageRoute.pathname}${storageRoute.search}` : '/';
   const dockerUrl = onDocker ? `${pathname}${location.search}` : dockerLocation.current ?? '/docker/stacks';
   const containerPage = pathname === '/docker/containers';
+  const storageDockerPage = pathname === '/docker/storage';
+  const dockerTitle = containerPage ? 'Containers' : storageDockerPage ? 'Disk usage' : pathname === '/docker/stacks/new' ? 'New stack' : 'Compose stacks';
   const toDesktop = () => navigate('/desktop');
-  const renderNav = (page: typeof pages[number]) => <NavLink key={page.path} component={Link} to={page.path} label={page.name} leftSection={<page.icon size={17} />} active={storageTitle === page.name} aria-current={storageTitle === page.name ? 'page' : undefined} />;
+  const renderNav = (page: typeof pages[number]) => <NavLink key={page.path} component={Link} to={page.path} label={page.name} leftSection={<page.icon size={17} />}
+    rightSection={page.path === '/alerts' && hostAlerts.alerts.length > 0 ? <Badge size="xs" variant="light" color={hostAlerts.criticalCount > 0 ? 'red' : 'orange'}>{hostAlerts.alerts.length}</Badge> : undefined}
+    active={storageTitle === page.name} aria-current={storageTitle === page.name ? 'page' : undefined} />;
   return <>
     <div className="workspace">
       <aside className="desktop-shortcuts" aria-label="Desktop applications">
@@ -227,15 +235,16 @@ function DesktopWorkspace({ dirtyRef }: { dirtyRef: RefObject<boolean> }) {
           <div className="page-header"><Title order={1} size="h2" ref={homeHeading} tabIndex={-1}>Home server</Title></div>
           <Stack className="page-content" gap="xl">
             <Text c="dimmed">Open your apps here, or use a manager shortcut to administer the server.</Text>
+            <DesktopAlertsBanner snapshot={hostAlerts} />
             <PinnedApps apps={pins.apps} error={pins.error} edit={pins.edit} />
           </Stack>
         </div>
         <footer className="window-status"><span>Hivedenz Desktop</span><span>API session</span></footer>
       </main>}
       {storageRoute && <ManagerWindow name="Storage Manager" icon={HardDrive} section="storage" pathname={storageRoute.pathname} title={storageTitle} visible={onStorage} onDesktop={toDesktop} nav={<>
-        {pages.slice(0, 6).map(renderNav)}
-        <details key={toolsOpen ? 'tools open' : 'tools closed'} open={toolsOpen}><summary>Storage tools</summary>{pages.slice(6, 9).map(renderNav)}</details>
-        {renderNav(pages[9])}
+        {pages.slice(0, 7).map(renderNav)}
+        <details key={toolsOpen ? 'tools open' : 'tools closed'} open={toolsOpen}><summary>Storage tools</summary>{pages.slice(7, 10).map(renderNav)}</details>
+        {renderNav(pages[10])}
       </>}>
         <ContentBoundary key={storageRoute.pathname} section="storage"><Suspense fallback={<QueryState pending error={null} />}>
           <Routes location={storageRoute}>{pages.map(page => <Route key={page.path} path={page.path} element={<page.component />} />)}
@@ -243,9 +252,10 @@ function DesktopWorkspace({ dirtyRef }: { dirtyRef: RefObject<boolean> }) {
           </Routes>
         </Suspense></ContentBoundary>
       </ManagerWindow>}
-      {(onDocker || dockerLocation.current) && <ManagerWindow name="Docker Manager" icon={Container} section="docker" pathname={pathname} title={containerPage ? 'Containers' : pathname === '/docker/stacks/new' ? 'New stack' : 'Compose stacks'} visible={onDocker} onDesktop={toDesktop} nav={<>
-        <NavLink component={Link} to="/docker/stacks" label="Stacks" leftSection={<Layers size={17} />} active={!containerPage} aria-current={!containerPage ? 'page' : undefined} />
+      {(onDocker || dockerLocation.current) && <ManagerWindow name="Docker Manager" icon={Container} section="docker" pathname={pathname} title={dockerTitle} visible={onDocker} onDesktop={toDesktop} nav={<>
+        <NavLink component={Link} to="/docker/stacks" label="Stacks" leftSection={<Layers size={17} />} active={!containerPage && !storageDockerPage} aria-current={!containerPage && !storageDockerPage ? 'page' : undefined} />
         <NavLink component={Link} to="/docker/containers" label="Containers" leftSection={<Container size={17} />} active={containerPage} aria-current={containerPage ? 'page' : undefined} />
+        <NavLink component={Link} to="/docker/storage" label="Disk usage" leftSection={<HardDrive size={17} />} active={storageDockerPage} aria-current={storageDockerPage ? 'page' : undefined} />
       </>}>
         <ContentBoundary section="Docker"><Suspense fallback={<Text role="status">Loading Docker Manager…</Text>}>
           <DockerManager dirtyRef={dirtyRef} pinApp={() => pins.edit()} />

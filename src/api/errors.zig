@@ -354,6 +354,7 @@ pub fn from(res: *httpz.Response, err: anyerror) void {
         ),
 
         error.DockerEventsDisabled => send(res, 503, "docker_events_disabled", "Enable Docker events in the server configuration."),
+        error.DockerLogStreamBusy => send(res, 429, "docker_log_stream_busy", "Another live log session is active. Stop it or try again later."),
         error.DockerJobsBusy => send(res, 503, "docker_jobs_busy", "The Docker job queue is full."),
         error.DockerJobNotFound => send(res, 404, "docker_job_not_found", "Docker job is unknown or expired."),
         error.DockerComposeInvalid => send(res, 422, "docker_compose_invalid", "Invalid or unsupported Compose definition."),

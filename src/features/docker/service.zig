@@ -56,6 +56,8 @@ const OwnedComposeLabels = struct {
 pub const Service = struct {
     allocator: std.mem.Allocator,
     pool: ?ClientPool = null,
+    log_pool: ?ClientPool = null,
+    log_slot: std.Io.Mutex = .init,
     jobs: ?*Worker = null,
     events: ?*Subscriber = null,
     stacks: ?*Store = null,
@@ -71,6 +73,11 @@ pub const Service = struct {
         var pool = try ClientPool.init(allocator, io, cfg);
         errdefer pool.deinit();
 
+        var log_config = cfg;
+        log_config.pool_size = 1;
+        var log_pool = try ClientPool.init(allocator, io, log_config);
+        errdefer log_pool.deinit();
+
         const stacks = if (cfg.compose_root) |root| try Store.init(allocator, io, root) else null;
         errdefer if (stacks) |store| store.deinit();
 
@@ -83,6 +90,7 @@ pub const Service = struct {
         return .{
             .allocator = allocator,
             .pool = pool,
+            .log_pool = log_pool,
             .jobs = jobs,
             .events = events,
             .stacks = stacks,
@@ -94,6 +102,7 @@ pub const Service = struct {
         if (self.events) |events| events.stop();
         if (self.jobs) |jobs| jobs.stop();
         if (self.pool) |*pool| pool.deinit();
+        if (self.log_pool) |*pool| pool.deinit();
         if (self.stacks) |store| store.deinit();
         if (self.compose_labels) |*labels| labels.deinit(self.allocator);
         self.* = undefined;

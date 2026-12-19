@@ -166,35 +166,20 @@ pub fn build(b: *std.Build) void {
     docker_test_step.dependOn(&run_docker_tests.step);
 }
 
-// Overlay only the pinned upstream sources needed by the Compose executor.
+// Keep the Compose pull timeout and event frame memory limit until upstream supports them.
 fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
-    const containers = "engine/containers/root.zig";
     const options = "compose/execution/options.zig";
     const images = "compose/execution/images.zig";
-    const up = "compose/execution/up.zig";
     const system = "engine/system/root.zig";
     const overlay = b.addWriteFiles();
     _ = overlay.addCopyDirectory(dep.path("src"), "src", .{
-        .exclude_extensions = &.{ containers, options, images, up, system },
-    });
-    patchDockerz(b, dep, overlay, containers, &.{
-        .{ "inline for (std.meta.fieldNames", "inline for (comptime std.meta.fieldNames" },
+        .exclude_extensions = &.{ options, images, system },
     });
     patchDockerz(b, dep, overlay, options, &.{
         .{ "pub const Options = struct {", "pub const Options = struct {\n    image_pull_timeout: @import(\"std\").Io.Timeout = .none," },
     });
     patchDockerz(b, dep, overlay, images, &.{
-        .{ "fn resolveImage(", "pub fn resolveImage(" },
         .{ ".auth = options.auth,", ".auth = options.auth,\n                .timeout = options.image_pull_timeout," },
-    });
-    patchDockerz(b, dep, overlay, up, &.{
-        .{ "const Value = std.json.Value;", "const Value = std.json.Value;\nconst images = @import(\"images.zig\");\nconst cleanup = @import(\"cleanup.zig\");" },
-        .{ ".init(client.client.allocator)", ".init(client.allocator)" },
-        .{ "client.resolveImage(", "images.resolveImage(client," },
-        .{ "client.removeContainer(", "cleanup.removeContainer(client," },
-        .{ "client.removeNetwork(", "cleanup.removeNetwork(client," },
-        .{ ".Labels = try setLabels(\n", ".Labels = try setLabels(\n                        labels,\n" },
-        .{ "!isOwned(labels, network_value.Labels, network_label, network.key)", "!labelIs(network_value.Labels, network_label, network.key)" },
     });
     // Dirty or oversized event frames must not grow the subscriber's memory.
     patchDockerz(b, dep, overlay, system, &.{

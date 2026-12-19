@@ -139,6 +139,7 @@ const MockRouteResponse = struct {
     expected_target: []const u8,
     status: std.http.Status = .ok,
     body: []const u8,
+    stall: bool = false,
 };
 
 fn runMockRouteServer(
@@ -159,6 +160,16 @@ fn runMockRouteServer(
         var req = try server.receiveHead();
         try std.testing.expectEqual(expected.expected_method, req.head.method);
         try std.testing.expectEqualStrings(expected.expected_target, req.head.target);
+        if (expected.stall) {
+            var chunk_buf: [64]u8 = undefined;
+            var response = try req.respondStreaming(&chunk_buf, .{
+                .respond_options = .{ .keep_alive = false },
+            });
+            try response.writer.writeAll("partial");
+            try response.flush();
+            try std.testing.expectError(error.EndOfStream, reader.interface.peek(1));
+            continue;
+        }
         try req.respond(expected.body, .{ .status = expected.status, .keep_alive = false });
     }
 }
@@ -181,6 +192,87 @@ test "Docker route handlers return 503 when Docker is disabled" {
             .message = "Docker integration is disabled; configure docker in config.json to enable it.",
         },
     });
+}
+
+test "Docker logs snapshots separate channels, handle TTY and bound output and read time" {
+    const DockerService = @import("../../../features/docker/service.zig").Service;
+    const containers = @import("containers.zig");
+    const io = std.testing.io;
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+
+    const big: [32 * 1024 + 1]u8 = @splat('x');
+    const inspect = "/v1.55/containers/job/json";
+    const logs = "/v1.55/containers/job/logs?stdout=true&stderr=true&follow=false&timestamps=true";
+    const responses = [_]MockRouteResponse{
+        .{ .expected_method = .GET, .expected_target = "/version", .body = "{\"ApiVersion\":\"1.55\",\"MinAPIVersion\":\"1.44\"}" },
+        .{ .expected_method = .GET, .expected_target = inspect, .body = "{\"Config\":{\"Tty\":false}}" },
+        .{
+            .expected_method = .GET,
+            .expected_target = logs ++ "&tail=1",
+            .body = "\x01\x00\x00\x00\x00\x00\x00\x04out\n\x02\x00\x00\x00\x00\x00\x00\x02\xff\n",
+        },
+        .{ .expected_method = .GET, .expected_target = inspect, .body = "{\"Config\":{\"Tty\":true}}" },
+        .{ .expected_method = .GET, .expected_target = logs ++ "&tail=500", .body = &big },
+        .{ .expected_method = .GET, .expected_target = inspect, .status = .not_found, .body = "{\"message\":\"No such container\"}" },
+        .{ .expected_method = .GET, .expected_target = inspect, .body = "{\"Config\":{\"Tty\":true}}" },
+        .{ .expected_method = .GET, .expected_target = logs ++ "&tail=100", .body = "", .stall = true },
+        .{ .expected_method = .GET, .expected_target = "/version", .body = "{\"ApiVersion\":\"1.55\",\"MinAPIVersion\":\"1.44\"}" },
+    };
+    var engine = try io.concurrent(runMockRouteServer, .{ io, &listener, &responses });
+    defer _ = engine.cancel(io) catch {};
+
+    var service = try DockerService.init(std.testing.allocator, io, .{
+        .tcp = .{ .host = "127.0.0.1", .port = listener.socket.address.getPort() },
+        .pool_size = 1,
+    });
+    defer service.deinit();
+
+    for ([_][]const u8{ "0", "501", "-1", "all" }) |bad_tail| {
+        var wt = httpz.testing.init(.{});
+        defer wt.deinit();
+        wt.param("id", "job");
+        wt.query("tail", bad_tail);
+        try std.testing.expectError(error.InvalidRequest, containers.logsService(&service, wt.req, wt.res));
+    }
+    {
+        var wt = httpz.testing.init(.{});
+        defer wt.deinit();
+        wt.param("id", "job");
+        wt.query("tail", "1");
+        try containers.logsService(&service, wt.req, wt.res);
+        try wt.expectStatus(200);
+        try wt.expectHeader("Cache-Control", "no-store");
+        try wt.expectJson(.{ .stdout = "out\n", .stderr = "\u{fffd}\n", .truncated = false });
+    }
+    {
+        var wt = httpz.testing.init(.{});
+        defer wt.deinit();
+        wt.param("id", "job");
+        wt.query("tail", "500");
+        try containers.logsService(&service, wt.req, wt.res);
+        try wt.expectStatus(200);
+        try wt.expectJson(.{ .stdout = big[0 .. big.len - 1], .stderr = "", .truncated = true });
+    }
+    {
+        var wt = httpz.testing.init(.{});
+        defer wt.deinit();
+        wt.param("id", "job");
+        try containers.logsService(&service, wt.req, wt.res);
+        try wt.expectStatus(404);
+    }
+    {
+        var wt = httpz.testing.init(.{});
+        defer wt.deinit();
+        wt.param("id", "job");
+        try std.testing.expectError(error.DockerTimeout, containers.logsService(&service, wt.req, wt.res));
+        // A timed-out read must release the only Docker client slot.
+        var diag = emptyDiagnostic();
+        var lease = try service.acquire(&diag);
+        lease.release();
+        try engine.await(io);
+    }
 }
 
 test "Docker route handlers execute system, container, image, network, and volume calls" {
@@ -214,7 +306,7 @@ test "Docker route handlers execute system, container, image, network, and volum
         },
         .{
             .expected_method = .POST,
-            .expected_target = "/v1.55/containers/prune",
+            .expected_target = "/v1.55/containers/prune?filters=%7B%7D",
             .body = "{\"ContainersDeleted\":[],\"SpaceReclaimed\":0}",
         },
         .{

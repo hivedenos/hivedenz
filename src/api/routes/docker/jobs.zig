@@ -4,11 +4,26 @@ const compose = @import("dockerz").compose;
 const App = @import("../../../app.zig").App;
 const Service = @import("../../../features/docker/service.zig").Service;
 const jobs = @import("../../../features/docker/jobs.zig");
+const docker_logs = @import("../../../features/docker/logs.zig");
 const types = @import("../../../features/docker/types.zig");
 const http = @import("http.zig");
 
 pub const status_path = "/api/v1/docker/jobs/";
-const Action = enum { pull, disk_usage, up, down, status };
+const Action = enum { pull, disk_usage, up, down, container_wait, status };
+
+const ContainerWaitBody = struct {
+    condition: ?[]const u8 = null,
+    tail: ?u32 = null,
+    timeout_seconds: ?u32 = null,
+};
+
+fn parseWaitCondition(value: ?[]const u8) !jobs.WaitCondition {
+    const raw = value orelse return .not_running;
+    if (std.mem.eql(u8, raw, "not-running")) return .not_running;
+    if (std.mem.eql(u8, raw, "next-exit")) return .next_exit;
+    if (std.mem.eql(u8, raw, "removed")) return .removed;
+    return error.InvalidRequest;
+}
 
 pub fn handle(comptime action: Action) httpz.Action(*App) {
     return struct {
@@ -53,6 +68,28 @@ fn serve(comptime action: Action, service: *Service, req: *httpz.Request, res: *
             const name = try service.allocator.dupe(u8, project);
             const status = worker.submit(.{ .compose_down = name }) catch |err| {
                 service.allocator.free(name);
+                return err;
+            };
+            try accepted(req, res, status);
+        },
+        .container_wait => {
+            const id = try http.pathParam(req, "id");
+            const body = try http.optionalBody(req, ContainerWaitBody);
+            const condition = try parseWaitCondition(body.condition);
+            const tail = body.tail orelse docker_logs.tail_default;
+            if (tail == 0 or tail > docker_logs.tail_max) return error.InvalidRequest;
+            const timeout_seconds = body.timeout_seconds orelse jobs.wait_timeout_default_seconds;
+            if (timeout_seconds == 0 or timeout_seconds > jobs.wait_timeout_max_seconds) {
+                return error.InvalidRequest;
+            }
+            const container_id = try service.allocator.dupe(u8, id);
+            const status = worker.submit(.{ .container_wait = .{
+                .container_id = container_id,
+                .condition = condition,
+                .tail = tail,
+                .timeout_seconds = timeout_seconds,
+            } }) catch |err| {
+                service.allocator.free(container_id);
                 return err;
             };
             try accepted(req, res, status);
@@ -242,6 +279,103 @@ test "Docker Compose job consumes a validated definition after the request is re
                 .operation = "stop",
                 .error_code = "UnexpectedHttpStatus",
             }},
+        },
+    });
+    try mock.await(io);
+}
+
+test "Docker container wait job captures exit code, daemon error, and final logs" {
+    const io = std.testing.io;
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+
+    const replies = [_]Reply{
+        .{ .target = "/version", .body = "{\"ApiVersion\":\"1.55\",\"MinAPIVersion\":\"1.44\"}" },
+        .{ .method = .POST, .target = "/v1.55/containers/migrate/wait?condition=not-running", .body = "{\"StatusCode\":23,\"Error\":{\"Message\":\"oom killed\"}}" },
+        .{ .target = "/v1.55/containers/migrate/json", .body = "{\"Config\":{\"Tty\":false}}" },
+        .{
+            .target = "/v1.55/containers/migrate/logs?stdout=true&stderr=true&follow=false&timestamps=true&tail=50",
+            .body = "\x01\x00\x00\x00\x00\x00\x00\x05done\n\x02\x00\x00\x00\x00\x00\x00\x02\xff\n",
+        },
+        .{ .method = .POST, .target = "/v1.55/containers/ephemeral/wait?condition=removed", .body = "{\"StatusCode\":0}" },
+        .{ .target = "/v1.55/containers/ephemeral/json", .status = .not_found, .body = "{\"message\":\"No such container\"}" },
+    };
+    var mock = try io.concurrent(mockEngine, .{ io, &listener, &replies });
+    defer mock.cancel(io) catch {};
+
+    var service = try Service.init(std.testing.allocator, io, .{
+        .tcp = .{ .host = "127.0.0.1", .port = listener.socket.address.getPort() },
+    });
+    defer service.deinit();
+
+    // Validation edge cases: bad condition, tail out of bounds, timeout out of bounds.
+    for ([_][]const u8{
+        "{\"condition\":\"running\"}",
+        "{\"tail\":0}",
+        "{\"tail\":501}",
+        "{\"timeout_seconds\":0}",
+        "{\"timeout_seconds\":121}",
+    }) |bad| {
+        var wt = httpz.testing.init(.{});
+        defer wt.deinit();
+        wt.param("id", "migrate");
+        wt.header("content-type", "application/json");
+        wt.body(bad);
+        try std.testing.expectError(error.InvalidRequest, serve(.container_wait, &service, wt.req, wt.res));
+    }
+
+    const wait_id = blk: {
+        var wt = httpz.testing.init(.{});
+        defer wt.deinit();
+        wt.param("id", "migrate");
+        wt.header("content-type", "application/json");
+        wt.json(.{ .condition = "not-running", .tail = 50, .timeout_seconds = 10 });
+        try serve(.container_wait, &service, wt.req, wt.res);
+        try wt.expectStatus(202);
+        const id = (try wt.getJson()).object.get("id").?.string;
+        break :blk id[0..@sizeOf(jobs.Id)].*;
+    };
+    try expectFinished(&service, wait_id, .{
+        .id = @as([]const u8, &wait_id),
+        .kind = "container_wait",
+        .state = "succeeded",
+        .progress_events = @as(u64, 0),
+        .result = .{
+            .container_id = "migrate",
+            .condition = "not-running",
+            .exit_code = @as(i64, 23),
+            .error_message = "oom killed",
+            .stdout = "done\n",
+            .stderr = "\u{fffd}\n",
+            .logs_truncated = false,
+        },
+    });
+
+    const removed_id = blk: {
+        var wt = httpz.testing.init(.{});
+        defer wt.deinit();
+        wt.param("id", "ephemeral");
+        wt.header("content-type", "application/json");
+        wt.json(.{ .condition = "removed" });
+        try serve(.container_wait, &service, wt.req, wt.res);
+        try wt.expectStatus(202);
+        const id = (try wt.getJson()).object.get("id").?.string;
+        break :blk id[0..@sizeOf(jobs.Id)].*;
+    };
+    try expectFinished(&service, removed_id, .{
+        .id = @as([]const u8, &removed_id),
+        .kind = "container_wait",
+        .state = "succeeded",
+        .progress_events = @as(u64, 0),
+        .result = .{
+            .container_id = "ephemeral",
+            .condition = "removed",
+            .exit_code = @as(i64, 0),
+            .stdout = "",
+            .stderr = "",
+            .logs_truncated = false,
+            .logs_error = "DockerNotFound",
         },
     });
     try mock.await(io);

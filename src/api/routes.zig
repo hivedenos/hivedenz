@@ -142,6 +142,9 @@ pub fn register(
     try router.tryPost(containers_path, docker_containers.create, .{});
     try router.tryPost(containers_path ++ "/prune", docker_containers.prune, .{});
     try router.tryGet(container_item, docker_containers.get, .{});
+    try router.tryGet(container_item ++ "/logs", docker_containers.logs, .{});
+    try router.tryGet(container_item ++ "/logs/follow", @import("routes/docker/log_stream.zig").handle, .{});
+    try router.tryPost(container_item ++ "/wait", docker_jobs.handle(.container_wait), .{});
     try router.tryPost(container_item ++ "/start", docker_containers.start, .{});
     try router.tryPost(container_item ++ "/stop", docker_containers.stop, .{});
     try router.tryPost(container_item ++ "/restart", docker_containers.restart, .{});

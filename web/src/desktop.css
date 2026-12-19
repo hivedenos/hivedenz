@@ -117,6 +117,7 @@ summary { cursor: pointer; }
 .pinned-app-link:hover { text-decoration: none; background: var(--desktop-surface); }
 .pinned-app > button { min-width: 40px; min-height: 40px; }
 .docker-content { overflow-wrap: anywhere; }
+.docker-log-output { max-height: 18rem; white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; }
 .docker-state { max-width: 100%; height: auto; min-height: var(--badge-height); }
 .docker-state .mantine-Badge-label { white-space: normal; }
 .docker-entries { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--desktop-edge); }

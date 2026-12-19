@@ -87,20 +87,23 @@ Open **Docker Manager** from the desktop or dock. **Containers** includes stoppe
 
 Compose resolves relative references from `compose_root`. Its client config, including any private registry credentials configured by the administrator, is read from `.docker` under that directory. The daemon’s environment and implicit `.env` files are not used; declare required values explicitly or use explicit Compose file references. Saved YAML can contain secrets, so restrict directory access and handle its backups accordingly.
 
+To read logs, open **View logs** in the container inspector or select a service container under **Stack logs** on a managed or external stack. Each snapshot requests the last 100 lines with timestamps and stops if either output channel exceeds 32 KiB. Standard output and standard error appear separately unless the container uses a TTY, which merges them. **Refresh logs** requests a new snapshot. **Follow logs** shows new output as it arrives; **Stop following**, closing the viewer, or switching containers ends the session. The server allows one live session at a time for up to 60 seconds or 2 MiB of output. Restart following to open a new session. If a reverse proxy buffers responses, disable buffering for the follow endpoint. Treat logs as sensitive: applications can write credentials or other private data to them.
+
 Pin a web UI with a name, an icon, and its HTTP(S) URL. Pins are stored in the browser for that Hivedenz origin, separately from the API token.
 
 ## Implemented surfaces
 
 | Area | Behavior |
 | --- | --- |
-| Desktop | Separate Storage Manager and Docker Manager launchers, pinned web apps, dock, movable/minimizable windows, and responsive navigation. |
-| Docker | Container inventory and lifecycle actions, externally managed Compose project discovery, durable stack drafts, and reviewed deployments. |
+| Desktop | Separate Storage Manager and Docker Manager launchers, host health alert summary, pinned web apps, dock, movable/minimizable windows, and responsive navigation. |
+| Docker | Container inventory, lifecycle actions, one-shot exit results, recent and live container and stack logs, disk usage and reviewed image/volume/container cleanup, external Compose project discovery, durable stack drafts, and reviewed deployments. |
 | Drives and partitions | Device search and inspection, partition inventory, and reviewed GPT creation/deletion. SnapRAID reservations are distinguished from current parity coverage. |
 | Mounts and pools | Mount an existing filesystem by device or partition; opt in to filesystem details; review unmounts and mergerfs creation or live updates. |
 | Disk images | Attach existing images, inspect current daemon attachments, and review release requests. A release accepted by the daemon is not proof of detachment. |
 | Format storage | Inspect eligible ext4 targets, review the exact target and confirm erasure, then track the job by ID. Includes the special replacement-format preview for an approved SnapRAID recovery. |
 | Protection | Inspect SnapRAID observations, reservations, and task history. Preview and confirm changes and jobs using backend state; configuration, maintenance, and recovery have separate reviews. |
 | Capabilities | Browse kernel filesystem support, mount policy, formatter enablement, mergerfs prerequisites, and SnapRAID availability separately. |
+| Alerts | Live host health summary on the Desktop, Storage Manager overview, and Alerts view combining low disk space, SnapRAID disk/array health, and Docker workload failures. |
 
 ## Backend boundaries
 

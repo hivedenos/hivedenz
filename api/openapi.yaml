@@ -182,6 +182,89 @@ paths:
         "204": { description: Container or link removed. }
         default: { $ref: "#/components/responses/Error" }
 
+  /docker/containers/{id}/logs:
+    parameters:
+      - $ref: "#/components/parameters/DockerContainerId"
+    get:
+      operationId: readDockerContainerLogs
+      description: >
+        Returns a timestamped snapshot without following the stream. TTY
+        containers report merged output in stdout. Reading stops if either
+        channel exceeds 32 KiB. Log output can contain secrets.
+      parameters:
+        - name: tail
+          in: query
+          description: Number of recent lines to request from Docker.
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+      responses:
+        "200":
+          description: Recent container output. Invalid UTF-8 bytes are replaced.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [stdout, stderr, truncated]
+                properties:
+                  stdout: { type: string }
+                  stderr: { type: string }
+                  truncated: { type: boolean }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/containers/{id}/logs/follow:
+    parameters:
+      - $ref: "#/components/parameters/DockerContainerId"
+    get:
+      operationId: followDockerContainerLogs
+      description: >
+        Follows timestamped Docker output after requesting the last 100 lines.
+        Server-sent events named stdout and stderr carry base64-encoded bytes;
+        TTY output is merged into stdout. An end event carries eof, limit,
+        not-found, or engine-error. The server allows one live session at a
+        time and closes it after 60 seconds or 2 MiB of Docker output. A
+        disconnected or expired stream can end without an end event.
+      responses:
+        "200":
+          description: A stream of log events. Log output can contain secrets.
+          content:
+            text/event-stream:
+              schema: { type: string }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/containers/{id}/wait:
+    parameters:
+      - $ref: "#/components/parameters/DockerContainerId"
+    post:
+      operationId: waitDockerContainer
+      description: >
+        Queues a background job that waits for a container to reach the
+        requested exit condition, then captures its exit code, any daemon wait
+        error, and a bounded final log snapshot (up to 16 KiB per channel).
+        A nonzero exit code completes the job with state succeeded and reports
+        exit_code in the result. Poll GET /docker/jobs/{id} for the outcome.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                condition:
+                  enum: [not-running, next-exit, removed]
+                  default: not-running
+                tail:
+                  type: integer
+                  minimum: 1
+                  maximum: 500
+                  default: 100
+                timeout_seconds:
+                  type: integer
+                  minimum: 1
+                  maximum: 120
+                  default: 60
+      responses:
+        "202": { $ref: "#/components/responses/DockerJobAccepted" }
+        default: { $ref: "#/components/responses/Error" }
+
   /docker/containers/{id}/start:
     parameters:
       - $ref: "#/components/parameters/DockerContainerId"
@@ -2172,6 +2255,8 @@ components:
         RepoDigests: { type: [array, "null"], items: { type: string } }
         Created: { type: [integer, string] }
         Size: { type: integer }
+        SharedSize: { type: [integer, "null"] }
+        Containers: { type: [integer, "null"] }
         Labels: { anyOf: [{ $ref: "#/components/schemas/DockerStringMap" }, { type: "null" }] }
 
     DockerImageDeletion:
@@ -2230,6 +2315,7 @@ components:
     DockerMount:
       type: object
       properties:
+        Name: { type: [string, "null"] }
         Destination: { type: [string, "null"] }
         Source: { type: [string, "null"] }
         Type: { type: [string, "null"] }
@@ -2247,6 +2333,7 @@ components:
           type: [array, "null"]
           items: { type: string }
         Image: { type: [string, "null"] }
+        ImageID: { type: [string, "null"] }
         State: { type: [string, "null"] }
         Status: { type: [string, "null"] }
         Health:
@@ -2288,6 +2375,11 @@ components:
           type: [object, "null"]
           properties:
             Status: { type: [string, "null"] }
+            ExitCode: { type: [integer, "null"], format: int64 }
+            Error: { type: [string, "null"] }
+            OOMKilled: { type: [boolean, "null"] }
+            StartedAt: { type: [string, "null"] }
+            FinishedAt: { type: [string, "null"] }
             Health:
               anyOf:
                 - { $ref: "#/components/schemas/DockerHealth" }
@@ -2330,7 +2422,7 @@ components:
       required: [id, kind, state, progress_events]
       properties:
         id: { type: string, pattern: "^[0-9a-f]{32}$" }
-        kind: { enum: [image_pull, disk_usage, compose_up, compose_down, stack_deploy, stack_teardown] }
+        kind: { enum: [image_pull, disk_usage, compose_up, compose_down, stack_deploy, stack_teardown, container_wait] }
         state: { enum: [queued, running, succeeded, failed] }
         progress_events:
           type: integer
@@ -2342,9 +2434,11 @@ components:
         result:
           type: object
           description: >
-            Docker disk usage, or a Compose report with created_containers and
-            created_networks counts and cleanup_errors. A failed Compose job can
-            include a report.
+            Docker disk usage, a Compose report with created_containers and
+            created_networks counts and cleanup_errors, or a container_wait
+            result with container_id, condition, exit_code, optional
+            error_message, stdout, stderr, logs_truncated, and optional
+            logs_error. A failed Compose job can include a report.
           additionalProperties: true
 
     SnapraidMemberships:

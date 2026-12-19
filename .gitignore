@@ -2,3 +2,6 @@
 zig-out/
 zig-pkg/
 .vscode/
+sketches/
+.hermes/
+features.md

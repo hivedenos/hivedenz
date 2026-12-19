@@ -6,16 +6,40 @@ const Allocator = std.mem.Allocator;
 const compose = dockerz.compose;
 const stacks = @import("stacks.zig");
 const ComposeCli = @import("compose_cli.zig").Cli;
+const docker_logs = @import("logs.zig");
 
 const queue_capacity = 8;
 const history_capacity = 16;
 const result_limit = 256 * 1024;
 const pull_timeout = deadline(120);
 const disk_timeout = deadline(30);
+const wait_logs_timeout = deadline(4);
+pub const wait_timeout_default_seconds: u32 = 60;
+pub const wait_timeout_max_seconds: u32 = 120;
+
+// Worst-case JSON escaping (\u00xx = 6x) of both log channels must fit inside result_limit.
+comptime {
+    std.debug.assert(2 * docker_logs.job_channel_max_bytes * 6 + 4096 <= result_limit);
+}
 
 pub const Id = [32]u8;
-pub const Kind = enum { image_pull, disk_usage, compose_up, compose_down, stack_deploy, stack_teardown };
+pub const Kind = enum {
+    image_pull,
+    disk_usage,
+    compose_up,
+    compose_down,
+    stack_deploy,
+    stack_teardown,
+    container_wait,
+};
 pub const StackWork = struct { arena: std.heap.ArenaAllocator, deployment: stacks.Deployment };
+pub const WaitCondition = dockerz.engine.containers.WaitCondition;
+pub const ContainerWaitWork = struct {
+    container_id: []const u8,
+    condition: WaitCondition = .not_running,
+    tail: u32 = docker_logs.tail_default,
+    timeout_seconds: u32 = wait_timeout_default_seconds,
+};
 pub const Input = union(Kind) {
     image_pull: []const u8,
     disk_usage,
@@ -23,6 +47,7 @@ pub const Input = union(Kind) {
     compose_down: []const u8,
     stack_deploy: StackWork,
     stack_teardown: StackWork,
+    container_wait: ContainerWaitWork,
 };
 
 pub const Status = struct {
@@ -64,6 +89,7 @@ const Work = struct {
             .image_pull, .compose_down => |text| allocator.free(text),
             .compose_up => |*project| project.deinit(),
             .stack_deploy, .stack_teardown => |*deployment| deployment.arena.deinit(),
+            .container_wait => |wait| allocator.free(wait.container_id),
             .disk_usage => {},
         }
     }
@@ -280,6 +306,51 @@ pub const Worker = struct {
                 }
                 status.result_json = try self.encode(ComposeResult{ .report = &report });
             },
+            .container_wait => |wait| {
+                const waited = lease.client.containers().wait(wait.container_id, .{
+                    .condition = wait.condition,
+                    .timeout = deadline(@intCast(wait.timeout_seconds)),
+                }) catch |err| {
+                    return lease.captureError(err, null);
+                };
+                defer waited.deinit();
+
+                var arena = std.heap.ArenaAllocator.init(self.allocator);
+                defer arena.deinit();
+
+                var logs_stdout: []const u8 = "";
+                var logs_stderr: []const u8 = "";
+                var logs_truncated = false;
+                var logs_error: ?[]const u8 = null;
+
+                if (docker_logs.captureLease(
+                    arena.allocator(),
+                    self.io,
+                    &lease,
+                    wait.container_id,
+                    wait.tail,
+                    docker_logs.job_channel_max_bytes,
+                    wait_logs_timeout,
+                    null,
+                )) |snapshot| {
+                    logs_stdout = snapshot.stdout;
+                    logs_stderr = snapshot.stderr;
+                    logs_truncated = snapshot.truncated;
+                } else |err| {
+                    logs_error = @errorName(err);
+                }
+
+                status.result_json = try self.encode(ContainerWaitResult{
+                    .container_id = wait.container_id,
+                    .condition = conditionWireValue(wait.condition),
+                    .exit_code = waited.value.StatusCode,
+                    .error_message = if (waited.value.Error) |details| details.Message else null,
+                    .stdout = logs_stdout,
+                    .stderr = logs_stderr,
+                    .logs_truncated = logs_truncated,
+                    .logs_error = logs_error,
+                });
+            },
         }
     }
 
@@ -315,6 +386,25 @@ pub const Worker = struct {
         return self.allocator.dupe(u8, writer.buffered());
     }
 };
+
+const ContainerWaitResult = struct {
+    container_id: []const u8,
+    condition: []const u8,
+    exit_code: i64,
+    error_message: ?[]const u8 = null,
+    stdout: []const u8,
+    stderr: []const u8,
+    logs_truncated: bool,
+    logs_error: ?[]const u8 = null,
+};
+
+fn conditionWireValue(condition: WaitCondition) []const u8 {
+    return switch (condition) {
+        .not_running => "not-running",
+        .next_exit => "next-exit",
+        .removed => "removed",
+    };
+}
 
 const ComposeResult = struct {
     report: *const compose.Report,

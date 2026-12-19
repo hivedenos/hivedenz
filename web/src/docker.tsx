@@ -1,16 +1,19 @@
-import { Alert, Badge, Button, Code, Group, Modal, Paper, Skeleton, Stack, Table, Text, Textarea, TextInput, Title } from '@mantine/core';
+import { Alert, Badge, Button, Code, Group, Modal, NativeSelect, Paper, Skeleton, Stack, Table, Text, Textarea, TextInput, Title } from '@mantine/core';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, Plus, Search } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import type { RefObject } from 'react';
 import { Link, Navigate, Route, Routes, useLocation, useParams, useSearchParams } from 'react-router-dom';
 import { ApiError, useStorage } from './api';
+import { readLogStream } from './docker-log-stream';
+import DockerDiskUsage from './docker-storage';
 import type { components } from './schema';
 import { ErrorNotice } from './ui';
 
 type Container = components['schemas']['DockerContainer'] & { Id: string };
 type StackSummary = components['schemas']['DockerStack'];
 type StackDetail = components['schemas']['DockerStackDetail'];
+type InventoryState = { isPending: boolean; error: unknown; refetch: () => void };
 type Draft = { project: string; yaml: string; revision: number };
 type EditDraft = (value: Draft | null, expected?: Draft) => void;
 const composeProject = 'com.docker.compose.project';
@@ -148,9 +151,10 @@ export default function DockerManager({ pinApp, dirtyRef }: { pinApp: () => void
         <DockerQueryState pending={stacks.isPending} error={stacks.error} retry={() => void stacks.refetch()} />
         <StackEditor draft={drafts.get('')} onChange={(draft, expected) => updateDraft('', draft, expected)} disabled={!canCreate} />
       </>} />
-      <Route path="/docker/stacks/managed/:project" element={<ManagedStack drafts={drafts} updateDraft={updateDraft} managed={managed} disabled={disabled} canDeploy={!!ping.data?.ok && !ping.isError && !stacks.isError} />} />
+      <Route path="/docker/stacks/managed/:project" element={<ManagedStack drafts={drafts} updateDraft={updateDraft} managed={managed} inventory={inventory} containers={containers} disabled={disabled} canDeploy={!!ping.data?.ok && !ping.isError && !stacks.isError} />} />
       <Route path="/docker/stacks/external/:project" element={<ExternalStack groups={external} pending={inventory.isPending || stacks.isPending} error={inventory.error || (!storeDisabled && stacks.error)} retry={() => { void inventory.refetch(); void stacks.refetch(); }} />} />
       <Route path="/docker/containers" element={<Containers containers={containers} managed={managedByEngine} hasStackData={canIdentifyExternal} pending={inventory.isPending} error={inventory.error} retry={() => void inventory.refetch()} />} />
+      <Route path="/docker/storage" element={<DockerDiskUsage containers={containers} />} />
       <Route path="/docker" element={<Navigate to={stacksPath} replace />} />
       <Route path="*" element={<Alert title="Page not found">This Docker page does not exist. <Link to={stacksPath}>Return to Compose stacks</Link>.</Alert>} />
     </Routes>}
@@ -173,21 +177,35 @@ function ExternalStack({ groups, pending, error, retry }: { groups: Map<string, 
         <ContainerStatus state={container.State} health={container.Health?.Status} status={container.Status} />
       </li>)}</ul>
       <Group><Button component={Link} to={`${containersPath}?project=${encodeURIComponent(project ?? '')}`} variant="default">View containers</Button></Group>
+      <StackLogs key={project} containers={group} />
     </> : !pending && !error && <Alert title="Stack not found">This external Compose project is no longer present in the container inventory.</Alert>}
   </Stack>;
 }
 
-function ManagedStack({ drafts, updateDraft, managed, disabled, canDeploy }: { drafts: ReadonlyMap<string, Draft>; updateDraft: (project: string, value: Draft | null, expected?: Draft) => void; managed: StackSummary[]; disabled: boolean; canDeploy: boolean }) {
+function ManagedStack({ drafts, updateDraft, managed, inventory, containers, disabled, canDeploy }: {
+  drafts: ReadonlyMap<string, Draft>;
+  updateDraft: (project: string, value: Draft | null, expected?: Draft) => void;
+  managed: StackSummary[];
+  inventory: InventoryState;
+  containers: Container[];
+  disabled: boolean;
+  canDeploy: boolean;
+}) {
   const { project = '' } = useParams();
   const { client, request } = useStorage();
   const detail = useQuery({ queryKey: detailKey(project), queryFn: ({ signal }) => request(client.GET('/docker/stacks/{project}', { params: { path: { project } }, signal })) });
   const summary = managed.find(stack => stack.project === project);
+  const engineProject = detail.data?.engine_project;
   const needsRevision = detail.data && summary && summary.revision > detail.data.revision ? summary.revision : null;
   useEffect(() => { if (needsRevision != null) void detail.refetch(); }, [needsRevision, detail.refetch]);
   return <>
     {!detail.data && <BackToStacks />}
     <DockerQueryState pending={detail.isPending} error={detail.error} retry={() => void detail.refetch()} />
-    {detail.data && <StackEditor key={project} saved={detail.data} summary={summary} draft={drafts.get(project)} onChange={(draft, expected) => updateDraft(project, draft, expected)} disabled={disabled} canDeploy={canDeploy} refreshing={needsRevision != null || detail.isError} />}
+    {detail.data && <>
+      <StackEditor key={project} saved={detail.data} summary={summary} draft={drafts.get(project)} onChange={(draft, expected) => updateDraft(project, draft, expected)} disabled={disabled} canDeploy={canDeploy} refreshing={needsRevision != null || detail.isError} />
+      <StackLogs key={project} containers={containers.filter(container => container.Labels?.[composeProject] === engineProject)}
+        pending={inventory.isPending} error={inventory.error} retry={() => void inventory.refetch()} />
+    </>}
   </>;
 }
 
@@ -281,6 +299,139 @@ function StackEditor({ saved, summary, draft, onChange, disabled, canDeploy, ref
   </Stack>;
 }
 
+function StackLogs({ containers, pending = false, error, retry }: {
+  containers: Container[];
+  pending?: boolean;
+  error?: unknown;
+  retry?: () => void;
+}) {
+  const titleId = useId();
+  const [selectedId, setSelectedId] = useState('');
+  const selected = containers.find(container => container.Id === selectedId);
+  return <Paper component="section" aria-labelledby={titleId} withBorder p="md">
+    <Stack gap="sm">
+      <Title id={titleId} order={3} size="h4">Stack logs</Title>
+      {retry && <DockerQueryState pending={pending} error={error} retry={retry} />}
+      {!containers.length && !pending && !error && <Text size="sm" c="dimmed">This stack has no containers to read logs from.</Text>}
+      {!!containers.length && <NativeSelect label="Container" description="Choose a service container to read its recent output."
+        value={selected?.Id ?? ''} onChange={event => setSelectedId(event.currentTarget.value)}
+        data={[{ value: '', label: 'Choose a container' }, ...containers.map(container => {
+          const service = container.Labels?.[composeService];
+          const name = containerName(container);
+          return { value: container.Id, label: service ? `${service} · ${name}` : name };
+        })]} />}
+      {selected && <ContainerLogs key={selected.Id} id={selected.Id} />}
+    </Stack>
+  </Paper>;
+}
+
+const logTail = 100;
+const liveChannelMaxChars = 32 * 1024;
+type LiveLog = { stdout: string; stderr: string; status: string; error?: Error };
+
+function ContainerLogs({ id }: { id: string }) {
+  const { client, request } = useStorage();
+  const controller = useRef<AbortController | null>(null);
+  const [following, setFollowing] = useState(false);
+  const [live, setLive] = useState<LiveLog | null>(null);
+  useEffect(() => () => controller.current?.abort(), []);
+  const logs = useQuery({
+    queryKey: ['docker', 'logs', id],
+    queryFn: ({ signal }) => request(client.GET('/docker/containers/{id}/logs', {
+      params: { path: { id }, query: { tail: logTail } }, signal,
+    })),
+    retry: false,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    gcTime: 0,
+  });
+  const snapshot = logs.data;
+  const output = live ?? snapshot;
+
+  async function follow() {
+    const session = new AbortController();
+    controller.current = session;
+    const buffer: LiveLog = { stdout: '', stderr: '', status: 'Connecting to live logs…' };
+    let frame: number | undefined;
+    setLive({ ...buffer });
+    setFollowing(true);
+    try {
+      const stream = await request(client.GET('/docker/containers/{id}/logs/follow', {
+        params: { path: { id } }, parseAs: 'stream', signal: session.signal,
+      }));
+      if (!stream) throw new Error('The server did not return a log stream.');
+      if (session.signal.aborted) return;
+      buffer.status = 'Following logs. Only the most recent output is kept.';
+      setLive({ ...buffer });
+      buffer.status = await readLogStream(stream, (channel, text) => {
+        if (!text || session.signal.aborted) return;
+        const recent = (buffer[channel] + text).slice(-liveChannelMaxChars);
+        const first = recent.charCodeAt(0);
+        buffer[channel] = first >= 0xdc00 && first <= 0xdfff ? recent.slice(1) : recent;
+        frame ??= requestAnimationFrame(() => {
+          frame = undefined;
+          if (!session.signal.aborted) setLive({ ...buffer });
+        });
+      });
+    } catch (error) {
+      buffer.status = 'Live logs stopped.';
+      buffer.error = error instanceof Error ? error : new Error('Could not read live logs.');
+    } finally {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      if (controller.current === session && !session.signal.aborted) {
+        controller.current = null;
+        setLive({ ...buffer });
+        setFollowing(false);
+      }
+    }
+  }
+
+  function stop() {
+    controller.current?.abort();
+    controller.current = null;
+    setFollowing(false);
+    setLive(current => current && { ...current, status: 'Live logs stopped.' });
+  }
+
+  return <Stack gap="xs">
+    <Group justify="space-between">
+      <Text size="sm" c="dimmed">Latest {logTail} lines requested. Logs may contain secrets.</Text>
+      <Group gap="xs">
+        <Button variant="default" size="compact-sm" disabled={following} loading={!live && logs.isFetching}
+          onClick={() => { setLive(null); void logs.refetch(); }}>Refresh logs</Button>
+        {following
+          ? <Button variant="default" size="compact-sm" onClick={stop}>Stop following</Button>
+          : <Button variant="default" size="compact-sm" onClick={() => void follow()}>Follow logs</Button>}
+      </Group>
+    </Group>
+    {live && <Text size="sm" role="status">{live.status}</Text>}
+    {!live && logs.isPending && <Text size="sm" role="status">Loading logs…</Text>}
+    <ErrorNotice error={live ? live.error : logs.error} />
+    {!live && logs.isError && snapshot && <Text size="sm" c="dimmed">Showing the last successful snapshot.</Text>}
+    {!live && snapshot?.truncated && <Alert color="orange" title="Output truncated">The snapshot reached the 32 KiB limit for one output channel.</Alert>}
+    {!live && snapshot && !snapshot.stdout && !snapshot.stderr && <Text size="sm" c="dimmed">Docker returned no output for this container.</Text>}
+    {output?.stdout && <LogOutput label="Standard output" text={output.stdout} follow={following} />}
+    {output?.stderr && <LogOutput label="Standard error" text={output.stderr} follow={following} />}
+  </Stack>;
+}
+
+function LogOutput({ label, text, follow }: { label: string; text: string; follow: boolean }) {
+  const labelId = useId();
+  const outputRef = useRef<HTMLElement>(null);
+  const pinned = useRef(true);
+  useEffect(() => {
+    if (follow && pinned.current && outputRef.current) outputRef.current.scrollTop = outputRef.current.scrollHeight;
+  }, [follow, text]);
+  function onScroll() {
+    const element = outputRef.current;
+    if (element) pinned.current = element.scrollHeight - element.scrollTop - element.clientHeight < 24;
+  }
+  return <Stack gap={4}>
+    <Text id={labelId} size="sm" fw={650}>{label}</Text>
+    <Code ref={outputRef} onScroll={onScroll} block role="region" aria-labelledby={labelId} tabIndex={0} className="docker-log-output">{text}</Code>
+  </Stack>;
+}
+
 function Containers({ containers, managed, hasStackData, pending, error, retry }: {
   containers: Container[];
   managed: Map<string, StackSummary>;
@@ -321,6 +472,110 @@ function Containers({ containers, managed, hasStackData, pending, error, retry }
   </Stack>;
 }
 
+type ContainerWaitResult = {
+  container_id: string;
+  condition: string;
+  exit_code: number;
+  error_message?: string;
+  stdout: string;
+  stderr: string;
+  logs_truncated: boolean;
+  logs_error?: string;
+};
+
+function parseWaitResult(raw: Record<string, unknown> | undefined): ContainerWaitResult | null {
+  if (!raw || typeof raw.exit_code !== 'number' || typeof raw.stdout !== 'string' || typeof raw.stderr !== 'string' || typeof raw.logs_truncated !== 'boolean') {
+    return null;
+  }
+  return {
+    container_id: typeof raw.container_id === 'string' ? raw.container_id : '',
+    condition: typeof raw.condition === 'string' ? raw.condition : 'not-running',
+    exit_code: raw.exit_code,
+    error_message: typeof raw.error_message === 'string' ? raw.error_message : undefined,
+    stdout: raw.stdout,
+    stderr: raw.stderr,
+    logs_truncated: raw.logs_truncated,
+    logs_error: typeof raw.logs_error === 'string' ? raw.logs_error : undefined,
+  };
+}
+
+function waitFailureMessage(code: string | undefined) {
+  switch (code) {
+    case 'DockerTimeout': return 'The container did not exit before the wait timeout.';
+    case 'DockerNotFound': return 'This container is no longer available.';
+    case 'DockerUnavailable': return 'Docker daemon became unreachable while waiting.';
+    default: return code ? `Wait failed (${code}).` : 'Wait did not complete.';
+  }
+}
+
+function ContainerWaitSection({ id, onComplete }: { id: string; onComplete: () => void }) {
+  const { client, request } = useStorage();
+  const [jobId, setJobId] = useState<string | null>(null);
+  const settledRef = useRef<string | null>(null);
+  const submit = useMutation({
+    mutationFn: () => request(client.POST('/docker/containers/{id}/wait', {
+      params: { path: { id } },
+      body: { condition: 'not-running', tail: logTail },
+    })),
+    onSuccess: job => {
+      settledRef.current = null;
+      setJobId(job.id);
+    },
+  });
+  const job = useQuery({
+    queryKey: ['docker', 'job', jobId],
+    queryFn: ({ signal }) => request(client.GET('/docker/jobs/{id}', {
+      params: { path: { id: jobId! } }, signal,
+    })),
+    enabled: jobId != null,
+    retry: false,
+    refetchInterval: query => {
+      const state = query.state.data?.state;
+      return !state || state === 'queued' || state === 'running' ? 1000 : false;
+    },
+    gcTime: 0,
+  });
+  const state = job.data?.state;
+  const waiting = submit.isPending || (jobId != null && !job.isError && (!state || state === 'queued' || state === 'running'));
+  useEffect(() => {
+    if (jobId && (state === 'succeeded' || state === 'failed') && settledRef.current !== jobId) {
+      settledRef.current = jobId;
+      onComplete();
+    }
+  }, [jobId, onComplete, state]);
+  const result = state === 'succeeded' ? parseWaitResult(job.data?.result) : null;
+  return <Paper component="section" aria-label="One-shot job result" withBorder p="md">
+    <Stack gap="xs">
+      <Group justify="space-between">
+        <div>
+          <Title order={3} size="h4">One-shot job result</Title>
+          <Text size="sm" c="dimmed">Wait for this container to exit and capture its exit code and final logs.</Text>
+        </div>
+        <Group gap="xs">
+          {waiting
+            ? <Button variant="default" size="compact-sm" onClick={() => setJobId(null)}>Stop waiting</Button>
+            : <Button variant="default" size="compact-sm" loading={submit.isPending} onClick={() => { submit.reset(); submit.mutate(); }}>Wait for exit</Button>}
+        </Group>
+      </Group>
+      {waiting && <Text size="sm" role="status">Waiting for container to exit…</Text>}
+      <ErrorNotice error={submit.error || job.error} />
+      {state === 'failed' && <Alert color="red" title="Could not capture exit result">{waitFailureMessage(job.data?.failure)}</Alert>}
+      {result && <Stack gap="xs">
+        <Group gap="xs">
+          <Badge variant="light" color={result.exit_code === 0 ? 'teal' : 'red'}>Exit code {result.exit_code}</Badge>
+          <Text size="xs" c="dimmed">Condition: <Code>{result.condition}</Code></Text>
+        </Group>
+        {result.error_message && <Alert color="red" title="Docker wait error">{result.error_message}</Alert>}
+        {result.logs_error && <Alert color="orange" title="Final logs unavailable">Docker returned the exit code, but final logs could not be read ({result.logs_error}).</Alert>}
+        {result.logs_truncated && <Alert color="orange" title="Final logs truncated">Final logs reached the 16 KiB limit for one output channel.</Alert>}
+        {!result.logs_error && !result.stdout && !result.stderr && <Text size="sm" c="dimmed">Container exited with no output.</Text>}
+        {result.stdout && <LogOutput label="Final standard output" text={result.stdout} follow={false} />}
+        {result.stderr && <LogOutput label="Final standard error" text={result.stderr} follow={false} />}
+      </Stack>}
+    </Stack>
+  </Paper>;
+}
+
 type ContainerAction = 'start' | 'stop' | 'restart';
 const actionLabels = { start: 'Start', stop: 'Stop', restart: 'Restart' };
 
@@ -329,6 +584,8 @@ function ContainerInspector({ selected, close }: { selected: Container; close: (
   const cache = useQueryClient();
   const [confirm, setConfirm] = useState<'stop' | 'restart' | null>(null);
   const [completed, setCompleted] = useState<ContainerAction | null>(null);
+  const [showLogs, setShowLogs] = useState(false);
+  const logsId = useId();
   const id = selected.Id;
   const path = { id };
   const key = ['docker', 'container', id];
@@ -372,13 +629,31 @@ function ContainerInspector({ selected, close }: { selected: Container; close: (
         <DockerQueryState pending={detail.isPending} error={detail.error} retry={() => void detail.refetch()} />
         {completed && <Alert color="teal" role="status">{actionLabels[completed]} completed for {name}.</Alert>}
         {detail.data && <>
-          <Group><ContainerStatus state={state} health={detail.data.State?.Health?.Status ?? selected.Health?.Status} status={selected.Status} /><Code>{id.slice(0, 12)}</Code></Group>
+          <Group>
+            <ContainerStatus state={state} health={detail.data.State?.Health?.Status ?? selected.Health?.Status} status={selected.Status} />
+            {(state === 'exited' || state === 'dead') && detail.data.State?.ExitCode != null && (
+              <Badge variant="light" color={detail.data.State.ExitCode === 0 ? 'teal' : 'red'}>Exit code {detail.data.State.ExitCode}</Badge>
+            )}
+            {detail.data.State?.OOMKilled && <Badge variant="light" color="red">OOM killed</Badge>}
+            <Code>{id.slice(0, 12)}</Code>
+          </Group>
+          {detail.data.State?.Error && <Alert color="red" title="Container error">{detail.data.State.Error}</Alert>}
           <Text size="sm">Image: <Code>{detail.data.Config?.Image ?? selected.Image}</Code></Text>
           <Group>
             <Button disabled={unavailable || (state !== 'exited' && state !== 'created')} loading={control.isPending} onClick={() => act('start')}>Start</Button>
             <Button variant="default" disabled={unavailable || !running} onClick={() => act('restart')}>Restart</Button>
             <Button variant="light" color="red" disabled={unavailable || !running} onClick={() => act('stop')}>Stop</Button>
           </Group>
+          <ContainerWaitSection id={id} onComplete={() => {
+            void cache.invalidateQueries({ queryKey: containersKey });
+            void cache.invalidateQueries({ queryKey: key });
+          }} />
+          <section aria-label="Container logs">
+            <Button variant="default" aria-expanded={showLogs} aria-controls={logsId} onClick={() => setShowLogs(open => !open)}>
+              {showLogs ? 'Hide logs' : 'View logs'}
+            </Button>
+            <div id={logsId} hidden={!showLogs}>{showLogs && <Stack mt="sm"><ContainerLogs id={id} /></Stack>}</div>
+          </section>
           <section aria-label="Ports"><Title order={3} size="h4" mb="xs">Ports</Title>
             {ports.length ? <Table><Table.Thead><Table.Tr><Table.Th>Container</Table.Th><Table.Th>Host binding</Table.Th></Table.Tr></Table.Thead>
               <Table.Tbody>{ports.map((port, index) => <Table.Tr key={index}><Table.Td>{port.PrivatePort}/{port.Type}</Table.Td><Table.Td>{port.PublicPort ? `${port.IP ? `${port.IP.includes(':') ? `[${port.IP}]` : port.IP}:` : ''}${port.PublicPort}` : 'Not published'}</Table.Td></Table.Tr>)}</Table.Tbody></Table> : <Text size="sm" c="dimmed">No ports reported.</Text>}

@@ -4,6 +4,7 @@ const dockerz = @import("dockerz");
 const App = @import("../../../app.zig").App;
 const DockerService = @import("../../../features/docker/service.zig").Service;
 const http = @import("http.zig");
+const docker_logs = @import("../../../features/docker/logs.zig");
 
 const engine_containers = dockerz.engine.containers;
 const models = dockerz.engine.models;
@@ -47,6 +48,10 @@ pub fn create(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
 
 pub fn get(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     return getService(&app.docker, req, res);
+}
+
+pub fn logs(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    return logsService(&app.docker, req, res);
 }
 
 pub fn start(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
@@ -155,6 +160,37 @@ pub fn getService(service: *DockerService, req: *httpz.Request, res: *httpz.Resp
     defer parsed.deinit();
 
     try http.writeJson(res, 200, parsed.value);
+}
+
+const log_deadline: std.Io.Timeout = .{
+    .duration = .{ .raw = .fromSeconds(4), .clock = .awake },
+};
+
+pub fn logsService(service: *DockerService, req: *httpz.Request, res: *httpz.Response) !void {
+    const id = try http.pathParam(req, "id");
+    const query = req.query() catch return error.InvalidRequest;
+    const tail = try http.queryU32(query, "tail") orelse docker_logs.tail_default;
+    if (tail == 0 or tail > docker_logs.tail_max) return error.InvalidRequest;
+    const pool = if (service.pool) |*pool| pool else return error.DockerDisabled;
+
+    var diag = http.emptyDiagnostic();
+    const snapshot = docker_logs.capturePool(
+        req.arena,
+        pool,
+        id,
+        tail,
+        docker_logs.snapshot_channel_max_bytes,
+        log_deadline,
+        &diag,
+    ) catch |err| switch (err) {
+        error.DockerTimeout, error.OutOfMemory, error.Canceled => return err,
+        else => {
+            http.fail(res, err, &diag);
+            return;
+        },
+    };
+
+    try http.writeJson(res, 200, snapshot);
 }
 
 pub fn startService(service: *DockerService, req: *httpz.Request, res: *httpz.Response) !void {
@@ -345,26 +381,9 @@ pub fn pruneService(service: *DockerService, req: *httpz.Request, res: *httpz.Re
     };
     defer lease.release();
 
-    // Call getJson directly because dockerz Containers.prune currently declares `!void`.
-    var target: std.Io.Writer.Allocating = .init(req.arena);
-    defer target.deinit();
-    try target.writer.writeAll("/containers/prune");
-
-    if (body.labels != null or body.exclude_labels != null) {
-        const filters = try std.json.Stringify.valueAlloc(req.arena, .{
-            .label = body.labels,
-            .@"label!" = body.exclude_labels,
-        }, .{ .emit_null_optional_fields = false });
-        try target.writer.writeAll("?filters=");
-        const component: std.Uri.Component = .{ .raw = filters };
-        try component.formatEscaped(&target.writer);
-    }
-
-    const parsed = lease.client.getJson(engine_containers.PruneResponse, .{
-        .target = target.writer.buffered(),
-        .versioned = true,
-        .method = .post,
-        .expected_status = .ok,
+    const parsed = lease.client.containers().prune(.{
+        .labels = body.labels,
+        .exclude_labels = body.exclude_labels,
     }) catch |err| {
         const mapped = lease.captureError(err, &diag);
         http.fail(res, mapped, &diag);
