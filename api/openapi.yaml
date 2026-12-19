@@ -25,6 +25,42 @@ paths:
                   ok: { type: boolean }
         default: { $ref: "#/components/responses/Error" }
 
+  /docker/system/version:
+    get:
+      operationId: getDockerVersion
+      responses:
+        "200":
+          description: Docker Engine version and API compatibility range.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  Version: { type: string }
+                  ApiVersion: { type: string }
+                  MinAPIVersion: { type: string }
+                  Os: { type: string }
+                  Arch: { type: string }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/system/info:
+    get:
+      operationId: getDockerInfo
+      responses:
+        "200":
+          description: Docker Engine system information; can contain host and daemon configuration.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ID: { type: string }
+                  Name: { type: string }
+                  ServerVersion: { type: string }
+                  Containers: { type: integer }
+                  Images: { type: integer }
+        default: { $ref: "#/components/responses/Error" }
+
   /docker/containers:
     get:
       operationId: listDockerContainers
@@ -32,6 +68,8 @@ paths:
         - name: all
           in: query
           schema: { type: boolean }
+        - $ref: "#/components/parameters/DockerLimit"
+        - $ref: "#/components/parameters/DockerFilters"
       responses:
         "200":
           description: Docker Engine container inventory.
@@ -44,6 +82,75 @@ paths:
                   items:
                     type: array
                     items: { $ref: "#/components/schemas/DockerContainer" }
+        default: { $ref: "#/components/responses/Error" }
+
+    post:
+      operationId: createDockerContainer
+      description: Creates but does not start a container. Host configuration can grant host-level access.
+      parameters:
+        - name: name
+          in: query
+          description: Overrides the name in the body.
+          schema: { $ref: "#/components/schemas/DockerIdentifier" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [config]
+              properties:
+                name: { $ref: "#/components/schemas/DockerIdentifier" }
+                config:
+                  type: object
+                  description: Docker Engine container configuration, using Engine field names.
+                  properties:
+                    Image: { type: string }
+                    Cmd: { type: array, items: { type: string } }
+                    Env: { type: array, items: { type: string } }
+                  additionalProperties: true
+                host_config: { type: object, additionalProperties: true }
+                networking_config:
+                  type: object
+                  properties:
+                    EndpointsConfig: { type: object, additionalProperties: true }
+      responses:
+        "201":
+          description: Container created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [Id, Warnings]
+                properties:
+                  Id: { type: string }
+                  Warnings: { type: array, items: { type: string } }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/containers/prune:
+    post:
+      operationId: pruneDockerContainers
+      description: Deletes stopped containers matching the supplied label filters; omitting filters can delete all stopped containers.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                labels: { type: array, items: { type: string } }
+                exclude_labels: { type: array, items: { type: string } }
+      responses:
+        "200":
+          description: Deleted container IDs and bytes reclaimed.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ContainersDeleted: { type: array, items: { type: string } }
+                  SpaceReclaimed: { type: integer }
         default: { $ref: "#/components/responses/Error" }
 
   /docker/containers/{id}:
@@ -59,11 +166,35 @@ paths:
               schema: { $ref: "#/components/schemas/DockerContainerDetail" }
         default: { $ref: "#/components/responses/Error" }
 
+    delete:
+      operationId: removeDockerContainer
+      parameters:
+        - $ref: "#/components/parameters/DockerForce"
+        - name: volumes
+          in: query
+          description: Also remove associated anonymous volumes.
+          schema: { type: boolean }
+        - name: link
+          in: query
+          description: Remove the specified legacy link instead of the container.
+          schema: { type: boolean }
+      responses:
+        "204": { description: Container or link removed. }
+        default: { $ref: "#/components/responses/Error" }
+
   /docker/containers/{id}/start:
     parameters:
       - $ref: "#/components/parameters/DockerContainerId"
     post:
       operationId: startDockerContainer
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                detach_keys: { type: string }
       responses:
         "204": { description: Container started. }
         default: { $ref: "#/components/responses/Error" }
@@ -73,6 +204,7 @@ paths:
       - $ref: "#/components/parameters/DockerContainerId"
     post:
       operationId: stopDockerContainer
+      requestBody: { $ref: "#/components/requestBodies/DockerStopOptions" }
       responses:
         "204": { description: Container stopped. }
         default: { $ref: "#/components/responses/Error" }
@@ -82,8 +214,403 @@ paths:
       - $ref: "#/components/parameters/DockerContainerId"
     post:
       operationId: restartDockerContainer
+      requestBody: { $ref: "#/components/requestBodies/DockerStopOptions" }
       responses:
         "204": { description: Container restarted. }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/containers/{id}/pause:
+    parameters: [{ $ref: "#/components/parameters/DockerContainerId" }]
+    post:
+      operationId: pauseDockerContainer
+      responses:
+        "204": { description: Container paused. }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/containers/{id}/unpause:
+    parameters: [{ $ref: "#/components/parameters/DockerContainerId" }]
+    post:
+      operationId: unpauseDockerContainer
+      responses:
+        "204": { description: Container unpaused. }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/containers/{id}/kill:
+    parameters: [{ $ref: "#/components/parameters/DockerContainerId" }]
+    post:
+      operationId: killDockerContainer
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                signal: { type: string, default: SIGKILL }
+      responses:
+        "204": { description: Signal sent. }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/containers/{id}/rename:
+    parameters: [{ $ref: "#/components/parameters/DockerContainerId" }]
+    post:
+      operationId: renameDockerContainer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name: { $ref: "#/components/schemas/DockerIdentifier" }
+      responses:
+        "204": { description: Container renamed. }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/images:
+    get:
+      operationId: listDockerImages
+      parameters:
+        - { $ref: "#/components/parameters/DockerFilters" }
+        - { name: all, in: query, schema: { type: boolean } }
+        - { name: shared_size, in: query, schema: { type: boolean } }
+        - { name: digests, in: query, schema: { type: boolean } }
+        - { name: manifests, in: query, schema: { type: boolean } }
+        - name: identity
+          in: query
+          description: Requires manifests=true.
+          schema: { type: boolean }
+      responses:
+        "200":
+          description: Local image inventory.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/DockerImage" } }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/images/search:
+    get:
+      operationId: searchDockerImages
+      parameters:
+        - name: term
+          in: query
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 2048 }
+        - { $ref: "#/components/parameters/DockerLimit" }
+        - { $ref: "#/components/parameters/DockerFilters" }
+      responses:
+        "200":
+          description: Registry search results.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name: { type: string }
+                        description: { type: string }
+                        star_count: { type: integer }
+                        is_official: { type: boolean }
+                        is_automated: { type: boolean }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/images/{id}:
+    parameters: [{ $ref: "#/components/parameters/DockerImageId" }]
+    get:
+      operationId: inspectDockerImage
+      parameters:
+        - { name: manifests, in: query, schema: { type: boolean } }
+        - name: platform
+          in: query
+          description: Engine platform selector as a JSON-encoded OCI platform object. Cannot be combined with manifests=true.
+          schema: { type: string, minLength: 1, maxLength: 2048 }
+      responses:
+        "200":
+          description: Image inspection data, including Engine-specific fields.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DockerImage" }
+        default: { $ref: "#/components/responses/Error" }
+    delete:
+      operationId: removeDockerImage
+      parameters:
+        - { $ref: "#/components/parameters/DockerForce" }
+        - name: no_prune
+          in: query
+          description: Keep untagged parent images.
+          schema: { type: boolean }
+      responses:
+        "200":
+          description: Deleted or untagged image references.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/DockerImageDeletion" } }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/images/{id}/history:
+    parameters: [{ $ref: "#/components/parameters/DockerImageId" }]
+    get:
+      operationId: getDockerImageHistory
+      responses:
+        "200":
+          description: Image layer history.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        Id: { type: string }
+                        Created: { type: integer }
+                        CreatedBy: { type: string }
+                        Tags: { type: [array, "null"], items: { type: string } }
+                        Size: { type: integer }
+                        Comment: { type: string }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/images/{id}/tag:
+    parameters: [{ $ref: "#/components/parameters/DockerImageId" }]
+    post:
+      operationId: tagDockerImage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [repo]
+              properties:
+                repo: { type: string, minLength: 1, maxLength: 255 }
+                tag: { $ref: "#/components/schemas/DockerIdentifier" }
+      responses:
+        "201": { description: Tag created. }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/images/prune:
+    post:
+      operationId: pruneDockerImages
+      description: Deletes eligible images according to Docker Engine prune filters.
+      parameters: [{ $ref: "#/components/parameters/DockerPruneFilters" }]
+      requestBody: { $ref: "#/components/requestBodies/DockerPruneFilters" }
+      responses:
+        "200":
+          description: Image deletions and bytes reclaimed.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ImagesDeleted: { type: array, items: { $ref: "#/components/schemas/DockerImageDeletion" } }
+                  SpaceReclaimed: { type: integer }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/networks:
+    get:
+      operationId: listDockerNetworks
+      parameters: [{ $ref: "#/components/parameters/DockerFilters" }]
+      responses:
+        "200":
+          description: Docker network inventory.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/DockerNetwork" } }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      operationId: createDockerNetwork
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DockerNetworkCreate" }
+      responses:
+        "201":
+          description: Network created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [Id, Warning]
+                properties:
+                  Id: { type: string }
+                  Warning: { type: string }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/networks/{id}:
+    parameters: [{ $ref: "#/components/parameters/DockerNetworkId" }]
+    get:
+      operationId: inspectDockerNetwork
+      parameters:
+        - { name: verbose, in: query, schema: { type: boolean } }
+        - { name: scope, in: query, schema: { type: string, minLength: 1, maxLength: 2048 } }
+      responses:
+        "200":
+          description: Network inspection data, including attached containers when returned by Docker.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DockerNetwork" }
+        default: { $ref: "#/components/responses/Error" }
+    delete:
+      operationId: removeDockerNetwork
+      responses:
+        "204": { description: Network deleted. }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/networks/{id}/connect:
+    parameters: [{ $ref: "#/components/parameters/DockerNetworkId" }]
+    post:
+      operationId: connectDockerNetwork
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [container]
+              properties:
+                container: { $ref: "#/components/schemas/DockerIdentifier" }
+                endpoint_config: { type: object, additionalProperties: true }
+      responses:
+        "204": { description: Container connected. }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/networks/{id}/disconnect:
+    parameters: [{ $ref: "#/components/parameters/DockerNetworkId" }]
+    post:
+      operationId: disconnectDockerNetwork
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [container]
+              properties:
+                container: { $ref: "#/components/schemas/DockerIdentifier" }
+                force: { type: boolean }
+      responses:
+        "204": { description: Container disconnected. }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/networks/prune:
+    post:
+      operationId: pruneDockerNetworks
+      description: Deletes eligible unused networks according to Docker Engine prune filters.
+      parameters: [{ $ref: "#/components/parameters/DockerPruneFilters" }]
+      requestBody: { $ref: "#/components/requestBodies/DockerPruneFilters" }
+      responses:
+        "200":
+          description: Deleted network names.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  NetworksDeleted: { type: array, items: { type: string } }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/volumes:
+    get:
+      operationId: listDockerVolumes
+      parameters: [{ $ref: "#/components/parameters/DockerFilters" }]
+      responses:
+        "200":
+          description: Volume inventory and warnings in the Docker Engine response shape.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  Volumes: { type: array, items: { $ref: "#/components/schemas/DockerVolume" } }
+                  Warnings: { type: array, items: { type: string } }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      operationId: createDockerVolume
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                Name: { $ref: "#/components/schemas/DockerIdentifier" }
+                Driver: { type: string }
+                DriverOpts: { $ref: "#/components/schemas/DockerStringMap" }
+                Labels: { $ref: "#/components/schemas/DockerStringMap" }
+                ClusterVolumeSpec: { type: object, additionalProperties: true }
+      responses:
+        "201":
+          description: Volume created or returned by Docker.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DockerVolume" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/volumes/{name}:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema: { $ref: "#/components/schemas/DockerIdentifier" }
+    get:
+      operationId: inspectDockerVolume
+      responses:
+        "200":
+          description: Volume details.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DockerVolume" }
+        default: { $ref: "#/components/responses/Error" }
+    delete:
+      operationId: removeDockerVolume
+      parameters: [{ $ref: "#/components/parameters/DockerForce" }]
+      responses:
+        "204": { description: Volume and its stored data removed. }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/volumes/prune:
+    post:
+      operationId: pruneDockerVolumes
+      description: Deletes eligible unused volumes and their data according to Docker Engine prune filters.
+      parameters: [{ $ref: "#/components/parameters/DockerPruneFilters" }]
+      requestBody: { $ref: "#/components/requestBodies/DockerPruneFilters" }
+      responses:
+        "200":
+          description: Deleted volume names and bytes reclaimed.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  VolumesDeleted: { type: array, items: { type: string } }
+                  SpaceReclaimed: { type: integer }
         default: { $ref: "#/components/responses/Error" }
 
   /docker/stacks:
@@ -1467,7 +1994,44 @@ components:
       name: id
       in: path
       required: true
-      schema: { type: string }
+      description: Container ID or name.
+      schema: { $ref: "#/components/schemas/DockerIdentifier" }
+
+    DockerNetworkId:
+      name: id
+      in: path
+      required: true
+      description: Network ID or name.
+      schema: { $ref: "#/components/schemas/DockerIdentifier" }
+
+    DockerImageId:
+      name: id
+      in: path
+      required: true
+      description: Image ID or single-segment image reference. Prefer the ID for repository names containing slashes.
+      schema: { type: string, minLength: 1, maxLength: 255 }
+
+    DockerFilters:
+      name: filters
+      in: query
+      description: JSON-encoded Docker Engine filter map; supported filters depend on the operation.
+      schema: { type: string, minLength: 1, maxLength: 2048 }
+
+    DockerPruneFilters:
+      name: filters
+      in: query
+      description: JSON-encoded Docker Engine filter map. Overrides filters provided in the body.
+      schema: { type: string, minLength: 1, maxLength: 2048 }
+
+    DockerLimit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 0, maximum: 4294967295 }
+
+    DockerForce:
+      name: force
+      in: query
+      schema: { type: boolean }
 
     DockerProjectName:
       name: project
@@ -1519,6 +2083,31 @@ components:
       schema: {$ref: "#/components/schemas/FormatId"}
 
   requestBodies:
+    DockerStopOptions:
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            properties:
+              signal: { type: string }
+              timeout_seconds:
+                type: integer
+                minimum: 0
+                maximum: 8
+                description: Docker stop grace period. If omitted, Docker chooses the grace period; the Hivedenz Engine request has a 9-second deadline.
+
+    DockerPruneFilters:
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            properties:
+              filters:
+                type: string
+                description: JSON-encoded Docker Engine filter map.
+
     SnapraidProposal:
       required: true
       content:
@@ -1526,6 +2115,79 @@ components:
           schema: {$ref: "#/components/schemas/SnapraidProposal"}
 
   schemas:
+    DockerIdentifier:
+      type: string
+      minLength: 1
+      maxLength: 255
+      pattern: '^[^/\x00-\x1f\x7f]+$'
+
+    DockerStringMap:
+      type: object
+      additionalProperties: { type: string }
+
+    DockerImage:
+      type: object
+      properties:
+        Id: { type: string }
+        RepoTags: { type: [array, "null"], items: { type: string } }
+        RepoDigests: { type: [array, "null"], items: { type: string } }
+        Created: { type: [integer, string] }
+        Size: { type: integer }
+        Labels: { anyOf: [{ $ref: "#/components/schemas/DockerStringMap" }, { type: "null" }] }
+
+    DockerImageDeletion:
+      type: object
+      properties:
+        Deleted: { type: string }
+        Untagged: { type: string }
+
+    DockerNetwork:
+      type: object
+      properties:
+        Id: { type: string }
+        Name: { type: string }
+        Driver: { type: string }
+        Scope: { type: string }
+        Internal: { type: boolean }
+        Attachable: { type: boolean }
+        Labels: { anyOf: [{ $ref: "#/components/schemas/DockerStringMap" }, { type: "null" }] }
+        IPAM: { type: object, additionalProperties: true }
+        Containers: { type: [object, "null"], additionalProperties: true }
+
+    DockerNetworkCreate:
+      type: object
+      additionalProperties: false
+      required: [Name]
+      properties:
+        Name: { $ref: "#/components/schemas/DockerIdentifier" }
+        Driver: { type: string }
+        Scope: { type: string }
+        Internal: { type: boolean }
+        Attachable: { type: boolean }
+        Ingress: { type: boolean }
+        ConfigOnly: { type: boolean }
+        ConfigFrom:
+          type: object
+          properties:
+            Network: { type: string }
+        IPAM: { type: object, additionalProperties: true }
+        EnableIPv4: { type: boolean }
+        EnableIPv6: { type: boolean }
+        Options: { $ref: "#/components/schemas/DockerStringMap" }
+        Labels: { $ref: "#/components/schemas/DockerStringMap" }
+
+    DockerVolume:
+      type: object
+      required: [Name, Driver, Mountpoint, Scope, Labels, Options]
+      properties:
+        Name: { type: string }
+        Driver: { type: string }
+        Mountpoint: { type: string }
+        Scope: { type: string }
+        CreatedAt: { type: string }
+        Labels: { anyOf: [{ $ref: "#/components/schemas/DockerStringMap" }, { type: "null" }] }
+        Options: { anyOf: [{ $ref: "#/components/schemas/DockerStringMap" }, { type: "null" }] }
+        UsageData: { type: object, additionalProperties: true }
     DockerMount:
       type: object
       properties:
