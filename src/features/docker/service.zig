@@ -3,6 +3,7 @@ const types = @import("types.zig");
 const ClientPool = @import("client_pool.zig").ClientPool;
 const Worker = @import("jobs.zig").Worker;
 const Subscriber = @import("events.zig").Subscriber;
+const Store = @import("stacks.zig").Store;
 
 const OwnedComposeLabels = struct {
     managed: []u8,
@@ -57,7 +58,7 @@ pub const Service = struct {
     pool: ?ClientPool = null,
     jobs: ?*Worker = null,
     events: ?*Subscriber = null,
-    compose_root: ?[:0]u8 = null,
+    stacks: ?*Store = null,
     compose_labels: ?OwnedComposeLabels = null,
 
     pub fn init(
@@ -70,15 +71,12 @@ pub const Service = struct {
         var pool = try ClientPool.init(allocator, io, cfg);
         errdefer pool.deinit();
 
-        const compose_root = if (cfg.compose_root) |root|
-            try allocator.dupeSentinel(u8, root, 0)
-        else
-            null;
-        errdefer if (compose_root) |root| allocator.free(root);
+        const stacks = if (cfg.compose_root) |root| try Store.init(allocator, io, root) else null;
+        errdefer if (stacks) |store| store.deinit();
 
         var compose_labels = try OwnedComposeLabels.init(allocator, cfg.compose_labels);
         errdefer compose_labels.deinit(allocator);
-        const jobs = try Worker.start(allocator, io, cfg, compose_labels.toDockerz());
+        const jobs = try Worker.start(allocator, io, cfg, compose_labels.toDockerz(), stacks);
         errdefer jobs.stop();
         const events = if (cfg.enable_events) try Subscriber.start(allocator, io, cfg) else null;
 
@@ -87,7 +85,7 @@ pub const Service = struct {
             .pool = pool,
             .jobs = jobs,
             .events = events,
-            .compose_root = compose_root,
+            .stacks = stacks,
             .compose_labels = compose_labels,
         };
     }
@@ -96,7 +94,7 @@ pub const Service = struct {
         if (self.events) |events| events.stop();
         if (self.jobs) |jobs| jobs.stop();
         if (self.pool) |*pool| pool.deinit();
-        if (self.compose_root) |root| self.allocator.free(root);
+        if (self.stacks) |store| store.deinit();
         if (self.compose_labels) |*labels| labels.deinit(self.allocator);
         self.* = undefined;
     }

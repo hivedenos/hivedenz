@@ -115,6 +115,14 @@ pub fn register(
     );
 
     const docker_base = "/api/v1/docker";
+    const docker_stacks = @import("routes/docker/stacks.zig");
+    const stacks_path = docker_base ++ "/stacks";
+    try router.tryGet(stacks_path, docker_stacks.list, .{});
+    try router.tryGet(stacks_path ++ "/:project", docker_stacks.get, .{});
+    try router.tryPut(stacks_path ++ "/:project", docker_stacks.save, .{});
+    try router.tryPost(stacks_path ++ "/:project/deploy", docker_stacks.deploy, .{});
+    try router.tryPost(stacks_path ++ "/:project/teardown", docker_stacks.teardown, .{});
+
     const docker_jobs = @import("routes/docker/jobs.zig");
     try router.tryGet(docker_jobs.status_path ++ ":id", docker_jobs.handle(.status), .{});
     try router.tryPost(docker_base ++ "/images/pull", docker_jobs.handle(.pull), .{});

@@ -688,9 +688,48 @@ paths:
       responses:
         "202":
           description: Deployment queued.
+          headers:
+            Location:
+              schema: { type: string }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/DockerStack" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/stacks/{project}/teardown:
+    parameters:
+      - $ref: "#/components/parameters/DockerProjectName"
+    post:
+      operationId: teardownDockerStack
+      description: >
+        Stops and removes the managed project's containers and Compose-owned
+        networks. Preserves saved YAML, images, and volumes. The current saved
+        revision is required even if it differs from the deployed revision;
+        Compose discovers runtime resources by project label, not draft YAML.
+        Poll Location for the job. A successful teardown resets the stack to
+        idle and clears deployed_revision. A failed operation may have removed
+        some resources. Retry only after checking the project.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [revision]
+              properties:
+                revision: { type: integer, minimum: 1 }
+      responses:
+        "202":
+          description: Teardown queued. The stack is busy (deployment_state is deploying).
+          headers:
+            Location:
+              required: true
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DockerStack" }
+        "409": { $ref: "#/components/responses/Error" }
         default: { $ref: "#/components/responses/Error" }
 
   /docker/events:
@@ -2291,7 +2330,7 @@ components:
       required: [id, kind, state, progress_events]
       properties:
         id: { type: string, pattern: "^[0-9a-f]{32}$" }
-        kind: { enum: [image_pull, disk_usage, compose_up, compose_down, stack_deploy] }
+        kind: { enum: [image_pull, disk_usage, compose_up, compose_down, stack_deploy, stack_teardown] }
         state: { enum: [queued, running, succeeded, failed] }
         progress_events:
           type: integer

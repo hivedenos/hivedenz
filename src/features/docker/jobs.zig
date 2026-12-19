@@ -4,21 +4,25 @@ const types = @import("types.zig");
 const Pool = @import("client_pool.zig").ClientPool;
 const Allocator = std.mem.Allocator;
 const compose = dockerz.compose;
+const stacks = @import("stacks.zig");
+const ComposeCli = @import("compose_cli.zig").Cli;
 
 const queue_capacity = 8;
 const history_capacity = 16;
 const result_limit = 256 * 1024;
-pub const yaml_limit = 192 * 1024;
 const pull_timeout = deadline(120);
 const disk_timeout = deadline(30);
 
 pub const Id = [32]u8;
-pub const Kind = enum { image_pull, disk_usage, compose_up, compose_down };
+pub const Kind = enum { image_pull, disk_usage, compose_up, compose_down, stack_deploy, stack_teardown };
+pub const StackWork = struct { arena: std.heap.ArenaAllocator, deployment: stacks.Deployment };
 pub const Input = union(Kind) {
     image_pull: []const u8,
     disk_usage,
     compose_up: compose.LoadedProject,
     compose_down: []const u8,
+    stack_deploy: StackWork,
+    stack_teardown: StackWork,
 };
 
 pub const Status = struct {
@@ -59,6 +63,7 @@ const Work = struct {
         switch (self.input) {
             .image_pull, .compose_down => |text| allocator.free(text),
             .compose_up => |*project| project.deinit(),
+            .stack_deploy, .stack_teardown => |*deployment| deployment.arena.deinit(),
             .disk_usage => {},
         }
     }
@@ -69,6 +74,7 @@ pub const Worker = struct {
     io: std.Io,
     pool: Pool,
     labels: types.DockerzLabels,
+    compose_cli: ?ComposeCli,
     mutex: std.Io.Mutex = .init,
     ready: std.Io.Condition = .init,
     stopping: bool = false,
@@ -81,16 +87,25 @@ pub const Worker = struct {
     history_next: usize = 0,
 
     /// Label strings are borrowed until stop returns.
-    pub fn start(allocator: Allocator, io: std.Io, config: types.Config, labels: types.DockerzLabels) !*Worker {
+    pub fn start(
+        allocator: Allocator,
+        io: std.Io,
+        config: types.Config,
+        labels: types.DockerzLabels,
+        store: ?*stacks.Store,
+    ) !*Worker {
         const self = try allocator.create(Worker);
         errdefer allocator.destroy(self);
         var worker_config = config;
         worker_config.pool_size = 1;
+        var cli = if (store) |value| try ComposeCli.init(allocator, config, value) else null;
+        errdefer if (cli) |*value| value.deinit();
         self.* = .{
             .allocator = allocator,
             .io = io,
             .pool = try Pool.init(allocator, io, worker_config),
             .labels = labels,
+            .compose_cli = cli,
             .thread = undefined,
         };
         errdefer self.pool.deinit();
@@ -106,6 +121,7 @@ pub const Worker = struct {
         self.thread.join();
         for (0..self.count) |offset| self.queue[(self.head + offset) % queue_capacity].deinit(self.allocator);
         for (self.history) |entry| if (entry) |status| self.freeResult(status);
+        if (self.compose_cli) |*cli| cli.deinit();
         self.pool.deinit();
         self.allocator.destroy(self);
     }
@@ -198,9 +214,35 @@ pub const Worker = struct {
     };
 
     fn execute(self: *Worker, input: Input, status: *Status) !void {
+        if (input == .stack_deploy or input == .stack_teardown) {
+            const cli = &(self.compose_cli orelse unreachable);
+            const action: stacks.Action = if (input == .stack_deploy) .deploy else .teardown;
+            const deployment = (if (input == .stack_deploy) input.stack_deploy else input.stack_teardown).deployment;
+            var failure: ?[]const u8 = null;
+            const outcome = switch (action) {
+                .deploy => cli.deploy(self.allocator, self.io, deployment.engine_project, deployment.yaml),
+                .teardown => self.teardownStack(cli, deployment.engine_project),
+            };
+            outcome catch |err| {
+                status.failure = @errorName(err);
+                failure = switch (err) {
+                    error.DockerStackComposeInvalid => "Compose rejected the definition. Check the YAML, interpolation, and referenced files.",
+                    error.DockerStackComposeUnavailable => "Docker Compose could not start. Check the configured Docker CLI and its Compose plugin.",
+                    error.DockerStackResourcesRemain => "Compose left project containers or networks behind. Inspect the project before retrying.",
+                    error.Timeout => "Compose timed out. Inspect the project before retrying.",
+                    else => "Compose did not complete successfully. Check the daemon and inspect the project before retrying.",
+                };
+            };
+            cli.store.finish(deployment.project, deployment.revision, action, failure) catch |err| {
+                std.log.err("could not record Compose operation outcome: {s}", .{@errorName(err)});
+                return err;
+            };
+            return;
+        }
         var lease = try self.pool.acquire(null);
         defer lease.release();
         switch (input) {
+            .stack_deploy, .stack_teardown => unreachable,
             .image_pull => |text| {
                 const ref = splitReference(text);
                 lease.client.images().registry().pull(ref.repository, .{
@@ -239,6 +281,29 @@ pub const Worker = struct {
                 status.result_json = try self.encode(ComposeResult{ .report = &report });
             },
         }
+    }
+
+    fn teardownStack(self: *Worker, cli: *const ComposeCli, project: []const u8) !void {
+        // Compose may report an in-use network as a warning rather than a failure.
+        var lease = try self.pool.acquire(null);
+        defer lease.release();
+        try cli.teardown(self.allocator, self.io, project);
+        const label = try self.allocator.print("com.docker.compose.project={s}", .{project});
+        defer self.allocator.free(label);
+        const filters = try std.json.Stringify.valueAlloc(self.allocator, .{
+            .label = .{label},
+        }, .{});
+        defer self.allocator.free(filters);
+        const containers = lease.client.containers().list(.{ .all = true, .filters = filters }) catch |err| {
+            return lease.captureError(err, null);
+        };
+        defer containers.deinit();
+        if (containers.value.len != 0) return error.DockerStackResourcesRemain;
+        const networks = lease.client.networks().list(.{ .filters = filters }) catch |err| {
+            return lease.captureError(err, null);
+        };
+        defer networks.deinit();
+        if (networks.value.len != 0) return error.DockerStackResourcesRemain;
     }
 
     fn encode(self: *Worker, value: anytype) ![]const u8 {
@@ -291,14 +356,4 @@ pub fn validateImage(text: []const u8) !void {
     for (text) |byte| if (byte <= ' ' or byte >= 0x7f) return error.InvalidRequest;
     const ref = splitReference(text);
     if (ref.repository.len == 0 or ref.tag.len == 0) return error.InvalidRequest;
-}
-
-pub fn validateProject(name: []const u8) !void {
-    if (name.len == 0 or name.len > 64) return error.InvalidRequest;
-    if (!std.ascii.isLower(name[0]) and !std.ascii.isDigit(name[0])) return error.InvalidRequest;
-    for (name) |byte| {
-        if (!std.ascii.isLower(byte) and !std.ascii.isDigit(byte) and byte != '-' and byte != '_') {
-            return error.InvalidRequest;
-        }
-    }
 }

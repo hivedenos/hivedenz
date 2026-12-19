@@ -4,6 +4,18 @@ const dockerz = @import("dockerz");
 pub const default_socket_path: [:0]const u8 = "/var/run/docker.sock";
 pub const max_pool_size: u8 = 16;
 pub const max_message_bytes: usize = 512;
+pub const project_name_limit = 64;
+pub const yaml_limit = 192 * 1024;
+
+pub fn validateProject(name: []const u8) !void {
+    if (name.len == 0 or name.len > project_name_limit) return error.InvalidRequest;
+    if (!std.ascii.isLower(name[0]) and !std.ascii.isDigit(name[0])) return error.InvalidRequest;
+    for (name) |byte| {
+        if (!std.ascii.isLower(byte) and !std.ascii.isDigit(byte) and byte != '-' and byte != '_') {
+            return error.InvalidRequest;
+        }
+    }
+}
 
 pub const DockerzLabels = @FieldType(dockerz.compose.ExecutionOptions, "labels");
 
@@ -44,6 +56,7 @@ pub const Config = struct {
     pool_size: u8 = 4,
     enable_events: bool = false,
     compose_root: ?[:0]const u8 = null,
+    compose_cli: [:0]const u8 = "/usr/bin/docker",
     compose_labels: ComposeLabels = .{},
 
     pub fn effectiveSocketPath(self: Config) [:0]const u8 {
@@ -122,6 +135,7 @@ pub fn validate(config: Config) !void {
 
     if (config.compose_root) |root| {
         try validateAbsolutePath(root, true);
+        try validateAbsolutePath(config.compose_cli, true);
     }
 
     try validateComposeLabels(config.compose_labels);

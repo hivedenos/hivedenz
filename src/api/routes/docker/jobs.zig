@@ -4,6 +4,7 @@ const compose = @import("dockerz").compose;
 const App = @import("../../../app.zig").App;
 const Service = @import("../../../features/docker/service.zig").Service;
 const jobs = @import("../../../features/docker/jobs.zig");
+const types = @import("../../../features/docker/types.zig");
 const http = @import("http.zig");
 
 pub const status_path = "/api/v1/docker/jobs/";
@@ -33,9 +34,9 @@ fn serve(comptime action: Action, service: *Service, req: *httpz.Request, res: *
         .disk_usage => try accepted(req, res, try worker.submit(.disk_usage)),
         .up => {
             const project = try http.pathParam(req, "project");
-            try jobs.validateProject(project);
+            try types.validateProject(project);
             const body = try http.requiredBody(req, struct { yaml: []const u8 });
-            if (body.yaml.len > jobs.yaml_limit) return error.InvalidRequest;
+            if (body.yaml.len > types.yaml_limit) return error.InvalidRequest;
             var loaded = compose.load(service.allocator, body.yaml, .{ .name = project }) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return error.DockerComposeInvalid,
@@ -48,7 +49,7 @@ fn serve(comptime action: Action, service: *Service, req: *httpz.Request, res: *
         },
         .down => {
             const project = try http.pathParam(req, "project");
-            try jobs.validateProject(project);
+            try types.validateProject(project);
             const name = try service.allocator.dupe(u8, project);
             const status = worker.submit(.{ .compose_down = name }) catch |err| {
                 service.allocator.free(name);
