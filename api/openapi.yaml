@@ -10,6 +10,162 @@ security:
   - apiToken: []
 
 paths:
+  /docker/system/ping:
+    get:
+      operationId: pingDocker
+      responses:
+        "200":
+          description: The configured Docker Engine responded.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok: { type: boolean }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/containers:
+    get:
+      operationId: listDockerContainers
+      parameters:
+        - name: all
+          in: query
+          schema: { type: boolean }
+      responses:
+        "200":
+          description: Docker Engine container inventory.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/DockerContainer" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/containers/{id}:
+    parameters:
+      - $ref: "#/components/parameters/DockerContainerId"
+    get:
+      operationId: inspectDockerContainer
+      responses:
+        "200":
+          description: Docker Engine inspect response; additional fields can contain sensitive configuration.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DockerContainerDetail" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/containers/{id}/start:
+    parameters:
+      - $ref: "#/components/parameters/DockerContainerId"
+    post:
+      operationId: startDockerContainer
+      responses:
+        "204": { description: Container started. }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/containers/{id}/stop:
+    parameters:
+      - $ref: "#/components/parameters/DockerContainerId"
+    post:
+      operationId: stopDockerContainer
+      responses:
+        "204": { description: Container stopped. }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/containers/{id}/restart:
+    parameters:
+      - $ref: "#/components/parameters/DockerContainerId"
+    post:
+      operationId: restartDockerContainer
+      responses:
+        "204": { description: Container restarted. }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/stacks:
+    get:
+      operationId: listDockerStacks
+      responses:
+        "200":
+          description: Saved Compose stacks, without source YAML.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/DockerStack" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/stacks/{project}:
+    parameters:
+      - $ref: "#/components/parameters/DockerProjectName"
+    get:
+      operationId: getDockerStack
+      responses:
+        "200":
+          description: Saved stack draft and deployment status.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DockerStackDetail" }
+        default: { $ref: "#/components/responses/Error" }
+    put:
+      operationId: saveDockerStack
+      description: Saves a draft without changing Docker. A revision of zero creates a new stack.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [yaml, revision]
+              properties:
+                yaml:
+                  type: string
+                  description: At most 192 KiB of decoded YAML, subject to the 256 KiB HTTP request limit.
+                revision: { type: integer, minimum: 0 }
+      responses:
+        "200":
+          description: Newly saved draft.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DockerStackDetail" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/stacks/{project}/deploy:
+    parameters:
+      - $ref: "#/components/parameters/DockerProjectName"
+    post:
+      operationId: deployDockerStack
+      description: >
+        Queues the specified saved revision. Compose may recreate changed services
+        and remove containers for deleted services. Poll the stack endpoint for
+        the outcome. A failed or interrupted deploy may have changed the engine.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [revision]
+              properties:
+                revision: { type: integer, minimum: 1 }
+      responses:
+        "202":
+          description: Deployment queued.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DockerStack" }
+        default: { $ref: "#/components/responses/Error" }
+
   /docker/events:
     get:
       operationId: pollDockerEvents
@@ -1307,6 +1463,12 @@ components:
       scheme: bearer
 
   parameters:
+    DockerContainerId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string }
+
     DockerProjectName:
       name: project
       in: path
@@ -1364,12 +1526,110 @@ components:
           schema: {$ref: "#/components/schemas/SnapraidProposal"}
 
   schemas:
+    DockerMount:
+      type: object
+      properties:
+        Destination: { type: [string, "null"] }
+        Source: { type: [string, "null"] }
+        Type: { type: [string, "null"] }
+
+    DockerHealth:
+      type: object
+      properties:
+        Status: { type: [string, "null"] }
+
+    DockerContainer:
+      type: object
+      properties:
+        Id: { type: [string, "null"] }
+        Names:
+          type: [array, "null"]
+          items: { type: string }
+        Image: { type: [string, "null"] }
+        State: { type: [string, "null"] }
+        Status: { type: [string, "null"] }
+        Health:
+          anyOf:
+            - { $ref: "#/components/schemas/DockerHealth" }
+            - { type: "null" }
+        Ports:
+          type: [array, "null"]
+          items:
+            type: object
+            properties:
+              IP: { type: [string, "null"] }
+              PrivatePort: { type: integer }
+              PublicPort: { type: [integer, "null"] }
+              Type: { type: string }
+        Labels:
+          type: [object, "null"]
+          additionalProperties: { type: string }
+        Mounts:
+          type: [array, "null"]
+          items: { $ref: "#/components/schemas/DockerMount" }
+        NetworkSettings:
+          type: [object, "null"]
+          properties:
+            Networks:
+              type: [object, "null"]
+              additionalProperties: true
+
+    DockerContainerDetail:
+      type: object
+      properties:
+        Id: { type: [string, "null"] }
+        Name: { type: [string, "null"] }
+        Config:
+          type: [object, "null"]
+          properties:
+            Image: { type: [string, "null"] }
+        State:
+          type: [object, "null"]
+          properties:
+            Status: { type: [string, "null"] }
+            Health:
+              anyOf:
+                - { $ref: "#/components/schemas/DockerHealth" }
+                - { type: "null" }
+        Mounts:
+          type: [array, "null"]
+          items: { $ref: "#/components/schemas/DockerMount" }
+        NetworkSettings:
+          type: [object, "null"]
+          properties:
+            Networks:
+              type: [object, "null"]
+              additionalProperties: true
+
+    DockerStack:
+      type: object
+      required: [project, engine_project, revision, deployed_revision, deployment_state, deployment_error]
+      properties:
+        project: { type: string }
+        engine_project:
+          type: string
+          description: Hivedenz-assigned Compose project name used to match the running containers.
+        revision: { type: integer, minimum: 1 }
+        deployed_revision:
+          type: [integer, "null"]
+          description: Last successfully deployed revision; not a guarantee of current Engine state.
+        deployment_state: { enum: [idle, deploying, succeeded, failed, unknown] }
+        deployment_error: { type: [string, "null"] }
+
+    DockerStackDetail:
+      allOf:
+        - { $ref: "#/components/schemas/DockerStack" }
+        - type: object
+          required: [yaml]
+          properties:
+            yaml: { type: string }
+
     DockerJob:
       type: object
       required: [id, kind, state, progress_events]
       properties:
         id: { type: string, pattern: "^[0-9a-f]{32}$" }
-        kind: { enum: [image_pull, disk_usage, compose_up, compose_down] }
+        kind: { enum: [image_pull, disk_usage, compose_up, compose_down, stack_deploy] }
         state: { enum: [queued, running, succeeded, failed] }
         progress_events:
           type: integer

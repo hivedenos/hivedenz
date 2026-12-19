@@ -2,14 +2,15 @@ import '@mantine/core/styles.css';
 import './desktop.css';
 import { ActionIcon, Alert, Anchor, AppShell, Badge, Box, Button, createTheme, Group, MantineProvider, NavLink, Paper, PasswordInput, Stack, Text, Title } from '@mantine/core';
 import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query';
-import { Boxes, CircleHelp, Database, Disc3, FolderOpen, Grid2X2, HardDrive, Info, LogOut, Maximize, Minus, RefreshCw, ShieldCheck, X } from 'lucide-react';
+import { Boxes, CircleHelp, Container, Database, Disc3, FolderOpen, Grid2X2, HardDrive, Info, Layers, LogOut, Maximize, Minus, RefreshCw, ShieldCheck, X } from 'lucide-react';
 import { Component, lazy, Suspense, useEffect, useRef, useState } from 'react';
-import type { FormEvent, PointerEvent, ReactNode } from 'react';
+import type { FormEvent, PointerEvent, ReactNode, RefObject } from 'react';
 import { createRoot } from 'react-dom/client';
-import { HashRouter, Link, Route, Routes, useLocation } from 'react-router-dom';
+import { HashRouter, Link, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { createStorage, StorageContext } from './api';
 import type { StorageSession } from './api';
 import { ErrorNotice, QueryState } from './ui';
+import { PinnedApps, usePinnedApps } from './docker-apps';
 
 const Drives = lazy(() => import('./devices').then(m => ({ default: m.Drives })));
 const Partitions = lazy(() => import('./devices').then(m => ({ default: m.Partitions })));
@@ -19,6 +20,7 @@ const Protection = lazy(() => import('./protection').then(m => ({ default: m.Pro
 const DiskImages = lazy(() => import('./tools').then(m => ({ default: m.DiskImages })));
 const FormatStorage = lazy(() => import('./tools').then(m => ({ default: m.FormatStorage })));
 const Capabilities = lazy(() => import('./tools').then(m => ({ default: m.Capabilities })));
+const DockerManager = lazy(() => import('./docker'));
 
 const theme = createTheme({
   primaryColor: 'blue', primaryShade: 8, defaultRadius: 'md',
@@ -102,7 +104,7 @@ function Connect({ onConnect }: { onConnect: (storage: StorageSession) => void }
   return <Paper className="connect-panel" withBorder p="xl" shadow="xl" component="main">
     <Stack gap="lg">
       <Box className="shortcut-icon"><HardDrive size={24} /></Box>
-      <div><Title order={1} size="h2">Connect to Storage Manager</Title><Text size="sm" c="dimmed" mt="xs">Use the API token configured on your Hivedenz server. It stays in this tab until you disconnect or reload.</Text></div>
+      <div><Title order={1} size="h2">Connect to Hivedenz</Title><Text size="sm" c="dimmed" mt="xs">Use the API token configured on your Hivedenz server. It stays in this tab until you disconnect or reload.</Text></div>
       <form onSubmit={connect}><Stack>
         <PasswordInput label="API token" required autoComplete="off" spellCheck={false} value={token} onChange={event => setToken(event.currentTarget.value)} disabled={pending} />
         <ErrorNotice error={error} />
@@ -115,24 +117,30 @@ function Connect({ onConnect }: { onConnect: (storage: StorageSession) => void }
 const origin = { x: 0, y: 0 };
 interface DragStart { id: number; x: number; y: number; left: number; top: number; right: number; bottom: number; offset: typeof origin }
 
-function StorageDesktop() {
-  const location = useLocation();
+function ManagerWindow({ name, icon: Icon, section, title, pathname, visible, onDesktop, nav, children }: {
+  name: string;
+  icon: typeof HardDrive;
+  section: 'storage' | 'docker';
+  title: string;
+  pathname: string;
+  visible: boolean;
+  onDesktop: () => void;
+  nav: ReactNode;
+  children: ReactNode;
+}) {
   const query = useQueryClient();
-  const [windowState, setWindowState] = useState<'open' | 'minimized' | 'closed'>('open');
-  const visible = windowState === 'open';
-  const open = () => setWindowState('open');
   const [maximized, setMaximized] = useState(false);
   const [offset, setOffset] = useState(origin);
   const windowRef = useRef<HTMLElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
-  const reopen = useRef<HTMLButtonElement>(null);
   const drag = useRef<DragStart | null>(null);
-  const title = pages.find(page => page.path === location.pathname)?.name ?? 'Page not found';
-  const toolsOpen = pages.slice(6, 9).some(page => page.path === location.pathname);
   useEffect(() => {
-    if (visible) heading.current?.focus();
-    else reopen.current?.focus();
-  }, [location.pathname, visible]);
+    if (visible) {
+      heading.current?.focus({ preventScroll: true });
+      if (matchMedia('(max-width: 700px)').matches) window.scrollTo(0, 0);
+      else heading.current?.closest('main')?.scrollTo(0, 0);
+    }
+  }, [pathname, visible]);
   useEffect(() => {
     const reset = () => { drag.current = null; setOffset(origin); };
     window.addEventListener('resize', reset);
@@ -156,78 +164,136 @@ function StorageDesktop() {
     const y = Math.max(48 - start.top, Math.min(innerHeight - 80 - start.bottom, event.clientY - start.y));
     setOffset({ x: start.offset.x + x, y: start.offset.y + y });
   }
-  const renderNav = (page: typeof pages[number]) => <NavLink key={page.path} component={Link} to={page.path} label={page.name} leftSection={<page.icon size={17} />} active={title === page.name} aria-current={title === page.name ? 'page' : undefined} />;
+  return <section ref={windowRef} className={`storage-window${maximized ? ' maximized' : ''}`} aria-label={`${name} application`} hidden={!visible} style={{ translate: `${offset.x}px ${offset.y}px` }}>
+    <div className="titlebar" onPointerDown={startDrag} onPointerMove={moveDrag} onLostPointerCapture={() => { drag.current = null; }} onDoubleClick={event => { if (event.target instanceof Element && !event.target.closest('button') && !matchMedia('(max-width: 700px)').matches) toggleMaximize(); }}>
+      <Group gap="xs"><Icon aria-hidden="true" size={17} /><Text size="sm" fw={650}>{name}</Text></Group>
+      <Group gap={4}>
+        <ActionIcon variant="subtle" color="gray" aria-label={`Minimize ${name}`} title="Minimize" onClick={onDesktop}><Minus size={16} /></ActionIcon>
+        <ActionIcon className="maximize-button" variant="subtle" color="gray" aria-label={`${maximized ? 'Restore' : 'Maximize'} ${name}`} title={maximized ? 'Restore' : 'Maximize'} onClick={toggleMaximize}><Maximize size={15} /></ActionIcon>
+        <ActionIcon variant="subtle" color="gray" aria-label={`Close ${name}`} title="Close" onClick={() => { setOffset(origin); setMaximized(false); onDesktop(); }}><X size={17} /></ActionIcon>
+      </Group>
+    </div>
+    <AppShell className={`storage-layout ${section === 'docker' ? 'docker-layout' : ''}`} padding={0}>
+      <nav className="storage-nav" aria-label={`${name} sections`}>{nav}</nav>
+      <main className="storage-content" id={`${section}-content`}>
+        <div className="page-header">
+          <Title key={pathname} order={1} ref={heading} tabIndex={-1} size="h2">{title}</Title>
+          <Button variant="default" leftSection={<RefreshCw size={15} />} onClick={() => void query.invalidateQueries({ queryKey: [section] })}>Refresh</Button>
+        </div>
+        <div className="page-content">{children}</div>
+      </main>
+    </AppShell>
+    <footer className="window-status"><span>Hivedenz {name}</span><span>API session</span></footer>
+  </section>;
+}
+
+function DesktopWorkspace({ dirtyRef }: { dirtyRef: RefObject<boolean> }) {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const pins = usePinnedApps();
+  const { pathname } = location;
+  const onHome = pathname === '/desktop';
+  const onDocker = pathname === '/docker' || pathname.startsWith('/docker/');
+  const onStorage = !onHome && !onDocker;
+  const storageLocation = useRef(onStorage ? location : null);
+  const dockerLocation = useRef<string | null>(null);
+  const homeHeading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    if (onStorage) storageLocation.current = location;
+    if (onDocker) dockerLocation.current = `${pathname}${location.search}`;
+    if (onHome) {
+      homeHeading.current?.focus({ preventScroll: true });
+      if (matchMedia('(max-width: 700px)').matches) window.scrollTo(0, 0);
+    }
+  }, [location, onDocker, onHome, onStorage, pathname]);
+  const storageRoute = onStorage ? location : storageLocation.current;
+  const storageTitle = pages.find(page => page.path === storageRoute?.pathname)?.name ?? 'Page not found';
+  const toolsOpen = pages.slice(6, 9).some(page => page.path === storageRoute?.pathname);
+  const storageUrl = storageRoute ? `${storageRoute.pathname}${storageRoute.search}` : '/';
+  const dockerUrl = onDocker ? `${pathname}${location.search}` : dockerLocation.current ?? '/docker/stacks';
+  const containerPage = pathname === '/docker/containers';
+  const toDesktop = () => navigate('/desktop');
+  const renderNav = (page: typeof pages[number]) => <NavLink key={page.path} component={Link} to={page.path} label={page.name} leftSection={<page.icon size={17} />} active={storageTitle === page.name} aria-current={storageTitle === page.name ? 'page' : undefined} />;
   return <>
     <div className="workspace">
       <aside className="desktop-shortcuts" aria-label="Desktop applications">
-        <button className="desktop-shortcut" onClick={open}><span className="app-icon"><HardDrive /></span>Storage Manager</button>
-        <Link className="desktop-shortcut" to="/guide" onClick={open}><span className="app-icon help-icon"><CircleHelp /></span>Quick guide</Link>
+        <Link className="desktop-shortcut" to={storageUrl}><span className="app-icon"><HardDrive aria-hidden="true" /></span>Storage Manager</Link>
+        <Link className="desktop-shortcut" to={dockerUrl}><span className="app-icon docker-icon"><Container aria-hidden="true" /></span>Docker Manager</Link>
+        <Link className="desktop-shortcut" to="/guide"><span className="app-icon help-icon"><CircleHelp aria-hidden="true" /></span>Quick guide</Link>
       </aside>
-      {!visible && <Paper className="reopen" p="xl" withBorder><Stack align="start"><Title order={1} size="h3">Storage Manager is {windowState}</Title><Button ref={reopen} onClick={open}>Open Storage Manager</Button></Stack></Paper>}
-      <section ref={windowRef} className={`storage-window${maximized ? ' maximized' : ''}`} aria-label="Storage Manager application" hidden={!visible} style={{ translate: `${offset.x}px ${offset.y}px` }}>
-        <div className="titlebar" onPointerDown={startDrag} onPointerMove={moveDrag} onLostPointerCapture={() => { drag.current = null; }} onDoubleClick={event => { if (event.target instanceof Element && !event.target.closest('button') && !matchMedia('(max-width: 700px)').matches) toggleMaximize(); }}>
-          <Group gap="xs"><HardDrive size={17} /><Text size="sm" fw={650}>Storage Manager</Text></Group>
-          <Group gap={4}>
-            <ActionIcon variant="subtle" color="gray" aria-label="Minimize Storage Manager" title="Minimize" onClick={() => setWindowState('minimized')}><Minus size={16} /></ActionIcon>
-            <ActionIcon className="maximize-button" variant="subtle" color="gray" aria-label={maximized ? 'Restore Storage Manager' : 'Maximize Storage Manager'} title={maximized ? 'Restore' : 'Maximize'} onClick={toggleMaximize}><Maximize size={15} /></ActionIcon>
-            <ActionIcon variant="subtle" color="gray" aria-label="Close Storage Manager" title="Close" onClick={() => { setOffset(origin); setMaximized(false); setWindowState('closed'); }}><X size={17} /></ActionIcon>
-          </Group>
+      {onHome && <main className="storage-window desktop-home" aria-label="Desktop">
+        <div className="titlebar desktop-home-title"><Group gap="xs"><Grid2X2 aria-hidden="true" size={17} /><Text size="sm" fw={650}>Desktop</Text></Group></div>
+        <div className="storage-content">
+          <div className="page-header"><Title order={1} size="h2" ref={homeHeading} tabIndex={-1}>Home server</Title></div>
+          <Stack className="page-content" gap="xl">
+            <Text c="dimmed">Open your apps here, or use a manager shortcut to administer the server.</Text>
+            <PinnedApps apps={pins.apps} error={pins.error} edit={pins.edit} />
+          </Stack>
         </div>
-        <AppShell className="storage-layout" padding={0}>
-          <nav className="storage-nav" aria-label="Storage sections">
-            {pages.slice(0, 6).map(renderNav)}
-            <details key={toolsOpen ? 'tools open' : 'tools closed'} open={toolsOpen}><summary>Storage tools</summary>{pages.slice(6, 9).map(renderNav)}</details>
-            {renderNav(pages[9])}
-          </nav>
-          <main className="storage-content" id="storage-content">
-            <div className="page-header">
-              <Title key={location.pathname} order={1} ref={heading} tabIndex={-1} size="h2">{title}</Title>
-              <Button variant="default" leftSection={<RefreshCw size={15} />} onClick={() => void query.invalidateQueries({ queryKey: ['storage'] })}>Refresh</Button>
-            </div>
-            <div className="page-content">{windowState !== 'closed' && <ContentBoundary key={location.pathname}><Suspense fallback={<QueryState pending error={null} />}>
-              <Routes>{pages.map(page => <Route key={page.path} path={page.path} element={<page.component />} />)}
-                <Route path="*" element={<Alert title="Page not found">This storage page does not exist. <Anchor component={Link} to="/">Return to the overview</Anchor>.</Alert>} />
-              </Routes>
-            </Suspense></ContentBoundary>}</div>
-          </main>
-        </AppShell>
-        <footer className="window-status"><span>Hivedenz Storage Manager</span><span>API session</span></footer>
-      </section>
+        <footer className="window-status"><span>Hivedenz Desktop</span><span>API session</span></footer>
+      </main>}
+      {storageRoute && <ManagerWindow name="Storage Manager" icon={HardDrive} section="storage" pathname={storageRoute.pathname} title={storageTitle} visible={onStorage} onDesktop={toDesktop} nav={<>
+        {pages.slice(0, 6).map(renderNav)}
+        <details key={toolsOpen ? 'tools open' : 'tools closed'} open={toolsOpen}><summary>Storage tools</summary>{pages.slice(6, 9).map(renderNav)}</details>
+        {renderNav(pages[9])}
+      </>}>
+        <ContentBoundary key={storageRoute.pathname} section="storage"><Suspense fallback={<QueryState pending error={null} />}>
+          <Routes location={storageRoute}>{pages.map(page => <Route key={page.path} path={page.path} element={<page.component />} />)}
+            <Route path="*" element={<Alert title="Page not found">This storage page does not exist. <Anchor component={Link} to="/">Return to the overview</Anchor>.</Alert>} />
+          </Routes>
+        </Suspense></ContentBoundary>
+      </ManagerWindow>}
+      {(onDocker || dockerLocation.current) && <ManagerWindow name="Docker Manager" icon={Container} section="docker" pathname={pathname} title={containerPage ? 'Containers' : pathname === '/docker/stacks/new' ? 'New stack' : 'Compose stacks'} visible={onDocker} onDesktop={toDesktop} nav={<>
+        <NavLink component={Link} to="/docker/stacks" label="Stacks" leftSection={<Layers size={17} />} active={!containerPage} aria-current={!containerPage ? 'page' : undefined} />
+        <NavLink component={Link} to="/docker/containers" label="Containers" leftSection={<Container size={17} />} active={containerPage} aria-current={containerPage ? 'page' : undefined} />
+      </>}>
+        <ContentBoundary section="Docker"><Suspense fallback={<Text role="status">Loading Docker Manager…</Text>}>
+          <DockerManager dirtyRef={dirtyRef} pinApp={() => pins.edit()} />
+        </Suspense></ContentBoundary>
+      </ManagerWindow>}
     </div>
     <nav className="dock" aria-label="Desktop dock">
-      <ActionIcon size="lg" variant="subtle" color="gray.2" aria-label={visible ? 'Show desktop' : 'Show Storage Manager'} onClick={() => setWindowState(visible ? 'minimized' : 'open')}><Grid2X2 size={20} /></ActionIcon>
-      <ActionIcon size="lg" variant="light" color="teal.3" aria-label="Open Storage Manager" onClick={open}><HardDrive size={20} /></ActionIcon>
-      <ActionIcon size="lg" variant="subtle" color="gray.2" aria-label="Open quick guide" component={Link} to="/guide" onClick={open}><CircleHelp size={20} /></ActionIcon>
+      <ActionIcon size="lg" variant={onHome ? 'light' : 'subtle'} color="gray.2" aria-label="Show desktop" title="Show desktop" aria-current={onHome ? 'page' : undefined} component={Link} to="/desktop"><Grid2X2 size={20} /></ActionIcon>
+      <ActionIcon size="lg" variant={onStorage ? 'light' : 'subtle'} color="teal.3" aria-label="Open Storage Manager" title="Storage Manager" aria-current={onStorage ? 'page' : undefined} component={Link} to={storageUrl}><HardDrive size={20} /></ActionIcon>
+      <ActionIcon size="lg" variant={onDocker ? 'light' : 'subtle'} color="cyan.3" aria-label="Open Docker Manager" title="Docker Manager" aria-current={onDocker ? 'page' : undefined} component={Link} to={dockerUrl}><Container size={20} /></ActionIcon>
     </nav>
+    {pins.dialog}
   </>;
 }
 
-class ContentBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+class ContentBoundary extends Component<{ children: ReactNode; section: string }, { failed: boolean }> {
   state = { failed: false };
   static getDerivedStateFromError() { return { failed: true }; }
   render() {
-    return this.state.failed ? <Alert color="red" role="alert" title="This storage page could not open">
+    return this.state.failed ? <Alert color="red" role="alert" title={`This ${this.props.section} page could not open`}>
       <Text size="sm">Reload to load a fresh copy. You’ll need to reconnect with your API token.</Text>
       <Button mt="sm" variant="default" onClick={() => window.location.reload()}>Reload page</Button>
     </Alert> : this.props.children;
   }
 }
 
+function createSessionCache() {
+  return new QueryClient({ defaultOptions: {
+    queries: { retry: false, staleTime: 15_000, refetchOnWindowFocus: false }, mutations: { retry: false },
+  } });
+}
+
 function App() {
   const [storage, setStorage] = useState<StorageSession | null>(null);
-  const [query] = useState(() => new QueryClient({ defaultOptions: {
-    queries: { retry: false, staleTime: 15_000, refetchOnWindowFocus: false }, mutations: { retry: false },
-  } }));
+  const dirtyDocker = useRef(false);
+  const [query, setQuery] = useState(createSessionCache);
   function disconnect() {
+    if (dirtyDocker.current && !window.confirm('Disconnect and discard unsaved Compose edits?')) return;
     query.clear();
+    setQuery(createSessionCache());
     setStorage(null);
   }
   return <MantineProvider theme={theme} forceColorScheme="light"><HashRouter>
     <div className={`desktop${storage ? '' : ' disconnected'}`}>
       <header className="desktop-bar"><Group gap="md"><Group gap="xs" className="wordmark"><Boxes size={21} />hivedenz</Group><Text className="desktop-caption" size="xs">Desktop</Text></Group>
-        {storage ? <Group gap="sm"><Badge variant="light" color="teal">Connected</Badge><Button color="gray.2" variant="subtle" size="compact-sm" leftSection={<LogOut size={14} />} onClick={disconnect}>Disconnect</Button></Group> : <Text size="xs">Storage administration</Text>}
+        {storage ? <Group gap="sm"><Badge variant="light" color="teal">Connected</Badge><Button color="gray.2" variant="subtle" size="compact-sm" leftSection={<LogOut size={14} />} onClick={disconnect}>Disconnect</Button></Group> : <Text size="xs">Server administration</Text>}
       </header>
-      {storage ? <StorageContext.Provider value={storage}><QueryClientProvider client={query}><StorageDesktop /></QueryClientProvider></StorageContext.Provider> : <Connect onConnect={setStorage} />}
+      {storage ? <StorageContext.Provider value={storage}><QueryClientProvider client={query}><DesktopWorkspace dirtyRef={dirtyDocker} /></QueryClientProvider></StorageContext.Provider> : <Connect onConnect={setStorage} />}
     </div>
   </HashRouter></MantineProvider>;
 }

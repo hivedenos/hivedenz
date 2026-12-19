@@ -38,7 +38,7 @@ async function request<T>(result: PromiseLike<StorageResponse<T>>): Promise<T> {
     response = await result;
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') throw error;
-    throw new Error('Could not read the server response. If this was a storage change, inspect its current state before trying again.', { cause: error });
+    throw new Error('Could not read the server response. If this request may have made a change, inspect the current state before trying again.', { cause: error });
   }
   if (!response.response.ok) {
     const body = response.error as { error?: { code?: string; message?: string; request_id?: number } } | undefined;

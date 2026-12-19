@@ -1,6 +1,6 @@
 # Hivedenz web interface
 
-A React and TypeScript Storage Manager built with Mantine. It follows the NAS-style desktop mockup in `sketches/desktop/` and calls the existing Hivedenz REST API; it does not simulate storage data or operations.
+A React and TypeScript desktop built with Mantine. Storage Manager and Docker Manager call the Hivedenz REST API; they do not simulate inventory or operations.
 
 ## Run locally
 
@@ -13,7 +13,7 @@ npm --prefix web run dev
 
 Open the URL Vite prints. The dev server binds to loopback and proxies `/api` to `http://127.0.0.1:5882`. Set `HIVEDENZ_API_URL` in the environment or `web/.env.local` if the backend listens elsewhere. This is a dev-server setting, not a browser setting. Do not put an API token in an environment file or frontend bundle.
 
-Paste the token from the server’s `token_file` into Storage Manager. It is held in tab memory; reload or **Disconnect** to clear it. For remote administration, put the Hivedenz daemon behind a trusted HTTPS reverse proxy. The frontend does not expand the daemon’s bind address or permissions.
+Paste the token from the server’s `token_file` into Hivedenz. It is held in tab memory; reload or **Disconnect** to clear it. For remote administration, put the Hivedenz daemon behind a trusted HTTPS reverse proxy. The frontend does not expand the daemon’s bind address or permissions.
 
 ## Build and embed
 
@@ -68,11 +68,33 @@ Use `hivedenz:ci-arm64` if you loaded the arm64 archive, or substitute the GHCR 
 
 Open `http://localhost:5882/` unless the config changes the port. The daemon binds to loopback, so the Docker example uses Linux host networking rather than port publishing. The container does not automatically get access to host devices, mounts, or systemd. Use a native install for host storage administration.
 
+## Docker Manager
+
+Add a `docker` object to the server configuration and restart Hivedenz. This example uses a local Docker socket and enables saved Compose stacks:
+
+```json
+{
+  "docker": {
+    "socket_path": "/var/run/docker.sock",
+    "compose_root": "/var/lib/hivedenz/compose"
+  }
+}
+```
+
+The Hivedenz process needs access to the configured Engine and a private, persistent Compose directory. Set `docker.compose_cli` to an absolute Docker CLI path if it is not `/usr/bin/docker`. Install the Compose CLI plugin in the same environment as Hivedenz; the runtime image does not bundle it. If Hivedenz runs in a container, the CLI and plugin must be available inside that container, and the Docker socket and persistent Compose directory must be mounted there. Direct Docker access grants administrator-level control of the Docker host. Only trusted administrators should have the Hivedenz API token or provide Compose files.
+
+Open **Docker Manager** from the desktop or dock. **Containers** includes stopped containers, detailed inspection, and start, stop, and restart. **Stacks** discovers external Compose projects without adopting them. Create a saved stack from YAML, edit its draft, then review and deploy the exact saved revision. Saving does not touch Docker. If a deployment fails or is interrupted, inspect the containers before retrying; failure is not proof that nothing changed. Redeploy may recreate changed containers and remove containers for deleted services. Keep durable application data in volumes or bind mounts rather than container writable layers.
+
+Compose resolves relative references from `compose_root`. Its client config, including any private registry credentials configured by the administrator, is read from `.docker` under that directory. The daemon’s environment and implicit `.env` files are not used; declare required values explicitly or use explicit Compose file references. Saved YAML can contain secrets, so restrict directory access and handle its backups accordingly.
+
+Pin a web UI with a name, an icon, and its HTTP(S) URL. Pins are stored in the browser for that Hivedenz origin, separately from the API token.
+
 ## Implemented surfaces
 
 | Area | Behavior |
 | --- | --- |
-| Desktop | Task-based overview, app shortcuts and dock, movable/minimizable window, responsive navigation, and quick guide. |
+| Desktop | Separate Storage Manager and Docker Manager launchers, pinned web apps, dock, movable/minimizable windows, and responsive navigation. |
+| Docker | Container inventory and lifecycle actions, externally managed Compose project discovery, durable stack drafts, and reviewed deployments. |
 | Drives and partitions | Device search and inspection, partition inventory, and reviewed GPT creation/deletion. SnapRAID reservations are distinguished from current parity coverage. |
 | Mounts and pools | Mount an existing filesystem by device or partition; opt in to filesystem details; review unmounts and mergerfs creation or live updates. |
 | Disk images | Attach existing images, inspect current daemon attachments, and review release requests. A release accepted by the daemon is not proof of detachment. |

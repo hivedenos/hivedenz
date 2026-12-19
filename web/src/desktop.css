@@ -67,6 +67,7 @@ summary { cursor: pointer; }
   box-shadow: 0 4px 10px oklch(14% .04 244 / .3);
 }
 .app-icon.help-icon { background: linear-gradient(145deg, oklch(62% .116 237), oklch(37% .118 247)); }
+.app-icon.docker-icon { background: linear-gradient(145deg, oklch(60% .143 243), oklch(37% .14 252)); }
 .storage-window {
   width: min(1200px, 100%);
   height: min(785px, calc(100dvh - 170px));
@@ -110,20 +111,36 @@ summary { cursor: pointer; }
 .page-content code { overflow-wrap: anywhere; }
 .window-status { display: flex; justify-content: space-between; gap: 12px; padding: 7px 14px; background: var(--desktop-surface); border-top: 1px solid var(--desktop-edge); font-size: .75rem; color: var(--mantine-color-gray-7); }
 .dock { position: fixed; bottom: 17px; left: 50%; translate: -50% 0; display: flex; gap: 10px; padding: 7px 10px; z-index: 3; background: var(--desktop-deep); border: 1px solid oklch(54% .032 234); border-radius: 13px; }
-.reopen { max-width: 100%; }
+.desktop-home .desktop-home-title { cursor: default; touch-action: auto; }
+.pinned-app { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px; padding: 8px; align-items: center; }
+.pinned-app-link { color: inherit; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 6px; border-radius: 6px; overflow-wrap: anywhere; }
+.pinned-app-link:hover { text-decoration: none; background: var(--desktop-surface); }
+.pinned-app > button { min-width: 40px; min-height: 40px; }
+.docker-content { overflow-wrap: anywhere; }
+.docker-state { max-width: 100%; height: auto; min-height: var(--badge-height); }
+.docker-state .mantine-Badge-label { white-space: normal; }
+.docker-entries { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--desktop-edge); }
+.docker-entry { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, .9fr) auto; gap: 12px; align-items: center; padding: 12px 4px; border-bottom: 1px solid var(--desktop-edge); }
+.compose-editor-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 220px); gap: 16px; align-items: start; }
+.compose-revisions { background: var(--desktop-surface); }
+.compose-yaml textarea { font-family: var(--mantine-font-family-monospace); line-height: 1.5; tab-size: 2; resize: vertical; }
 .protection-highlight { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 16px; background: var(--mantine-color-blue-0); border-color: var(--mantine-color-blue-2); }
 .shortcut-icon { display: inline-grid; place-items: center; min-width: 42px; min-height: 42px; background: var(--mantine-color-white); color: var(--mantine-color-blue-8); border: 1px solid var(--desktop-edge); border-radius: 8px; }
 .task-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 18px; }
 .task-link { display: grid; grid-template-columns: 42px minmax(0, 1fr) auto; align-items: center; gap: 12px; color: inherit; text-decoration: none; border-bottom: 1px solid var(--desktop-edge); padding: 12px 4px; }
 .task-link:hover { background: var(--desktop-surface); }
 
+@media (min-width: 701px) {
+  .docker-layout .storage-content { scroll-padding-top: 80px; }
+  .docker-layout .page-header { position: sticky; inset-block-start: 0; z-index: 1; background: var(--mantine-color-body); }
+}
 @media (max-width: 1000px) {
   .workspace { padding-inline: 16px; }
   .desktop-shortcuts { display: none; }
 }
 @media (max-width: 700px) {
   .desktop-caption, .maximize-button { display: none; }
-  .workspace { display: block; padding: 10px 8px 24px; }
+  .workspace { display: block; padding: 10px 8px calc(88px + env(safe-area-inset-bottom)); }
   .storage-window, .storage-window.maximized { position: static; width: 100%; height: auto; min-height: 0; border-radius: 8px; translate: none !important; }
   .storage-layout { grid-template-columns: minmax(0, 1fr); }
   .storage-nav { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px; border-right: 0; border-bottom: 1px solid var(--desktop-edge); padding: 8px; }
@@ -140,6 +157,16 @@ summary { cursor: pointer; }
   .task-list, .protection-highlight { grid-template-columns: minmax(0, 1fr); }
   .protection-highlight { gap: 10px; }
   .protection-highlight .shortcut-icon { justify-self: start; }
-  .desktop:has(.storage-window:not([hidden])) .dock { display: none; }
+  .docker-layout .storage-nav { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .dock { bottom: max(10px, env(safe-area-inset-bottom)); }
+  .dock .mantine-ActionIcon-root, .titlebar .mantine-ActionIcon-root { min-width: 44px; min-height: 44px; }
   .titlebar { cursor: default; }
+  .docker-content .mantine-Button-root, .pinned-app > button { min-height: 44px; }
+  .pinned-app > button { min-width: 44px; }
+  .compose-editor-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 450px) {
+  .docker-entry { grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+  .docker-entry > :nth-child(2) { grid-row: 2; grid-column: 1 / -1; }
+  .docker-entry > :nth-child(3) { grid-row: 1; grid-column: 2; }
 }
