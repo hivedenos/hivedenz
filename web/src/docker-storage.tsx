@@ -163,7 +163,9 @@ export default function DockerDiskUsage({ containers, inventoryReady, refreshing
           return `Removed ${deleted} image reference${deleted === 1 ? '' : 's'} and reclaimed ${bytes(res.SpaceReclaimed ?? 0)}.`;
         }
         case 'prune-volumes': {
-          const res = await request(client.POST('/docker/volumes/prune', {}));
+          const res = await request(client.POST('/docker/volumes/prune', {
+            params: { query: { filters: JSON.stringify({ all: ['true'] }) } },
+          }));
           const deleted = res.VolumesDeleted?.length ?? 0;
           return `Removed ${deleted} unused volume${deleted === 1 ? '' : 's'} and reclaimed ${bytes(res.SpaceReclaimed ?? 0)}.`;
         }
@@ -495,7 +497,7 @@ function cleanupTitle(action: CleanupConfirm) {
   switch (action.kind) {
     case 'prune-containers': return 'Prune stopped containers?';
     case 'prune-images': return 'Prune unused images?';
-    case 'prune-volumes': return 'Prune unused volumes?';
+    case 'prune-volumes': return 'Prune all unused local volumes?';
     case 'remove-image': return `Remove image ${action.label}?`;
     case 'remove-volume': return `Remove volume ${action.name}?`;
   }
@@ -505,7 +507,7 @@ function cleanupDescription(action: CleanupConfirm) {
   switch (action.kind) {
     case 'prune-containers': return 'Docker will delete all stopped containers and their writable layers. Attached volumes are not deleted.';
     case 'prune-images': return 'Docker will remove eligible dangling or unused images according to Engine prune rules. Active images referenced by containers are kept.';
-    case 'prune-volumes': return 'Docker will permanently delete eligible unused volumes and all files stored inside them.';
+    case 'prune-volumes': return 'Docker will permanently delete unused local volumes, including named and anonymous volumes, and all their data. Volumes referenced by any container, even a stopped one, are kept.';
     case 'remove-image': return `Docker will remove local image ${action.label}. If needed later, it must be pulled again.`;
     case 'remove-volume': return `Docker will permanently delete volume ${action.name} and all data stored inside it.`;
   }
@@ -515,7 +517,7 @@ function cleanupActionLabel(action: CleanupConfirm) {
   switch (action.kind) {
     case 'prune-containers': return 'Prune stopped containers';
     case 'prune-images': return 'Prune unused images';
-    case 'prune-volumes': return 'Prune unused volumes';
+    case 'prune-volumes': return 'Prune all unused local volumes';
     case 'remove-image': return 'Remove image';
     case 'remove-volume': return 'Remove volume';
   }
