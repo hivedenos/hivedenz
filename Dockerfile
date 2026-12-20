@@ -57,7 +57,7 @@ RUN printf 'Server = https://ca.us.mirror.archlinuxarm.org/$arch/$repo\n' > /etc
 
 FROM arch-base-${TARGETARCH} AS arch-build
 ARG TARGETARCH
-RUN pacman -Syu --noconfirm --needed base-devel btrfs-progs ca-certificates curl e2fsprogs systemd-libs util-linux-libs xfsprogs \
+RUN pacman --disable-sandbox -Syu --noconfirm --needed base-devel btrfs-progs ca-certificates curl e2fsprogs systemd-libs util-linux-libs xfsprogs \
     && useradd --create-home builder
 WORKDIR /src
 COPY --from=source --chown=builder:builder / /
