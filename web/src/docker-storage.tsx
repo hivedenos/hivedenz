@@ -102,7 +102,12 @@ function SectionState({ pending, error, retry }: { pending: boolean; error: unkn
   return <Stack gap="xs"><ErrorNotice error={error} /><Group><Button variant="default" size="compact-sm" onClick={retry}>Try again</Button></Group></Stack>;
 }
 
-export default function DockerDiskUsage({ containers }: { containers: Container[] }) {
+export default function DockerDiskUsage({ containers, inventoryReady, refreshing, loadingInventory }: {
+  containers: Container[];
+  inventoryReady: boolean;
+  refreshing: boolean;
+  loadingInventory: boolean;
+}) {
   const { client, request } = useStorage();
   const cache = useQueryClient();
   const [usageJobId, setUsageJobId] = useState<string | null>(null);
@@ -193,7 +198,7 @@ export default function DockerDiskUsage({ containers }: { containers: Container[
       if (list) list.push(label);
       else imageRefs.set(container.ImageID, [label]);
     }
-    if (container.Image) {
+    if (!container.ImageID && container.Image) {
       const list = imageRefs.get(container.Image);
       if (list) list.push(label);
       else imageRefs.set(container.Image, [label]);
@@ -213,10 +218,62 @@ export default function DockerDiskUsage({ containers }: { containers: Container[
   const imageItems = images.data?.items ?? [];
   const volumeItems = volumes.data?.Volumes ?? [];
   const volumeWarnings = volumes.data?.Warnings ?? [];
-  const stoppedContainers = containers.filter(container => container.State !== 'running');
+  const stoppedContainers = containers.filter(({ State }) => State === 'created' || State === 'exited' || State === 'dead');
+  const statesKnown = inventoryReady && containers.every(({ State }) =>
+    State === 'created' || State === 'exited' || State === 'dead' || State === 'running' ||
+    State === 'paused' || State === 'restarting' || State === 'removing');
+  const imageRefsKnown = inventoryReady && containers.every(({ ImageID }) => !!ImageID);
+  const volumeRefsKnown = inventoryReady && containers.every(({ Mounts }) =>
+    Array.isArray(Mounts) && Mounts.every(mount => !!mount.Type && (mount.Type !== 'volume' || !!mount.Name)));
+  const imageRows = imageItems.map(image => {
+    const id = image.Id ?? '';
+    const label = imageLabel(image);
+    const names = new Set(imageRefs.get(id));
+    for (const tag of image.RepoTags ?? []) for (const name of imageRefs.get(tag) ?? []) names.add(name);
+    const count = image.Containers ?? 0;
+    const referenced = names.size > 0 || count > 0;
+    const reference = names.size > 0 ? `Referenced by ${[...names].join(', ')}` :
+      count > 0 ? `Referenced by ${count} container${count === 1 ? '' : 's'}` : null;
+    return { image, id, label, reference, candidate: !!id && !referenced && imageRefsKnown };
+  });
+  const volumeRows = volumeItems.map(volume => {
+    const names = volumeRefs.get(volume.Name) ?? [];
+    const usage = asRecord(volume.UsageData);
+    const size = num(usage?.Size);
+    const count = num(usage?.RefCount) ?? 0;
+    const referenced = names.length > 0 || count > 0;
+    const reference = names.length > 0 ? `Mounted by ${names.join(', ')}` :
+      count > 0 ? `Referenced by ${count} container${count === 1 ? '' : 's'}` : null;
+    return { volume, size, reference, candidate: !referenced && volumeRefsKnown };
+  });
+  const imageCandidates = images.isSuccess ? imageRows.filter(row => row.candidate) : [];
+  const volumeCandidates = volumes.isSuccess ? volumeRows.filter(row => row.candidate) : [];
+  const containerCandidates = statesKnown ? stoppedContainers : [];
+  const canClean = !refreshing && !cleanup.isPending;
+  const canPruneContainers = canClean && containerCandidates.length > 0;
+  const canPruneImages = canClean && !images.isFetching && imageCandidates.length > 0;
+  const canPruneVolumes = canClean && !volumes.isFetching && volumeCandidates.length > 0;
+  const confirmAllowed = (() => {
+    if (!confirm || !canClean) return false;
+    switch (confirm.kind) {
+      case 'prune-containers': return canPruneContainers;
+      case 'prune-images': return canPruneImages;
+      case 'prune-volumes': return canPruneVolumes;
+      case 'remove-image': return !images.isFetching && imageCandidates.some(row => row.id === confirm.id);
+      case 'remove-volume': return !volumes.isFetching && volumeCandidates.some(row => row.volume.Name === confirm.name);
+    }
+  })();
+  const candidates = confirm?.kind === 'prune-containers' ? containerCandidates.map(container => ({
+    id: container.Id, label: container.Names?.[0]?.replace(/^\//, '') || container.Id.slice(0, 12),
+  })) : confirm?.kind === 'prune-images' ? imageCandidates.map(({ id, label }) => ({ id, label })) :
+    confirm?.kind === 'prune-volumes' ? volumeCandidates.map(({ volume }) => ({ id: volume.Name, label: volume.Name })) : null;
 
   return <Stack gap="lg">
     <Text c="dimmed">Review Docker disk usage and container references before removing unused images, volumes, or stopped containers.</Text>
+    {loadingInventory ? <Text size="sm" role="status">Checking container references…</Text> :
+      !inventoryReady && <Alert color="orange" title="Container inventory not verified">
+        Cleanup is unavailable until Docker Manager can verify the container list. Use Refresh to check again.
+      </Alert>}
     {notice && <Alert color="teal" role="status" title="Cleanup completed">{notice}</Alert>}
     <ErrorNotice error={cleanup.error} />
 
@@ -260,12 +317,12 @@ export default function DockerDiskUsage({ containers }: { containers: Container[
         <div>
           <Title order={2} size="h4">Stopped containers</Title>
           <Text size="sm" c="dimmed">
-            {stoppedContainers.length === 0
+            {!statesKnown ? 'Docker Manager could not verify which containers are stopped.' : stoppedContainers.length === 0
               ? 'No stopped containers are currently present.'
               : `${stoppedContainers.length} stopped container${stoppedContainers.length === 1 ? '' : 's'} can be reviewed for pruning.`}
           </Text>
         </div>
-        <Button variant="default" size="compact-sm" disabled={stoppedContainers.length === 0 || cleanup.isPending}
+        <Button variant="default" size="compact-sm" disabled={!canPruneContainers}
           onClick={() => { cleanup.reset(); setNotice(null); setConfirm({ kind: 'prune-containers' }); }}>
           Prune stopped containers
         </Button>
@@ -277,9 +334,9 @@ export default function DockerDiskUsage({ containers }: { containers: Container[
         <Group justify="space-between" align="start">
           <div>
             <Title order={2} size="h4">Images</Title>
-            <Text size="sm" c="dimmed">Images referenced by any container cannot be removed here.</Text>
+            <Text size="sm" c="dimmed">{imageRefsKnown ? 'Images referenced by any container cannot be removed here.' : 'Image cleanup requires a complete list of container image IDs.'}</Text>
           </div>
-          <Button variant="default" size="compact-sm" disabled={imageItems.length === 0 || cleanup.isPending}
+          <Button variant="default" size="compact-sm" disabled={!canPruneImages}
             onClick={() => { cleanup.reset(); setNotice(null); setConfirm({ kind: 'prune-images' }); }}>
             Prune unused images
           </Button>
@@ -296,37 +353,23 @@ export default function DockerDiskUsage({ containers }: { containers: Container[
             </Table.Tr>
           </Table.Thead>
           <Table.Tbody>
-            {imageItems.map(image => {
-              const id = image.Id ?? '';
-              const label = imageLabel(image);
-              const matched = new Set<string>();
-              if (id) for (const name of imageRefs.get(id) ?? []) matched.add(name);
-              for (const tag of image.RepoTags ?? []) for (const name of imageRefs.get(tag) ?? []) matched.add(name);
-              const names = [...matched];
-              const reportedCount = image.Containers != null && image.Containers > 0 ? image.Containers : 0;
-              const inUse = names.length > 0 || reportedCount > 0;
-              return <Table.Tr key={id || label}>
+            {imageRows.map(({ image, id, label, reference, candidate }) => <Table.Tr key={id || label}>
                 <Table.Td>
                   <Text size="sm" fw={650}>{label}</Text>
                   {id && <Text size="xs" c="dimmed"><Code>{id.replace(/^sha256:/, '').slice(0, 12)}</Code></Text>}
                 </Table.Td>
                 <Table.Td ta="right" style={{ fontVariantNumeric: 'tabular-nums' }}>{bytes(image.Size)}</Table.Td>
                 <Table.Td>
-                  {names.length > 0
-                    ? <Text size="sm">In use by {names.join(', ')}</Text>
-                    : reportedCount > 0
-                      ? <Text size="sm">In use by {reportedCount} container{reportedCount === 1 ? '' : 's'}</Text>
-                      : <Badge variant="light" color="gray">Unused</Badge>}
+                  <CleanupReference reference={reference} known={imageRefsKnown && images.isSuccess} />
                 </Table.Td>
                 <Table.Td ta="right">
-                  <Button variant="default" size="compact-sm" disabled={!id || inUse || cleanup.isPending}
+                  <Button variant="default" size="compact-sm" disabled={!candidate || !images.isSuccess || images.isFetching || !canClean}
                     aria-label={`Remove image ${label}`}
                     onClick={() => { cleanup.reset(); setNotice(null); setConfirm({ kind: 'remove-image', id, label }); }}>
                     Remove
                   </Button>
                 </Table.Td>
-              </Table.Tr>;
-            })}
+              </Table.Tr>)}
           </Table.Tbody>
         </Table>}
       </Stack>
@@ -338,8 +381,9 @@ export default function DockerDiskUsage({ containers }: { containers: Container[
           <div>
             <Title order={2} size="h4">Volumes</Title>
             <Text size="sm" c="dimmed">Removing a volume permanently erases its stored data.</Text>
+            {!volumeRefsKnown && <Text size="sm" c="dimmed">Volume cleanup requires a complete list of container mounts.</Text>}
           </div>
-          <Button variant="light" color="red" size="compact-sm" disabled={volumeItems.length === 0 || cleanup.isPending}
+          <Button variant="light" color="red" size="compact-sm" disabled={!canPruneVolumes}
             onClick={() => { cleanup.reset(); setNotice(null); setConfirm({ kind: 'prune-volumes' }); }}>
             Prune unused volumes
           </Button>
@@ -358,33 +402,21 @@ export default function DockerDiskUsage({ containers }: { containers: Container[
             </Table.Tr>
           </Table.Thead>
           <Table.Tbody>
-            {volumeItems.map(volume => {
-              const names = volumeRefs.get(volume.Name) ?? [];
-              const usage = asRecord(volume.UsageData);
-              const rawSize = num(usage?.Size);
-              const rawRefCount = num(usage?.RefCount);
-              const refCount = rawRefCount != null && rawRefCount >= 0 ? rawRefCount : 0;
-              const inUse = names.length > 0 || refCount > 0;
-              return <Table.Tr key={volume.Name}>
+            {volumeRows.map(({ volume, size, reference, candidate }) => <Table.Tr key={volume.Name}>
                 <Table.Td><Code>{volume.Name}</Code></Table.Td>
                 <Table.Td>{volume.Driver}</Table.Td>
-                <Table.Td ta="right" style={{ fontVariantNumeric: 'tabular-nums' }}>{rawSize != null && rawSize >= 0 ? bytes(rawSize) : 'Not reported'}</Table.Td>
+                <Table.Td ta="right" style={{ fontVariantNumeric: 'tabular-nums' }}>{size != null && size >= 0 ? bytes(size) : 'Not reported'}</Table.Td>
                 <Table.Td>
-                  {names.length > 0
-                    ? <Text size="sm">Mounted by {names.join(', ')}</Text>
-                    : refCount > 0
-                      ? <Text size="sm">Referenced by {refCount} container{refCount === 1 ? '' : 's'}</Text>
-                      : <Badge variant="light" color="gray">Unused</Badge>}
+                  <CleanupReference reference={reference} known={volumeRefsKnown && volumes.isSuccess} />
                 </Table.Td>
                 <Table.Td ta="right">
-                  <Button variant="light" color="red" size="compact-sm" disabled={inUse || cleanup.isPending}
+                  <Button variant="light" color="red" size="compact-sm" disabled={!candidate || !volumes.isSuccess || volumes.isFetching || !canClean}
                     aria-label={`Remove volume ${volume.Name}`}
                     onClick={() => { cleanup.reset(); setNotice(null); setConfirm({ kind: 'remove-volume', name: volume.Name }); }}>
                     Remove
                   </Button>
                 </Table.Td>
-              </Table.Tr>;
-            })}
+              </Table.Tr>)}
           </Table.Tbody>
         </Table>}
       </Stack>
@@ -395,19 +427,36 @@ export default function DockerDiskUsage({ containers }: { containers: Container[
       title={confirm ? cleanupTitle(confirm) : ''}>
       {confirm && <Stack>
         <Text size="sm">{cleanupDescription(confirm)}</Text>
+        {candidates && candidates.length > 0 && <div>
+          <Text size="sm" fw={650}>Candidates in the current inventory ({candidates.length})</Text>
+          <Text size="sm" c="dimmed">This is an estimate, not the deletion list. Docker applies its prune rules to the live host when you confirm and may remove a different set.</Text>
+          <Stack component="ul" aria-label="Cleanup candidates" tabIndex={0} gap={4} my="xs" ps="md" className="docker-cleanup-candidates">
+            {candidates.map(({ id, label }) => <li key={id}><Code>{label}</Code></li>)}
+          </Stack>
+        </div>}
+        {!confirmAllowed && !cleanup.isPending && <Text size="sm" role="status">
+          Cleanup is unavailable while inventory is being refreshed or no longer supports this action.
+        </Text>}
         {(confirm.kind === 'prune-volumes' || confirm.kind === 'remove-volume') && (
           <Alert color="red" title="Data will be permanently erased">
-            Deleted volumes cannot be recovered by Hivedenz. Confirm that no backups or application data are needed before continuing.
+            A volume with no container references can still hold application data or backups. Hivedenz cannot recover deleted files.
           </Alert>
         )}
         <ErrorNotice error={cleanup.error} />
         <Group justify="end">
           <Button data-autofocus variant="default" disabled={cleanup.isPending} onClick={() => setConfirm(null)}>Cancel</Button>
-          <Button color="red" loading={cleanup.isPending} onClick={() => cleanup.mutate(confirm)}>{cleanupActionLabel(confirm)}</Button>
+          <Button color="red" loading={cleanup.isPending} disabled={!confirmAllowed} onClick={() => cleanup.mutate(confirm)}>{cleanupActionLabel(confirm)}</Button>
         </Group>
       </Stack>}
     </Modal>
   </Stack>;
+}
+
+function CleanupReference({ reference, known }: { reference: string | null; known: boolean }) {
+  if (reference) return <Text size="sm">{reference}</Text>;
+  return <Badge variant="light" color={known ? 'gray' : 'orange'} className="docker-state">
+    {known ? 'No references found' : 'References unknown'}
+  </Badge>;
 }
 
 function cleanupTitle(action: CleanupConfirm) {

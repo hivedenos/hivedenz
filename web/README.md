@@ -93,6 +93,14 @@ The saved draft and last applied revision are independent; saving a draft does n
 
 An operation may change Docker before failing or reporting an unknown outcome. Inspect containers, mounts, and networks before retrying. A deployment warning can accompany success, for example when services started but cleanup did not finish. Check job details for cleanup errors or retained replacement backups and inspect both containers before retrying. Docker Manager keeps the latest accepted job for each stack while you navigate within the same connection. API callers can follow the deploy response’s `Location` while the job remains in history.
 
+On **Stacks**, runtime status is separate from the last deployment result. Use **Needs attention** to find stacks with unhealthy or non-running containers, **View logs** to jump to a container’s output, and **Inspect** on the stack’s service list to see exact Docker volume names or host paths alongside their container destinations.
+
+**Review deployment** groups the saved revision’s expected container changes into **Create**, **Replace**, **Remove**, and **Preserve**. An existing container may remain unclassified if its image must be pulled first. The review does not modify Docker; deployment plans again against the current Engine state. Once accepted, the latest job shows its progress and links to the stack’s containers and any retained replacement backups while that job remains available.
+
+On **Disk usage**, **No references found** describes the current inventory, not whether the data is safe to remove. Cleanup is disabled when the required container inventory cannot be verified. Bulk cleanup shows named candidates; Docker applies its prune rules to the live host, so the final deletion list can differ. Check detached volumes for application data and backups before removing them.
+
+Use **Pin web app** on a stack’s service or a container to add a shortcut to the desktop. Docker’s published TCP bindings are hints. Enter the full HTTP or HTTPS URL your browser can reach, including any reverse proxy path. The shortcut is saved only in the current browser for this Hivedenz address. You can also add shortcuts directly from **Pinned apps** on the desktop.
+
 ### Supported stack YAML
 
 Managed stacks accept a Dockerz subset of Compose: `services`, `networks`, and `volumes`, plus `name`, `version`, and `x-` extensions. Hivedenz controls the Engine project name. Services use existing `image` references and may declare `command`, `environment`, `networks`, `restart`, `ports`, `volumes`, and `depends_on`. Dependencies can wait for service start (`service_started`), not readiness. Use managed bridge networks or existing external networks and managed named volumes or existing external volumes. Bind mounts must use absolute paths on the Engine host.
@@ -128,7 +136,9 @@ Restoring the stack store does not restore Docker containers, networks, mounts, 
 
 ### Logs and web app pins
 
-To read logs, open **View logs** in the container inspector or select a service container under **Stack logs** on a managed or external stack. Each snapshot requests the last 100 lines with timestamps and stops if either output channel exceeds 32 KiB. Standard output and standard error appear separately unless the container uses a TTY, which merges them. **Refresh logs** requests a new snapshot. **Follow logs** shows new output as it arrives; **Stop following**, closing the viewer, or switching containers ends the session. The server allows one live session at a time for up to 60 seconds or 2 MiB of output. Restart following to open a new session. If a reverse proxy buffers responses, disable buffering for the follow endpoint. Treat logs as sensitive: applications can write credentials or other private data to them.
+Choose **Inspect** to open a linkable container page. **Overview** shows runtime state, health, exit details, and controls. **Resources** lists reported ports, networks, and mounts. Return to the container list to resume the same search and project filter, or return to the originating stack view.
+
+Open **Logs** on the container page or use **View logs** from a container list or stack. Snapshots request 50, 100, 250, or 500 recent lines with timestamps and stop at 32 KiB per output channel. Search matches text in the loaded output only, regardless of case. Standard output and standard error appear separately unless a TTY merges them. **Refresh logs** requests a new snapshot. **Follow logs** starts with the last 100 lines regardless of snapshot size. Leaving the Logs tab or switching containers ends the live stream. The server allows one live session at a time for up to 60 seconds or 2 MiB of output. If a reverse proxy buffers responses, disable buffering for the follow endpoint. Treat logs as sensitive: applications can write credentials or other private data to them.
 
 Pin a web UI with a name, an icon, and its HTTP(S) URL. Pins are stored in the browser for that Hivedenz origin, separately from the API token.
 

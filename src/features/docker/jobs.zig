@@ -381,16 +381,12 @@ pub const Worker = struct {
             .orphans = orphans,
             .stop = .{ .timeout_signal = 10, .timeout = deadline(15) },
         };
-        const options: compose.ExecutionOptions = .{
-            .labels = stack_engine.labels,
-            .image_pull_timeout = pull_timeout,
-            .container_replacement = .on_config_change,
-            .preserve_volume_mounts = true,
-            .before_apply = if (orphans.len == 0) null else .{
-                .context = &retiring,
-                .run = stack_engine.RetiringServices.stopBeforeApply,
-            },
-            .stop = retiring.stop,
+        var options = stack_engine.execution_options;
+        options.image_pull_timeout = pull_timeout;
+        options.stop = retiring.stop;
+        if (orphans.len != 0) options.before_apply = .{
+            .context = &retiring,
+            .run = stack_engine.RetiringServices.stopBeforeApply,
         };
         const executor: compose.Executor = .{ .client = lease.client };
         var report = switch (action) {

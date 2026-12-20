@@ -215,9 +215,11 @@ function DesktopWorkspace({ dirtyRef }: { dirtyRef: RefObject<boolean> }) {
   const hostAlerts = useHostAlerts();
   const storageUrl = storageRoute ? `${storageRoute.pathname}${storageRoute.search}` : '/';
   const dockerUrl = onDocker ? `${pathname}${location.search}` : dockerLocation.current ?? '/docker/stacks';
-  const containerPage = pathname === '/docker/containers';
+  const containerDetailPage = pathname.startsWith('/docker/containers/');
+  const containerPage = pathname === '/docker/containers' || containerDetailPage;
   const storageDockerPage = pathname === '/docker/storage';
-  const dockerTitle = containerPage ? 'Containers' : storageDockerPage ? 'Disk usage' : pathname === '/docker/stacks/new' ? 'New stack' : 'Compose stacks';
+  const dockerTitle = containerDetailPage ? 'Container details' : containerPage ? 'Containers' :
+    storageDockerPage ? 'Disk usage' : pathname === '/docker/stacks/new' ? 'New stack' : 'Compose stacks';
   const toDesktop = () => navigate('/desktop');
   const renderNav = (page: typeof pages[number]) => <NavLink key={page.path} component={Link} to={page.path} label={page.name} leftSection={<page.icon size={17} />}
     rightSection={page.path === '/alerts' && hostAlerts.alerts.length > 0 ? <Badge size="xs" variant="light" color={hostAlerts.criticalCount > 0 ? 'red' : 'orange'}>{hostAlerts.alerts.length}</Badge> : undefined}
@@ -258,7 +260,7 @@ function DesktopWorkspace({ dirtyRef }: { dirtyRef: RefObject<boolean> }) {
         <NavLink component={Link} to="/docker/storage" label="Disk usage" leftSection={<HardDrive size={17} />} active={storageDockerPage} aria-current={storageDockerPage ? 'page' : undefined} />
       </>}>
         <ContentBoundary section="Docker"><Suspense fallback={<Text role="status">Loading Docker Manager…</Text>}>
-          <DockerManager dirtyRef={dirtyRef} pinApp={() => pins.edit()} />
+          <DockerManager dirtyRef={dirtyRef} pinApp={pins.pinDockerApp} />
         </Suspense></ContentBoundary>
       </ManagerWindow>}
     </div>

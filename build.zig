@@ -176,13 +176,14 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
     const images = "compose/execution/images.zig";
     const report = "compose/execution/report.zig";
     const up = "compose/execution/up.zig";
+    const compose_root = "compose/root.zig";
     const client = "engine/client.zig";
     const loader = "compose/loading/root.zig";
     const yaml = "compose/loading/yaml.zig";
     const system = "engine/system/root.zig";
     const overlay = b.addWriteFiles();
     _ = overlay.addCopyDirectory(dep.path("src"), "src", .{
-        .exclude_extensions = &.{ options, images, report, up, client, loader, yaml, system },
+        .exclude_extensions = &.{ options, images, report, up, compose_root, client, loader, yaml, system },
     });
     patchDockerz(b, dep, overlay, options, &.{
         .{
@@ -201,11 +202,163 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
         .{ "pullImage(client, reference, options.auth)", "pullImage(client, reference, options)" },
         .{ "reference: []const u8, auth: registry.Auth", "reference: []const u8, options: Options" },
         .{ ".auth = auth,", ".auth = options.auth,\n        .timeout = options.image_pull_timeout," },
+        .{
+            "    options: Options,\n) ![]const u8 {",
+            \\    options: Options,
+            \\    comptime reviewing: bool,
+            \\) ![]const u8 {
+            ,
+        },
+        .{ "    try pullImage(client, reference, options);", "    if (reviewing) return error.ReviewImageNotCached;\n    try pullImage(client, reference, options);" },
     });
     patchDockerz(b, dep, overlay, report, &.{
         .{ "failure: ?anyerror = null,", "failure: ?anyerror = null,\n    services_started: bool = false," },
     });
     patchDockerz(b, dep, overlay, up, &.{
+        .{ "apply(client, project, options, &report)", "apply(client, project, options, &report, false, {})" },
+        .{
+            "fn apply(",
+            \\pub const ServiceImpact = struct {
+            \\    action: enum { create, replace, preserve, resolve_image },
+            \\    image_cached: bool = true,
+            \\};
+            \\
+            \\pub fn inspectUp(
+            \\    client: *Client,
+            \\    project: composeModel.Project,
+            \\    options: Options,
+            \\    impacts: []ServiceImpact,
+            \\) !void {
+            \\    std.debug.assert(impacts.len == project.services.len);
+            \\    var report: Report = .{ .arena = .init(client.allocator) };
+            \\    defer report.deinit();
+            \\    try apply(client, project, options, &report, true, impacts);
+            \\}
+            \\
+            \\fn checkBackup(
+            \\    client: *Client,
+            \\    report: *Report,
+            \\    name: []const u8,
+            \\) ![]const u8 {
+            \\    const a = report.arena.allocator();
+            \\    const backup_name = try a.print("{s}-dockerz-rollback", .{name});
+            \\    if (client.containers().get(backup_name)) |backup| {
+            \\        defer backup.deinit();
+            \\        const id = try a.dupe(u8, backup.value.Id orelse return error.InvalidDaemonResponse);
+            \\        recordRecovery(report, name, id);
+            \\        return error.ContainerBackupNameCollision;
+            \\    } else |err| if (err != error.NotFound) return err;
+            \\    return backup_name;
+            \\}
+            \\
+            \\fn checkServiceOwner(
+            \\    options: Options,
+            \\    project: []const u8,
+            \\    service: []const u8,
+            \\    labels: ?Value,
+            \\) !void {
+            \\    const key = options.labels.service;
+            \\    if (!isOwned(options.labels, labels, project, key) or !labelIs(labels, key, service))
+            \\        return error.ContainerNameCollision;
+            \\}
+            \\
+            \\fn apply(
+            ,
+        },
+        .{
+            "    report: *Report,\n) !void {\n    const service_order",
+            \\    report: *Report,
+            \\    comptime reviewing: bool,
+            \\    impacts: if (reviewing) []ServiceImpact else void,
+            \\) !void {
+            \\    const service_order
+            ,
+        },
+        .{ "var resolved_images: std.StringHashMapUnmanaged([]const u8)", "var resolved_images: std.StringHashMapUnmanaged(?[]const u8)" },
+        .{ "for (project.services, services) |service, *plan| {", "for (project.services, services, 0..) |service, *plan, index| {" },
+        .{
+            \\            entry.value_ptr.* = try resolveImage(client, a, service.image, options);
+            \\        }
+            \\        const image = entry.value_ptr.*;
+            ,
+            \\            entry.value_ptr.* = if (reviewing)
+            \\                resolveImage(client, a, service.image, options, true) catch |err| switch (err) {
+            \\                    error.ReviewImageNotCached => null,
+            \\                    else => return err,
+            \\                }
+            \\            else
+            \\                try resolveImage(client, a, service.image, options, false);
+            \\        }
+            \\        const image = entry.value_ptr.* orelse {
+            \\            if (!reviewing) unreachable;
+            \\            const name = try a.print("{s}-{s}-1", .{ project.name, service.name });
+            \\            if (options.container_replacement == .on_config_change) {
+            \\                _ = try checkBackup(client, report, name);
+            \\            }
+            \\            if (client.containers().get(name)) |inspected| {
+            \\                defer inspected.deinit();
+            \\                const config = inspected.value.Config orelse return error.ContainerNameCollision;
+            \\                try checkServiceOwner(options, project.name, service.name, config.Labels);
+            \\                impacts[index] = .{ .action = .resolve_image, .image_cached = false };
+            \\            } else |err| {
+            \\                if (err != error.NotFound) return err;
+            \\                impacts[index] = .{ .action = .create, .image_cached = false };
+            \\            }
+            \\            continue;
+            \\        };
+            ,
+        },
+        .{
+            \\        const backup_name = if (options.container_replacement == .on_config_change) blk: {
+            \\            const name = try a.print("{s}-dockerz-rollback", .{plan.name});
+            \\            if (client.containers().get(name)) |backup| {
+            \\                defer backup.deinit();
+            \\                const id = try a.dupe(u8, backup.value.Id orelse return error.InvalidDaemonResponse);
+            \\                recordRecovery(report, plan.name, id);
+            \\                return error.ContainerBackupNameCollision;
+            \\            } else |err| {
+            \\                if (err != error.NotFound) return err;
+            \\            }
+            \\            break :blk name;
+            \\        } else null;
+            ,
+            \\        const backup_name = if (options.container_replacement == .on_config_change)
+            \\            try checkBackup(client, report, plan.name)
+            \\        else
+            \\            null;
+            ,
+        },
+        .{
+            "            if (err == error.NotFound) continue;",
+            \\            if (err == error.NotFound) {
+            \\                if (reviewing) impacts[index] = .{ .action = .create };
+            \\                continue;
+            \\            }
+            ,
+        },
+        .{
+            \\        if (!isOwned(labels, config.Labels, project.name, service_label) or
+            \\            !labelIs(config.Labels, service_label, service.name))
+            \\        {
+            \\            return error.ContainerNameCollision;
+            \\        }
+            ,
+            "        try checkServiceOwner(options, project.name, service.name, config.Labels);",
+        },
+        .{ "            replacement_count += 1;", "            replacement_count += 1;\n            if (reviewing) impacts[index] = .{ .action = .replace };" },
+        .{
+            "    const pending = try a.alloc(PendingReplacement, replacement_count);",
+            \\    // Review shares preflight but cannot reach Engine mutations.
+            \\    if (reviewing) return;
+            \\    const pending = try a.alloc(PendingReplacement, replacement_count);
+            ,
+        },
+        .{
+            "        plan.action = .{ .reuse = try a.dupe(u8, value.Id orelse return error.InvalidDaemonResponse) };",
+            \\        plan.action = .{ .reuse = try a.dupe(u8, value.Id orelse return error.InvalidDaemonResponse) };
+            \\        if (reviewing) impacts[index] = .{ .action = .preserve };
+            ,
+        },
         .{ "    // Starts succeeded.", "    report.services_started = true;\n    // Starts succeeded." },
         .{
             "            const state = value.State orelse return error.InvalidDaemonResponse;",
@@ -238,6 +391,15 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             \\                .raw = .fromSeconds(30), .clock = .awake,
             \\            });
             \\        var index = report.created_containers.items.len;
+            ,
+        },
+    });
+    patchDockerz(b, dep, overlay, compose_root, &.{
+        .{
+            "pub const Executor = execution.Executor;",
+            \\pub const Executor = execution.Executor;
+            \\pub const inspectUp = @import("execution/up.zig").inspectUp;
+            \\pub const ServiceImpact = @import("execution/up.zig").ServiceImpact;
             ,
         },
     });

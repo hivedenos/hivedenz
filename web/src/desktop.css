@@ -118,6 +118,7 @@ summary { cursor: pointer; }
 .pinned-app > button { min-width: 40px; min-height: 40px; }
 .docker-content { overflow-wrap: anywhere; }
 .docker-log-output { max-height: 18rem; white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; }
+.docker-cleanup-candidates { max-height: 12rem; overflow: auto; overflow-wrap: anywhere; }
 .docker-state { max-width: 100%; height: auto; min-height: var(--badge-height); }
 .docker-state .mantine-Badge-label { white-space: normal; }
 .docker-entries { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--desktop-edge); }
@@ -164,10 +165,6 @@ summary { cursor: pointer; }
   .titlebar { cursor: default; }
   .docker-content .mantine-Button-root, .pinned-app > button { min-height: 44px; }
   .pinned-app > button { min-width: 44px; }
-  .compose-editor-grid { grid-template-columns: minmax(0, 1fr); }
-}
-@media (max-width: 450px) {
-  .docker-entry { grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
-  .docker-entry > :nth-child(2) { grid-row: 2; grid-column: 1 / -1; }
-  .docker-entry > :nth-child(3) { grid-row: 1; grid-column: 2; }
+  .compose-editor-grid, .docker-entry { grid-template-columns: minmax(0, 1fr); }
+  .docker-entry { gap: 8px; }
 }

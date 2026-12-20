@@ -6,6 +6,11 @@ const Allocator = std.mem.Allocator;
 const Deployment = @import("stacks.zig").Deployment;
 
 pub const labels: @FieldType(compose.ExecutionOptions, "labels") = .{ .managed = "io.hivedenz.stack.managed" };
+pub const execution_options: compose.ExecutionOptions = .{
+    .labels = labels,
+    .container_replacement = .on_config_change,
+    .preserve_volume_mounts = true,
+};
 
 pub fn load(a: Allocator, deployment: Deployment, diagnostic: ?*compose.InterpolationDiagnostic) !compose.LoadedProject {
     return compose.load(a, deployment.yaml, .{
@@ -30,8 +35,14 @@ pub const Preview = struct {
     issues: []const Issue = &.{},
     legacy: Legacy = .{},
     services: []const Service = &.{},
+    impact: ?[]const Change = null,
 
     const Service = struct { name: []const u8, image: []const u8 };
+    const Change = struct {
+        service: []const u8,
+        action: enum { create, replace, remove, preserve, resolve_image },
+        container_id: ?[]const u8 = null,
+    };
 };
 
 pub fn label(value: ?std.json.Value, key: []const u8) []const u8 {
@@ -58,6 +69,7 @@ fn projectFilter(a: Allocator, project: []const u8) ![]const u8 {
 
 pub const Orphan = struct {
     id: []const u8,
+    service: []const u8,
     state: enum { running, stopped, busy },
 };
 const Inventory = struct {
@@ -116,6 +128,7 @@ fn inventory(a: Allocator, client: *Client, deployment: Deployment, model: ?comp
                     const state = container.State orelse return error.InvalidDaemonResponse;
                     try orphans.append(a, .{
                         .id = try a.dupe(u8, id),
+                        .service = try a.dupe(u8, service),
                         .state = if (std.mem.eql(u8, state, "running"))
                             .running
                         else if (std.mem.eql(u8, state, "created") or std.mem.eql(u8, state, "exited") or std.mem.eql(u8, state, "dead"))
@@ -240,68 +253,126 @@ pub fn review(a: Allocator, client: *Client, deployment: Deployment) !Preview {
     }
     if (desired) |project| {
         const services = try a.alloc(Preview.Service, project.services.len);
-        var images: std.StringHashMapUnmanaged(void) = .empty;
         for (project.services, services) |service, *out| {
             out.* = .{ .name = try a.dupe(u8, service.name), .image = try a.dupe(u8, service.image) };
-            const path = try a.print("services.{s}", .{service.name});
-            const name = try a.print("{s}-{s}-1", .{ project.name, service.name });
-            if (client.containers().get(name)) |container| {
-                defer container.deinit();
-                const config = if (container.value.Config) |config| config.Labels else null;
-                if (!owned(config, project.name, labels.service) or !matches(config, labels.service, service.name)) {
-                    result.can_deploy = false;
-                    try issue(a, &issues, "container_name_collision", path, name);
-                }
-            } else |err| if (err != error.NotFound) return err;
-            if (!(try images.getOrPut(a, service.image)).found_existing) {
-                if (client.images().local().get(service.image, .{})) |image| image.deinit() else |err| {
-                    if (err != error.NotFound) return err;
-                    try issue(a, &issues, "image_not_cached", path, "Docker will try to pull this image during deployment. Registry access was not checked.");
-                }
-            }
         }
         result.services = services;
-        for (project.networks) |network| {
-            const path = try a.print("networks.{s}", .{network.key});
-            if (client.networks().get(network.engine_name, .{})) |found| {
-                defer found.deinit();
-                if (!std.mem.eql(u8, found.value.Name orelse "", network.engine_name) or
-                    (network.configuration == .managed and (!owned(found.value.Labels, project.name, labels.network) or
-                        !matches(found.value.Labels, labels.network, network.key))))
-                {
-                    result.can_deploy = false;
-                    try issue(a, &issues, "network_name_collision", path, try a.dupe(u8, network.engine_name));
+        if (result.can_deploy) {
+            result.impact = planImpact(a, client, project, services, observed.orphans, &issues) catch |err| blk: {
+                const message = switch (err) {
+                    error.ContainerNameCollision,
+                    error.NetworkNameCollision,
+                    error.VolumeNameCollision,
+                    error.ExternalNetworkNotFound,
+                    error.ExternalVolumeNotFound,
+                    => null,
+                    error.DockerStackVolumeMappingRequired => "A replacement would detach a volume. Inspect the container and mount the exact Docker volume at the same destination.",
+                    error.ContainerNotReadyForReplacement => "A container is busy. Inspect the current state before replacing or removing it.",
+                    error.ContainerBackupNameCollision => "A replacement backup remains. Inspect the containers before retrying.",
+                    error.ConfigurationChanged => "A Docker resource differs from the configuration that deployment requires. Inspect its current configuration.",
+                    error.UnsupportedVolumeDriver => "The external volume uses an unsupported driver or cluster configuration.",
+                    else => return err,
+                };
+                if (message) |text| {
+                    try issue(a, &issues, @errorName(err), null, text);
+                } else {
+                    const before = issues.items.len;
+                    try resourceFindings(a, client, project, &issues);
+                    if (issues.items.len == before) try issue(a, &issues, @errorName(err), null, "Docker resources changed or conflict with this deployment. Review again before deploying.");
                 }
-            } else |err| {
-                if (err != error.NotFound) return err;
-                if (network.configuration == .external) {
-                    result.can_deploy = false;
-                    try issue(a, &issues, "external_network_missing", path, try a.dupe(u8, network.engine_name));
-                }
-            }
-        }
-        for (project.volumes) |volume| {
-            const path = try a.print("volumes.{s}", .{volume.key});
-            if (client.volumes().get(volume.engine_name)) |found| {
-                defer found.deinit();
-                if (!std.mem.eql(u8, found.value.Name, volume.engine_name) or
-                    (volume.configuration == .managed and (!owned(found.value.Labels, project.name, labels.volume) or
-                        !matches(found.value.Labels, labels.volume, volume.key))))
-                {
-                    result.can_deploy = false;
-                    try issue(a, &issues, "volume_name_collision", path, try a.dupe(u8, volume.engine_name));
-                }
-            } else |err| {
-                if (err != error.NotFound) return err;
-                if (volume.configuration == .external) {
-                    result.can_deploy = false;
-                    try issue(a, &issues, "external_volume_missing", path, try a.dupe(u8, volume.engine_name));
-                }
-            }
+                result.can_deploy = false;
+                break :blk null;
+            };
         }
     }
     result.issues = issues.items;
     return result;
+}
+
+fn planImpact(
+    a: Allocator,
+    client: *Client,
+    project: compose.Project,
+    services: []const Preview.Service,
+    orphans: []const Orphan,
+    issues: *std.ArrayList(Issue),
+) ![]const Preview.Change {
+    try checkRetirement(orphans);
+    const actions = try a.alloc(compose.ServiceImpact, services.len);
+    defer a.free(actions);
+    try compose.inspectUp(client, project, execution_options, actions);
+    const changes = try a.alloc(Preview.Change, services.len + orphans.len);
+    var uncached: std.StringHashMapUnmanaged(void) = .empty;
+    defer uncached.deinit(a);
+    for (services, actions, changes[0..services.len]) |service, action, *change| {
+        change.* = .{ .service = service.name, .action = switch (action.action) {
+            .create => .create,
+            .replace => .replace,
+            .preserve => .preserve,
+            .resolve_image => .resolve_image,
+        } };
+        if (!action.image_cached and !(try uncached.getOrPut(a, service.image)).found_existing) {
+            const path = try a.print("services.{s}", .{service.name});
+            try issue(a, issues, "image_not_cached", path, "Docker will try to pull this image during deployment. Registry access was not checked.");
+        }
+    }
+    for (orphans, changes[services.len..]) |orphan, *change| {
+        change.* = .{ .service = orphan.service, .action = .remove, .container_id = orphan.id };
+    }
+    return changes;
+}
+
+fn resourceFindings(
+    a: Allocator,
+    client: *Client,
+    project: compose.Project,
+    issues: *std.ArrayList(Issue),
+) !void {
+    for (project.services) |service| {
+        const path = try a.print("services.{s}", .{service.name});
+        const name = try a.print("{s}-{s}-1", .{ project.name, service.name });
+        if (client.containers().get(name)) |container| {
+            defer container.deinit();
+            const config = if (container.value.Config) |config| config.Labels else null;
+            if (!owned(config, project.name, labels.service) or !matches(config, labels.service, service.name)) {
+                try issue(a, issues, "container_name_collision", path, name);
+            }
+        } else |err| if (err != error.NotFound) return err;
+    }
+    for (project.networks) |network| {
+        const path = try a.print("networks.{s}", .{network.key});
+        if (client.networks().get(network.engine_name, .{})) |found| {
+            defer found.deinit();
+            if (!std.mem.eql(u8, found.value.Name orelse "", network.engine_name) or
+                (network.configuration == .managed and (!owned(found.value.Labels, project.name, labels.network) or
+                    !matches(found.value.Labels, labels.network, network.key))))
+            {
+                try issue(a, issues, "network_name_collision", path, try a.dupe(u8, network.engine_name));
+            }
+        } else |err| {
+            if (err != error.NotFound) return err;
+            if (network.configuration == .external) {
+                try issue(a, issues, "external_network_missing", path, try a.dupe(u8, network.engine_name));
+            }
+        }
+    }
+    for (project.volumes) |volume| {
+        const path = try a.print("volumes.{s}", .{volume.key});
+        if (client.volumes().get(volume.engine_name)) |found| {
+            defer found.deinit();
+            if (!std.mem.eql(u8, found.value.Name, volume.engine_name) or
+                (volume.configuration == .managed and (!owned(found.value.Labels, project.name, labels.volume) or
+                    !matches(found.value.Labels, labels.volume, volume.key))))
+            {
+                try issue(a, issues, "volume_name_collision", path, try a.dupe(u8, volume.engine_name));
+            }
+        } else |err| {
+            if (err != error.NotFound) return err;
+            if (volume.configuration == .external) {
+                try issue(a, issues, "external_volume_missing", path, try a.dupe(u8, volume.engine_name));
+            }
+        }
+    }
 }
 
 test "unsupported Compose fields identify their location without echoing the value" {
@@ -317,6 +388,12 @@ test "unsupported Compose fields identify their location without echoing the val
     try std.testing.expectEqualStrings("", diagnostic.text());
 }
 
+fn checkRetirement(orphans: []const Orphan) !void {
+    for (orphans) |orphan| {
+        if (orphan.state == .busy) return error.ContainerNotReadyForReplacement;
+    }
+}
+
 pub const RetiringServices = struct {
     client: *Client,
     orphans: []const Orphan,
@@ -326,9 +403,7 @@ pub const RetiringServices = struct {
     /// Called by Dockerz after preflight but before creating or starting services.
     pub fn stopBeforeApply(context: *anyopaque) anyerror!void {
         const self: *RetiringServices = @ptrCast(@alignCast(context));
-        for (self.orphans) |orphan| {
-            if (orphan.state == .busy) return error.ContainerNotReadyForReplacement;
-        }
+        try checkRetirement(self.orphans);
         for (self.orphans, 0..) |orphan, i| {
             if (orphan.state != .running) continue;
             // A timed-out stop can still take effect; include it in rollback.

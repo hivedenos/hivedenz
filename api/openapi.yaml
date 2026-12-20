@@ -756,10 +756,11 @@ paths:
       operationId: previewDockerStack
       description: >
         Reviews the exact saved revision without changing Docker or the draft.
-        Reports definition findings, service images, and legacy Compose
-        resources. A successful review is a snapshot, not a reservation or
-        authorization to deploy; deployment rechecks eligibility. Does not pull
-        images or check registry access. For trusted Docker administrators only.
+        Reports definition findings, service images, legacy Compose resources,
+        and service impact using the deployment planner in read-only mode.
+        A successful review is a snapshot, not a reservation or authorization
+        to deploy; deployment plans again against live Docker state. Does not
+        pull images or check registry access. For trusted Docker administrators only.
       requestBody:
         $ref: "#/components/requestBodies/DockerStackRevision"
       responses:
@@ -2410,6 +2411,7 @@ components:
       properties:
         Id: { type: [string, "null"] }
         Name: { type: [string, "null"] }
+        RestartCount: { type: [integer, "null"] }
         Config:
           type: [object, "null"]
           properties:
@@ -2436,6 +2438,16 @@ components:
             Networks:
               type: [object, "null"]
               additionalProperties: true
+            Ports:
+              type: [object, "null"]
+              description: Current host bindings keyed by container port and protocol, such as 80/tcp.
+              additionalProperties:
+                type: [array, "null"]
+                items:
+                  type: object
+                  properties:
+                    HostIp: { type: [string, "null"] }
+                    HostPort: { type: [string, "null"] }
 
     DockerStack:
       type: object
@@ -2505,6 +2517,23 @@ components:
             properties:
               name: { type: string }
               image: { type: string }
+        impact:
+          type: array
+          description: >
+            Planned container changes against the current Docker inventory.
+            Omitted if a blocker prevents planning. Preserve means the existing
+            container is reused and can be started. resolve_image means an
+            existing container cannot be classified until its image resolves.
+            Remove retires the container without removing its Docker volumes.
+          items:
+            type: object
+            required: [service, action]
+            properties:
+              service: { type: string }
+              action: { enum: [create, replace, remove, preserve, resolve_image] }
+              container_id:
+                type: string
+                description: Existing Docker container ID for a removal.
 
     DockerJob:
       type: object

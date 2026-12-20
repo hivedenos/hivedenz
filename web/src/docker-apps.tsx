@@ -1,4 +1,4 @@
-import { Alert, Anchor, Button, Group, Modal, Paper, Select, SimpleGrid, Stack, Text, TextInput, Title } from '@mantine/core';
+import { Alert, Anchor, Button, Code, Group, Modal, Paper, Select, SimpleGrid, Stack, Text, TextInput, Title } from '@mantine/core';
 import { AppWindow, ArrowUpRight, Image, Monitor, Play, Plus, Server, Settings } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
@@ -7,7 +7,14 @@ const icons = { App: AppWindow, Media: Play, Photos: Image, Server, Dashboard: M
 type AppIcon = keyof typeof icons;
 interface PinnedApp { id: string; name: string; url: string; icon: AppIcon }
 interface PinnedAppsProps { apps: PinnedApp[]; error: string | null; edit: (app?: PinnedApp) => void }
+export interface DockerAppSource {
+  container: string;
+  suggestedName: string;
+  tcpBindings: string[];
+}
+type AppForm = Omit<PinnedApp, 'id'> & { id?: string; docker?: DockerAppSource };
 const storageKey = 'hivedenz:pinned-apps:v1';
+const maxNameLength = 70;
 const blank = { name: '', url: '', icon: 'App' as AppIcon };
 
 function webUrl(value: string) {
@@ -31,7 +38,7 @@ function readApps(): { apps: PinnedApp[]; error: string | null } {
 
 export function usePinnedApps() {
   const [{ apps, error }, setSaved] = useState(readApps);
-  const [form, setForm] = useState<(Omit<PinnedApp, 'id'> & { id?: string }) | null>(null);
+  const [form, setForm] = useState<AppForm | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   useEffect(() => {
     const sync = (event: StorageEvent) => {
@@ -43,6 +50,10 @@ export function usePinnedApps() {
   function edit(app?: PinnedApp) {
     setFormError(null);
     setForm(app ?? blank);
+  }
+  function pinDockerApp(docker: DockerAppSource) {
+    setFormError(null);
+    setForm({ ...blank, name: docker.suggestedName.slice(0, maxNameLength), docker });
   }
   function persist(next: PinnedApp[]) {
     try { localStorage.setItem(storageKey, JSON.stringify(next)); }
@@ -61,10 +72,25 @@ export function usePinnedApps() {
     persist(form.id ? apps.map(item => item.id === form.id ? app : item) : [...apps, app]);
   }
   const dialog = <Modal opened={!!form} onClose={() => setForm(null)} title={form?.id ? 'Configure pinned app' : 'Pin a web app'}>
-    {form && <form onSubmit={save}><Stack>
-      <Text size="sm" c="dimmed">Saved in this browser for this Hivedenz address only. Use a URL your browser can reach. Don’t include passwords or access tokens.</Text>
-      <TextInput autoFocus required label="App name" maxLength={70} value={form.name} onChange={event => setForm({ ...form, name: event.currentTarget.value })} />
-      <TextInput required label="Web URL" type="url" maxLength={2048} placeholder="https://app.example.net" value={form.url} onChange={event => setForm({ ...form, url: event.currentTarget.value })} />
+    {form && <form onSubmit={save} className={form.docker ? 'docker-content' : undefined}><Stack>
+      <Text size="sm" c="dimmed">Saved on the desktop in this browser for this Hivedenz address only. Don’t include passwords or access tokens.</Text>
+      {form.docker && <Paper component="section" aria-label="Docker connection hints" withBorder p="sm">
+        <Stack gap={4}>
+          <Text size="sm">Container: <Code>{form.docker.container}</Code></Text>
+          {form.docker.tcpBindings.length > 0 ? <>
+            <Text size="sm" fw={650}>Published TCP bindings</Text>
+            <Stack component="ul" gap={4} my={0} ps="md">
+              {form.docker.tcpBindings.map(binding => <li key={binding}><Code>{binding}</Code></li>)}
+            </Stack>
+            <Text size="sm" c="dimmed">These bindings are on the Docker host. They don’t tell Hivedenz which URL your browser can reach.</Text>
+          </> : <Text size="sm" c="dimmed">Docker reports no published TCP ports. Enter the app’s URL if it’s reachable through a reverse proxy or another route.</Text>}
+        </Stack>
+      </Paper>}
+      <TextInput data-autofocus={form.docker ? undefined : true} required label="App name" maxLength={maxNameLength} value={form.name}
+        onChange={event => setForm({ ...form, name: event.currentTarget.value })} />
+      <TextInput data-autofocus={form.docker ? true : undefined} required label="Web URL" type="url" maxLength={2048}
+        description={form.docker ? 'Enter the full HTTP or HTTPS address your browser can reach, including any proxy path.' : 'Enter a URL your browser can reach.'}
+        placeholder="https://app.example.net" value={form.url} onChange={event => setForm({ ...form, url: event.currentTarget.value })} />
       <Select label="Icon" data={Object.keys(icons)} value={form.icon} allowDeselect={false} onChange={value => { if (value && Object.hasOwn(icons, value)) setForm({ ...form, icon: value as AppIcon }); }} />
       {formError && <Alert color="red" role="alert">{formError}</Alert>}
       <Group justify="space-between">
@@ -73,7 +99,7 @@ export function usePinnedApps() {
       </Group>
     </Stack></form>}
   </Modal>;
-  return { apps, error, edit, dialog };
+  return { apps, error, edit, pinDockerApp, dialog };
 }
 
 export function PinnedApps({ apps, error, edit }: PinnedAppsProps) {

@@ -256,6 +256,7 @@ test "live Dockerz cutover refuses legacy ownership and preserves volume bytes t
         try wt.expectStatus(200);
         const result = (try wt.getJson()).object;
         try std.testing.expect(!result.get("can_deploy").?.bool);
+        try std.testing.expect(result.get("impact") == null);
         try std.testing.expectEqual(1, result.get("legacy").?.object.get("containers").?.array.items.len);
         const mount = result.get("legacy").?.object.get("mounts").?.array.items[0].object;
         try std.testing.expectEqualStrings(volume_name, mount.get("source").?.string);
@@ -297,6 +298,13 @@ test "live Dockerz cutover refuses legacy ownership and preserves volume bytes t
     defer deployed.deinit();
     try std.testing.expectEqualStrings("true", stack_engine.label(deployed.value.Config.?.Labels, stack_engine.labels.managed));
     try std.testing.expectEqualStrings(volume_name, deployed.value.Mounts.?[0].Name.?);
+    {
+        const deployment = try store.preview(a, "smoke", 2);
+        const review = try stack_engine.review(a, lease.client, deployment);
+        try std.testing.expect(review.can_deploy);
+        for (review.impact.?) |change| try std.testing.expectEqual(.preserve, change.action);
+        try std.testing.expectEqual(2, review.impact.?.len);
+    }
     try liveStackJob(&service, .deploy, 2, null);
     const reused = try lease.client.containers().get(smoke_name);
     defer reused.deinit();
@@ -311,6 +319,15 @@ test "live Dockerz cutover refuses legacy ownership and preserves volume bytes t
     const orphan = try lease.client.containers().get(old_name);
     defer orphan.deinit();
     try std.testing.expect(orphan.value.State.?.Running == true);
+    {
+        const deployment = try store.preview(a, "smoke", 3);
+        const review = try stack_engine.review(a, lease.client, deployment);
+        const impact = review.impact orelse return error.MissingDeploymentImpact;
+        try std.testing.expectEqual(2, impact.len);
+        try std.testing.expectEqual(.replace, impact[0].action);
+        try std.testing.expectEqual(.remove, impact[1].action);
+        try std.testing.expectEqualStrings(orphan.value.Id.?, impact[1].container_id.?);
+    }
     try liveStackJob(&service, .deploy, 3, null);
     const replaced = try lease.client.containers().get(smoke_name);
     defer replaced.deinit();
@@ -361,6 +378,13 @@ test "live Dockerz cutover refuses legacy ownership and preserves volume bytes t
         std.log.warn("Could not remove disposable volume {s}: {s}", .{ anonymous_volume, @errorName(err) });
     };
     _ = try store.save(a, "smoke", 5, anonymous_yaml ++ "    environment:\n      UPDATED: yes\n");
+    {
+        const deployment = try store.preview(a, "smoke", 6);
+        const review = try stack_engine.review(a, lease.client, deployment);
+        try std.testing.expect(!review.can_deploy);
+        try std.testing.expect(review.impact == null);
+        try std.testing.expectEqualStrings("DockerStackVolumeMappingRequired", review.issues[0].code);
+    }
     try liveStackJob(&service, .deploy, 6, "DockerStackVolumeMappingRequired");
     const still_anonymous = try lease.client.containers().get(smoke_name);
     defer still_anonymous.deinit();

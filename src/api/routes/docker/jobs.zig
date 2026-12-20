@@ -118,6 +118,7 @@ const Reply = struct {
     method: std.http.Method = .GET,
     target: []const u8,
     query_prefix: bool = false,
+    managed_filter: bool = true,
     status: std.http.Status = .ok,
     body: []const u8 = "",
 };
@@ -136,12 +137,84 @@ fn mockEngine(io: std.Io, listener: *std.Io.net.Server, replies: []const Reply) 
         if (reply.query_prefix) {
             try std.testing.expect(std.mem.startsWith(u8, request.head.target, reply.target));
             try std.testing.expect(std.mem.find(u8, request.head.target, "com.docker.compose.project") != null);
-            try std.testing.expect(std.mem.find(u8, request.head.target, "io.dockerz.managed") != null);
+            if (reply.managed_filter) {
+                try std.testing.expect(std.mem.find(u8, request.head.target, "io.dockerz.managed") != null);
+            }
         } else {
             try std.testing.expectEqualStrings(reply.target, request.head.target);
         }
         try request.respond(reply.body, .{ .status = reply.status, .keep_alive = false });
     }
+}
+
+test "deployment review classifies live changes without pulling or mutating Docker" {
+    const stack_engine = @import("../../../features/docker/stack_engine.zig");
+    const io = std.testing.io;
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    const missing = "{\"message\":\"missing\"}";
+    const image = "{\"Id\":\"sha256:abc\"}";
+    const orphan =
+        \\[{"Id":"old-id","State":"exited","Labels":{"io.hivedenz.stack.managed":"true","com.docker.compose.project":"demo","com.docker.compose.service":"old"}}]
+    ;
+    const web =
+        \\{"Id":"web-id","Image":"sha256:old","State":{"Running":true},"Config":{"Labels":{"io.hivedenz.stack.managed":"true","com.docker.compose.project":"demo","com.docker.compose.service":"web"}}}
+    ;
+    const replies = [_]Reply{
+        .{ .target = "/version", .body = "{\"ApiVersion\":\"1.55\",\"MinAPIVersion\":\"1.44\"}" },
+        .{ .target = "/v1.55/containers/json?all=true&filters=", .query_prefix = true, .managed_filter = false, .body = orphan },
+        .{ .target = "/v1.55/networks?filters=", .query_prefix = true, .managed_filter = false, .body = "[]" },
+        .{ .target = "/v1.55/volumes?filters=", .query_prefix = true, .managed_filter = false, .body = "{\"Volumes\":[]}" },
+        .{ .target = "/v1.55/networks/demo_default", .status = .not_found, .body = missing },
+        .{ .target = "/v1.55/images/alpine/json", .status = .not_found, .body = missing },
+        .{ .target = "/v1.55/containers/demo-new-1-dockerz-rollback/json", .status = .not_found, .body = missing },
+        .{ .target = "/v1.55/containers/demo-new-1/json", .status = .not_found, .body = missing },
+        .{ .target = "/v1.55/containers/demo-web-1-dockerz-rollback/json", .status = .not_found, .body = missing },
+        .{ .target = "/v1.55/containers/demo-web-1/json", .body = web },
+        .{ .target = "/v1.55/images/busybox/json", .body = image },
+        .{ .target = "/v1.55/containers/demo-worker-1-dockerz-rollback/json", .status = .not_found, .body = missing },
+        .{ .target = "/v1.55/containers/demo-worker-1/json", .body = "{\"Id\":\"worker-id\",\"State\":{\"Running\":true},\"Config\":{\"Labels\":{\"io.hivedenz.stack.managed\":\"true\",\"com.docker.compose.project\":\"demo\",\"com.docker.compose.service\":\"worker\"}}}" },
+    };
+    var mock = try io.concurrent(mockEngine, .{ io, &listener, &replies });
+    defer mock.cancel(io) catch {};
+    var service = try Service.init(std.testing.allocator, io, .{
+        .tcp = .{ .host = "127.0.0.1", .port = listener.socket.address.getPort() },
+    });
+    defer service.deinit();
+    var lease = try service.acquire(null);
+    defer lease.release();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try stack_engine.review(arena.allocator(), lease.client, .{
+        .project = "demo",
+        .engine_project = "demo",
+        .revision = 2,
+        .yaml =
+        \\services:
+        \\  new:
+        \\    image: alpine
+        \\  web:
+        \\    image: alpine
+        \\  worker:
+        \\    image: busybox
+        ,
+        .migration_complete = true,
+    });
+    try mock.await(io);
+    try std.testing.expect(result.can_deploy);
+    const impact = result.impact orelse return error.MissingDeploymentImpact;
+    try std.testing.expectEqual(4, impact.len);
+    try std.testing.expectEqual(.create, impact[0].action);
+    try std.testing.expectEqualStrings("new", impact[0].service);
+    try std.testing.expectEqual(.resolve_image, impact[1].action);
+    try std.testing.expectEqualStrings("web", impact[1].service);
+    try std.testing.expectEqual(.replace, impact[2].action);
+    try std.testing.expectEqualStrings("worker", impact[2].service);
+    try std.testing.expectEqual(.remove, impact[3].action);
+    try std.testing.expectEqualStrings("old-id", impact[3].container_id.?);
+    try std.testing.expectEqual(1, result.issues.len);
+    try std.testing.expectEqualStrings("image_not_cached", result.issues[0].code);
 }
 
 fn submitTest(comptime action: Action, service: *Service, body: anytype, project: ?[]const u8) !jobs.Id {
