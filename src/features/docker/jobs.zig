@@ -270,7 +270,12 @@ pub const Worker = struct {
                     return lease.captureError(err, null);
                 };
                 defer parsed.deinit();
-                status.result_json = try self.encode(parsed.value);
+                // Disk inventories can exceed the job buffer even within dockerz's response limit.
+                status.result_json = try std.json.Stringify.valueAlloc(
+                    self.allocator,
+                    parsed.value,
+                    .{ .emit_null_optional_fields = false },
+                );
             },
             .compose_up, .compose_down => {
                 const executor: compose.Executor = .{ .client = lease.client };

@@ -290,6 +290,65 @@ test "Docker job API queues work, retains an owned result and reports streamed p
     try mock.await(io);
 }
 
+test "Docker disk usage job returns reports larger than 256 KiB without truncating them" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+
+    const CacheEntry = struct { ID: []const u8, InUse: bool, Size: u64 };
+    const cache = try allocator.alloc(CacheEntry, 4096);
+    defer allocator.free(cache);
+    @memset(cache, .{ .ID = "n6j0vk93qx1a7t4s28mo5yewp", .InUse = false, .Size = 1048576 });
+    cache[cache.len - 1] = .{ .ID = "w403zyesmuc6arp9f8i15o7nk", .InUse = true, .Size = 2097152 };
+    const Report = struct { LayersSize: u64, BuildCache: []const CacheEntry };
+    const report: Report = .{ .LayersSize = 42, .BuildCache = cache };
+    const body = try std.json.Stringify.valueAlloc(allocator, report, .{});
+    defer allocator.free(body);
+
+    const replies = [_]Reply{
+        .{ .target = "/version", .body = "{\"ApiVersion\":\"1.55\",\"MinAPIVersion\":\"1.44\"}" },
+        .{ .target = "/v1.55/system/df", .body = body },
+    };
+    var mock = try io.concurrent(mockEngine, .{ io, &listener, &replies });
+    defer mock.cancel(io) catch {};
+
+    var service = try Service.init(allocator, io, .{
+        .tcp = .{ .host = "127.0.0.1", .port = listener.socket.address.getPort() },
+    });
+    defer service.deinit();
+
+    const usage_id = try submitTest(.disk_usage, &service, null, null);
+    const UsageStatus = struct {
+        state: enum { queued, running, succeeded, failed },
+        result: ?Report = null,
+    };
+    for (0..500) |_| {
+        var wt = httpz.testing.init(.{});
+        defer wt.deinit();
+        wt.param("id", &usage_id);
+        try serve(.status, &service, wt.req, wt.res);
+        try wt.expectStatus(200);
+        // The httpz fixture writes before reading, so a large reply can fill its socket.
+        const status = try std.json.parseFromSliceLeaky(
+            UsageStatus,
+            wt.arena,
+            wt.res.buffer.writer.buffered(),
+            .{ .ignore_unknown_fields = true },
+        );
+        switch (status.state) {
+            .queued, .running => try std.Io.sleep(io, .fromMilliseconds(2), .awake),
+            .succeeded => {
+                try std.testing.expectEqualDeep(report, status.result orelse return error.MissingReport);
+                return mock.await(io);
+            },
+            .failed => return error.DiskUsageJobFailed,
+        }
+    }
+    return error.JobDidNotComplete;
+}
+
 test "Docker Compose job consumes a validated definition after the request is released" {
     const io = std.testing.io;
     const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
