@@ -36,11 +36,11 @@ FROM archlinux:base-devel AS arch-base-amd64
 
 # Bootstrap Arch Linux ARM from its signed generic AArch64 root filesystem.
 FROM --platform=$BUILDPLATFORM debian:trixie-slim AS arch-arm-rootfs
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gpg gpgv libarchive-tools \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gpg gpg-agent gpgv libarchive-tools \
     && rm -rf /var/lib/apt/lists/*
 RUN install -d -m 700 /tmp/gnupg \
     && curl -fsSL https://raw.githubusercontent.com/archlinuxarm/archlinuxarm-keyring/master/archlinuxarm.gpg -o /tmp/upstream.gpg \
-    && gpg --batch --homedir /tmp/gnupg --allow-weak-key-signatures --import /tmp/upstream.gpg \
+    && gpg --batch --homedir /tmp/gnupg --import /tmp/upstream.gpg \
     && gpg --batch --homedir /tmp/gnupg --export 68B3537F39A313B3E574D06777193F152BDBE6A6 > /tmp/signer.gpg \
     && base=https://ca.us.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz \
     && curl -fsSL "$base" -o /tmp/rootfs.tar.gz \
