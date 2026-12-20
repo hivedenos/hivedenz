@@ -72,7 +72,7 @@ Open `http://localhost:5882/` unless the config changes the port. The daemon bin
 
 ## Docker Manager
 
-Add a `docker` object to the server configuration and restart Hivedenz. This example uses a local Docker socket and enables saved Compose stacks:
+The packaged `config.json` enables Docker Manager using `/var/run/docker.sock`. In an existing config without a `docker` object, add one and restart Hivedenz. Set `"docker": null` to disable Docker Manager. This example also enables saved Compose stacks via the optional `compose_root`:
 
 ```json
 {
