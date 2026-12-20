@@ -5,6 +5,7 @@
 !build.zig.zon
 !packaging/
 !packaging/PKGBUILD
+!packaging/config.json
 !packaging/debian.sh
 !packaging/hivedenz.service
 !packaging/hivedenz.spec

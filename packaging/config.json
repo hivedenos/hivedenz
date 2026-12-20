@@ -1,0 +1,11 @@
+{
+  "ip": "127.0.0.1",
+  "port": 5882,
+  "token_file": "/etc/hivedenz/token",
+  "mount_root": "/mnt/hivedenz",
+  "state_root": "/run/hivedenz",
+  "snapraid_root": "/var/lib/hivedenz/snapraid",
+  "allowed_filesystems": [
+    "ext4"
+  ]
+}

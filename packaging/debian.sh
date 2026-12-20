@@ -6,6 +6,7 @@ arch=$(dpkg --print-architecture)
 root=debian/hivedenz
 install -Dm755 zig-out/bin/hivedenz "$root/usr/bin/hivedenz"
 install -Dm644 hivedenz.service "$root/usr/lib/systemd/system/hivedenz.service"
+install -Dm644 config.json "$root/etc/hivedenz/config.json"
 mkdir -p "$root/DEBIAN" /out
 
 cat > debian/control <<'EOF'
@@ -29,6 +30,8 @@ Depends: ${shlibs#shlibs:Depends=}
 Suggests: mergerfs
 Description: Linux storage manager with an embedded web interface
 EOF
+printf '%s\n' '/etc/hivedenz/config.json' > "$root/DEBIAN/conffiles"
+
 cat > "$root/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
