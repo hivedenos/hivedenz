@@ -3,6 +3,10 @@ name: Build packages and Docker image
 on:
   pull_request:
   push:
+    branches:
+      - main
+    tags:
+      - 'v*'
   workflow_dispatch:
 
 permissions:
@@ -10,7 +14,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   packages:
@@ -32,15 +36,20 @@ jobs:
             name: Fedora
             files: '*.rpm'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
       - name: Build native package
         env:
           DISTRO: ${{ matrix.distro }}
           ARCH: ${{ matrix.arch }}
-        run: docker buildx build --platform "linux/$ARCH" --target "$DISTRO-package" --output type=local,dest=out .
-      - uses: actions/upload-artifact@v4
+        run: >-
+          docker buildx build --platform "linux/$ARCH" --target "$DISTRO-package"
+          --cache-from "type=gha,scope=$DISTRO-$ARCH"
+          --cache-to "type=gha,mode=max,scope=$DISTRO-$ARCH"
+          --output type=local,dest=out .
+      - uses: actions/upload-artifact@v7
         with:
           name: hivedenz-package-${{ matrix.distro }}-${{ matrix.arch }}
           path: out/${{ matrix.files }}
@@ -61,12 +70,16 @@ jobs:
     env:
       ARCH: ${{ matrix.arch }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
       - name: Build and smoke-test image
         run: |
           docker buildx build --platform "linux/$ARCH" --load -t "hivedenz:ci-$ARCH" \
+            --cache-from "type=gha,scope=debian-$ARCH" \
+            --cache-from "type=gha,scope=docker-$ARCH" \
+            --cache-to "type=gha,mode=max,scope=docker-$ARCH" \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" .
           config=$(mktemp -d)
@@ -82,7 +95,7 @@ jobs:
           test -s "$config/frontend.js"
       - name: Export image
         run: docker save "hivedenz:ci-$ARCH" | gzip -c > "hivedenz-linux-$ARCH.tar.gz"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: hivedenz-docker-${{ matrix.arch }}
           path: hivedenz-linux-${{ matrix.arch }}.tar.gz
@@ -91,15 +104,16 @@ jobs:
 
   publish:
     name: Publish to GHCR
-    needs: [docker]
+    needs: [docker, release]
     if: >-
       !cancelled() && needs.docker.result == 'success' &&
-      (github.event_name == 'push' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/tags/v')))
+      (needs.release.result == 'success' ||
+      (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
     runs-on: ubuntu-latest
     permissions:
       packages: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: hivedenz-docker-*
           path: images
@@ -142,7 +156,7 @@ jobs:
       id-token: write
     steps:
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: hivedenz-package-*
           path: release-assets

@@ -56,6 +56,7 @@ RUN printf 'Server = https://ca.us.mirror.archlinuxarm.org/$arch/$repo\n' > /etc
     && pacman-key --init && pacman-key --populate archlinuxarm
 
 FROM arch-base-${TARGETARCH} AS arch-build
+ARG TARGETARCH
 RUN pacman -Syu --noconfirm --needed base-devel btrfs-progs ca-certificates curl e2fsprogs systemd-libs util-linux-libs xfsprogs \
     && useradd --create-home builder
 WORKDIR /src
@@ -63,13 +64,15 @@ COPY --from=source --chown=builder:builder / /
 COPY --chown=builder:builder packaging/PKGBUILD ./
 RUN install -d -o builder -g builder /out
 USER builder
-RUN /opt/zig/zig build -Dweb=true -Doptimize=ReleaseSafe \
+RUN --mount=type=cache,id=zig-arch-${TARGETARCH},target=/tmp/zig-cache,mode=0777 \
+    ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache /opt/zig/zig build -Dweb=true -Doptimize=ReleaseSafe \
     && HIVEDENZ_VERSION="$(cat version)" PKGDEST=/out makepkg --noconfirm
 
 FROM scratch AS arch-package
 COPY --from=arch-build /out/ /
 
 FROM debian:trixie-slim AS debian-build
+ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates dpkg-dev libc6-dev libblkid-dev libbtrfsutil-dev libcurl4-openssl-dev \
     libext2fs-dev libfdisk-dev libmount-dev libsystemd-dev linux-libc-dev pkgconf xfslibs-dev \
@@ -77,13 +80,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /src
 COPY --from=source / /
 COPY packaging/debian.sh ./
-RUN /opt/zig/zig build -Dweb=true -Doptimize=ReleaseSafe \
+RUN --mount=type=cache,id=zig-debian-${TARGETARCH},target=/root/.cache/zig \
+    /opt/zig/zig build -Dweb=true -Doptimize=ReleaseSafe \
     && sh debian.sh "$(cat version)"
 
 FROM scratch AS debian-package
 COPY --from=debian-build /out/ /
 
 FROM fedora:44 AS fedora-build
+ARG TARGETARCH
 RUN dnf install -y btrfs-progs-devel ca-certificates e2fsprogs-devel glibc-devel \
     kernel-headers libblkid-devel libcurl-devel libfdisk-devel libmount-devel \
     pkgconf-pkg-config rpm-build systemd-devel xfsprogs-devel \
@@ -91,7 +96,8 @@ RUN dnf install -y btrfs-progs-devel ca-certificates e2fsprogs-devel glibc-devel
 WORKDIR /src
 COPY --from=source / /
 COPY packaging/hivedenz.spec ./
-RUN /opt/zig/zig build -Dweb=true -Doptimize=ReleaseSafe \
+RUN --mount=type=cache,id=zig-fedora-${TARGETARCH},target=/root/.cache/zig \
+    /opt/zig/zig build -Dweb=true -Doptimize=ReleaseSafe \
     && rpmbuild -bb --define "hivedenz_version $(cat version)" --define '_rpmfilename %{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm' \
         --define '_sourcedir /src/zig-out/bin' --define '_rpmdir /out' hivedenz.spec
 
