@@ -66,6 +66,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 test {
+    _ = @import("config.zig");
     _ = @import("features/storage/snapraid/state.zig");
     _ = @import("features/storage/snapraid/migrations.zig");
     _ = @import("features/storage/snapraid/changes.zig");

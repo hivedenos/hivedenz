@@ -11,6 +11,7 @@ pub const MergerfsBranch = struct {
 };
 
 pub const Config = struct {
+    ip: []const u8 = "127.0.0.1",
     port: u16 = 5882,
     snapraid_slots: []const snapraid.Slot = &.{},
     snapraid_targets: []const snapraid.Target = &.{},
@@ -31,6 +32,11 @@ pub const Config = struct {
     docker: ?docker.Config = null,
 };
 
+pub fn parseListenAddress(ip: []const u8, port: u16) !std.Io.net.IpAddress {
+    if (port == 0) return error.InvalidConfiguration;
+    return std.Io.net.IpAddress.parse(ip, port) catch return error.InvalidConfiguration;
+}
+
 pub fn load(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -44,6 +50,14 @@ pub fn load(
     );
     defer allocator.free(bytes);
 
+    return parseSlice(allocator, bytes, path);
+}
+
+pub fn parseSlice(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    path: []const u8,
+) !std.json.Parsed(Config) {
     const parsed = try std.json.parseFromSlice(
         Config,
         allocator,
@@ -53,6 +67,7 @@ pub fn load(
     errdefer parsed.deinit();
 
     const config = parsed.value;
+    _ = try parseListenAddress(config.ip, config.port);
     try snapraid.validate(config.snapraid_root, config.snapraid_slots, config.snapraid_targets);
     if (config.docker) |docker_config| {
         try docker.validate(docker_config);
@@ -61,7 +76,7 @@ pub fn load(
         if (std.mem.eql(u8, slot.config_path, path) or std.mem.eql(u8, slot.config_path, config.token_file))
             return error.InvalidConfiguration;
     }
-    if (config.port == 0 or !std.fs.path.isAbsolute(config.token_file) or
+    if (!std.fs.path.isAbsolute(config.token_file) or
         !std.fs.path.isAbsolute(config.mount_root) or std.mem.eql(u8, config.mount_root, "/") or
         std.mem.indexOfScalar(u8, config.token_file, 0) != null or
         std.mem.indexOfScalar(u8, config.mount_root, 0) != null or
@@ -121,4 +136,70 @@ fn validateDiskIds(ids: []const []const u8, enabled: bool) !void {
             if (std.mem.eql(u8, previous, id)) return error.InvalidConfiguration;
         }
     }
+}
+
+test "parseSlice defaults ip to 127.0.0.1 and port to 5882" {
+    const parsed = try parseSlice(
+        std.testing.allocator,
+        \\{"token_file":"/etc/hivedenz/token"}
+        ,
+        "/etc/hivedenz/config.json",
+    );
+    defer parsed.deinit();
+
+    try std.testing.expectEqualStrings("127.0.0.1", parsed.value.ip);
+    try std.testing.expectEqual(@as(u16, 5882), parsed.value.port);
+}
+
+test "parseSlice accepts custom IPv4 and IPv6 listen addresses" {
+    const ipv4 = try parseSlice(
+        std.testing.allocator,
+        \\{"ip":"0.0.0.0","port":8080,"token_file":"/etc/hivedenz/token"}
+        ,
+        "/etc/hivedenz/config.json",
+    );
+    defer ipv4.deinit();
+    const addr4 = try parseListenAddress(ipv4.value.ip, ipv4.value.port);
+    try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, addr4.ip4.bytes);
+    try std.testing.expectEqual(@as(u16, 8080), addr4.ip4.port);
+
+    const ipv6 = try parseSlice(
+        std.testing.allocator,
+        \\{"ip":"::1","port":8443,"token_file":"/etc/hivedenz/token"}
+        ,
+        "/etc/hivedenz/config.json",
+    );
+    defer ipv6.deinit();
+    const addr6 = try parseListenAddress(ipv6.value.ip, ipv6.value.port);
+    try std.testing.expectEqual(@as(u16, 8443), addr6.ip6.port);
+}
+
+test "parseSlice rejects invalid ip or zero port" {
+    try std.testing.expectError(
+        error.InvalidConfiguration,
+        parseSlice(
+            std.testing.allocator,
+            \\{"ip":"not-an-ip","port":5882,"token_file":"/etc/hivedenz/token"}
+            ,
+            "/etc/hivedenz/config.json",
+        ),
+    );
+    try std.testing.expectError(
+        error.InvalidConfiguration,
+        parseSlice(
+            std.testing.allocator,
+            \\{"ip":"","port":5882,"token_file":"/etc/hivedenz/token"}
+            ,
+            "/etc/hivedenz/config.json",
+        ),
+    );
+    try std.testing.expectError(
+        error.InvalidConfiguration,
+        parseSlice(
+            std.testing.allocator,
+            \\{"ip":"127.0.0.1","port":0,"token_file":"/etc/hivedenz/token"}
+            ,
+            "/etc/hivedenz/config.json",
+        ),
+    );
 }

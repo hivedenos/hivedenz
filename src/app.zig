@@ -1,7 +1,8 @@
 const std = @import("std");
 const httpz = @import("httpz");
 
-const Config = @import("config.zig").Config;
+const config_mod = @import("config.zig");
+const Config = config_mod.Config;
 const Storage = @import("features/storage/service.zig").Service;
 const Auth = @import("features/auth/service.zig").Service;
 const Docker = @import("features/docker/service.zig").Service;
@@ -10,7 +11,7 @@ const errors = @import("api/errors.zig");
 
 pub const App = struct {
     io: std.Io,
-    port: u16,
+    listen_address: std.Io.net.IpAddress,
     auth: Auth,
     storage: Storage,
     docker: Docker,
@@ -20,6 +21,7 @@ pub const App = struct {
         io: std.Io,
         config: Config,
     ) !App {
+        const listen_address = try config_mod.parseListenAddress(config.ip, config.port);
         const auth = try Auth.init(io, allocator, config.token_file);
 
         var storage = try Storage.init(allocator, io, config);
@@ -29,7 +31,7 @@ pub const App = struct {
 
         return .{
             .io = io,
-            .port = config.port,
+            .listen_address = listen_address,
             .auth = auth,
             .storage = storage,
             .docker = docker,

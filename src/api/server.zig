@@ -9,7 +9,7 @@ pub fn run(allocator: std.mem.Allocator, app: *App) !void {
         app.io,
         allocator,
         .{
-            .address = .localhost(app.port),
+            .address = .{ .ip = app.listen_address },
             .workers = .{
                 .count = 1,
                 .max_conn = 128,
@@ -41,10 +41,10 @@ pub fn run(allocator: std.mem.Allocator, app: *App) !void {
     try routes.register(router);
     if (build_options.web) {
         try @import("web.zig").register(router);
-        std.log.info("Web UI available at http://localhost:{d}/", .{app.port});
+        std.log.info("Web UI available at http://{f}/", .{app.listen_address});
     }
 
-    std.log.info("Listening on http://localhost:{d}/api/v1", .{app.port});
+    std.log.info("Listening on http://{f}/api/v1", .{app.listen_address});
 
     try server.listen();
 }
