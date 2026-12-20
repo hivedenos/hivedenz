@@ -1,0 +1,17 @@
+[Unit]
+Description=Hivedenz Linux storage and Docker manager
+After=network-online.target local-fs.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/hivedenz serve /etc/hivedenz/config.json
+Restart=on-failure
+RestartSec=5s
+ConfigurationDirectory=hivedenz
+RuntimeDirectory=hivedenz
+RuntimeDirectoryPreserve=yes
+StateDirectory=hivedenz
+
+[Install]
+WantedBy=multi-user.target

@@ -6,6 +6,7 @@
 !packaging/
 !packaging/PKGBUILD
 !packaging/debian.sh
+!packaging/hivedenz.service
 !packaging/hivedenz.spec
 !src/
 !src/**

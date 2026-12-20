@@ -61,7 +61,7 @@ RUN pacman --disable-sandbox -Syu --noconfirm --needed base-devel btrfs-progs ca
     && useradd --create-home builder
 WORKDIR /src
 COPY --from=source --chown=builder:builder / /
-COPY --chown=builder:builder packaging/PKGBUILD ./
+COPY --chown=builder:builder packaging/PKGBUILD packaging/hivedenz.service ./
 RUN install -d -o builder -g builder /out
 USER builder
 RUN --mount=type=cache,id=zig-arch-${TARGETARCH},target=/tmp/zig-cache,mode=0777 \
@@ -79,7 +79,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY --from=source / /
-COPY packaging/debian.sh ./
+COPY packaging/debian.sh packaging/hivedenz.service ./
 RUN --mount=type=cache,id=zig-debian-${TARGETARCH},target=/root/.cache/zig \
     /opt/zig/zig build -Dweb=true -Doptimize=ReleaseSafe \
     && sh debian.sh "$(cat version)"
@@ -95,9 +95,10 @@ RUN dnf install -y btrfs-progs-devel ca-certificates e2fsprogs-devel glibc-devel
     && dnf clean all
 WORKDIR /src
 COPY --from=source / /
-COPY packaging/hivedenz.spec ./
+COPY packaging/hivedenz.spec packaging/hivedenz.service ./
 RUN --mount=type=cache,id=zig-fedora-${TARGETARCH},target=/root/.cache/zig \
     /opt/zig/zig build -Dweb=true -Doptimize=ReleaseSafe \
+    && install -Dm644 hivedenz.service /src/zig-out/bin/hivedenz.service \
     && rpmbuild -bb --define "hivedenz_version $(cat version)" --define '_rpmfilename %{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm' \
         --define '_sourcedir /src/zig-out/bin' --define '_rpmdir /out' hivedenz.spec
 

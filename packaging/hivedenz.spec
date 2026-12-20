@@ -6,6 +6,7 @@ License:        LicenseRef-NotProvided
 ExclusiveArch:  x86_64 aarch64
 Suggests:       mergerfs
 Source0:        hivedenz
+Source1:        hivedenz.service
 
 # The input is already built in the matching Fedora image by Zig.
 %global debug_package %{nil}
@@ -15,6 +16,8 @@ Hivedenz provides a web interface and REST API for managing Linux storage.
 
 %install
 install -Dm755 %{SOURCE0} %{buildroot}%{_bindir}/hivedenz
+install -Dm644 %{SOURCE1} %{buildroot}/usr/lib/systemd/system/hivedenz.service
 
 %files
 %{_bindir}/hivedenz
+/usr/lib/systemd/system/hivedenz.service
