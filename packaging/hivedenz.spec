@@ -4,10 +4,12 @@ Release:        1%{?dist}
 Summary:        Linux storage manager with an embedded web interface
 License:        LicenseRef-NotProvided
 ExclusiveArch:  x86_64 aarch64
+Requires(post): coreutils
 Suggests:       mergerfs
 Source0:        hivedenz
 Source1:        hivedenz.service
 Source2:        config.json
+Source3:        generate-token
 
 # The input is already built in the matching Fedora image by Zig.
 %global debug_package %{nil}
@@ -19,8 +21,14 @@ Hivedenz provides a web interface and REST API for managing Linux storage.
 install -Dm755 %{SOURCE0} %{buildroot}%{_bindir}/hivedenz
 install -Dm644 %{SOURCE1} %{buildroot}/usr/lib/systemd/system/hivedenz.service
 install -Dm644 %{SOURCE2} %{buildroot}%{_sysconfdir}/hivedenz/config.json
+install -Dm755 %{SOURCE3} %{buildroot}%{_prefix}/lib/hivedenz/generate-token
+
+%post
+%{_prefix}/lib/hivedenz/generate-token %{_sysconfdir}/hivedenz/token
 
 %files
+%dir %{_prefix}/lib/hivedenz
+%{_prefix}/lib/hivedenz/generate-token
 %{_bindir}/hivedenz
 /usr/lib/systemd/system/hivedenz.service
 %dir %{_sysconfdir}/hivedenz

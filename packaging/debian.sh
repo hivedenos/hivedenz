@@ -7,6 +7,7 @@ root=debian/hivedenz
 install -Dm755 zig-out/bin/hivedenz "$root/usr/bin/hivedenz"
 install -Dm644 hivedenz.service "$root/usr/lib/systemd/system/hivedenz.service"
 install -Dm644 config.json "$root/etc/hivedenz/config.json"
+install -Dm755 generate-token "$root/usr/lib/hivedenz/generate-token"
 mkdir -p "$root/DEBIAN" /out
 
 cat > debian/control <<'EOF'
@@ -35,8 +36,13 @@ printf '%s\n' '/etc/hivedenz/config.json' > "$root/DEBIAN/conffiles"
 cat > "$root/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
-if [ "$1" = configure ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-    systemctl daemon-reload >/dev/null 2>&1 || true
+if [ "$1" = configure ]; then
+    if [ "${HIVEDENZ_SKIP_TOKEN_GENERATION:-0}" != 1 ]; then
+        /usr/lib/hivedenz/generate-token /etc/hivedenz/token
+    fi
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
 fi
 EOF
 chmod 755 "$root/DEBIAN/postinst"

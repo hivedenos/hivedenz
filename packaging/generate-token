@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+
+path=$1
+token_exists() { [ -e "$path" ] || [ -L "$path" ]; }
+if token_exists; then
+    exit 0
+fi
+
+umask 077
+bytes=$(od -An -v -tx1 -N32 /dev/urandom)
+token=$(printf '%s' "$bytes" | tr -d '[:space:]')
+if [ "${#token}" -ne 64 ]; then
+    echo 'Could not generate a Hivedenz token: expected 32 random bytes.' >&2
+    exit 1
+fi
+
+tmp=$(mktemp "${path}.XXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+printf '%s\n' "$token" > "$tmp"
+# Publish the complete file without replacing a credential created concurrently.
+ln -T -- "$tmp" "$path" 2>/dev/null || token_exists

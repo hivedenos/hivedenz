@@ -6,6 +6,7 @@ arch=('x86_64' 'aarch64')
 license=('LicenseRef-NotProvided')
 depends=('glibc' 'btrfs-progs' 'curl' 'e2fsprogs' 'systemd-libs' 'util-linux-libs')
 optdepends=('mergerfs: mergerfs pool management')
+install=hivedenz.install
 backup=('etc/hivedenz/config.json')
 options=('!strip' '!debug')
 
@@ -13,4 +14,5 @@ package() {
     install -Dm755 "$startdir/zig-out/bin/hivedenz" "$pkgdir/usr/bin/hivedenz"
     install -Dm644 "$startdir/hivedenz.service" "$pkgdir/usr/lib/systemd/system/hivedenz.service"
     install -Dm644 "$startdir/config.json" "$pkgdir/etc/hivedenz/config.json"
+    install -Dm755 "$startdir/generate-token" "$pkgdir/usr/lib/hivedenz/generate-token"
 }

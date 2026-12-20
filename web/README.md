@@ -56,7 +56,9 @@ GitHub Actions supplies an OIDC identity to Sigstore, which issues a short-lived
 
 The workflow publishes both tested image architectures under the same tags at `ghcr.io/OWNER/REPOSITORY`, so Docker selects the right architecture when pulling. Default-branch pushes set `latest` and the full commit SHA. A successful GitHub release also publishes the matching image tag (for example, `v0.0.2`) without changing `latest`. Replace `OWNER/REPOSITORY` with the lowercase GitHub repository path. New GHCR packages are private by default; authenticate to pull a private image or change its visibility in GitHub Packages if anonymous pulls are intended.
 
-For a native install, run `hivedenz serve /path/to/config.json` with an existing config and token file. For Docker, mount a directory containing `config.json` and the token, and set `token_file` to its absolute path inside the mount (for example, `/etc/hivedenz/token`):
+Native packages install `/etc/hivedenz/config.json` and generate a root-only token at `/etc/hivedenz/token` if it does not already exist. Upgrades leave an existing token untouched. Start the service with `sudo systemctl enable --now hivedenz.service`. If you change `token_file` to a custom path, supply that file yourself.
+
+For Docker, mount a directory containing `config.json` and your own token, and set `token_file` to its absolute path inside the mount (for example, `/etc/hivedenz/token`):
 
 ```sh
 docker run --rm --network host \
