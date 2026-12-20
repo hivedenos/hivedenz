@@ -161,25 +161,174 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_docker_tests = b.addRunArtifact(docker_tests);
+    if (b.option([]const u8, "docker-test-socket", "Disposable Docker socket for live Docker tests")) |socket| {
+        run_docker_tests.setEnvironmentVariable("HIVEDENZ_DISPOSABLE_DOCKER_SOCKET", socket);
+        run_docker_tests.has_side_effects = true;
+    }
 
     const docker_test_step = b.step("test-docker", "Run Docker feature and route unit tests");
     docker_test_step.dependOn(&run_docker_tests.step);
 }
 
-// Keep the Compose pull timeout and event frame memory limit until upstream supports them.
+// Keep local Compose deadlines, outcome details and the event frame memory limit.
 fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
     const options = "compose/execution/options.zig";
     const images = "compose/execution/images.zig";
+    const report = "compose/execution/report.zig";
+    const up = "compose/execution/up.zig";
+    const client = "engine/client.zig";
+    const loader = "compose/loading/root.zig";
+    const yaml = "compose/loading/yaml.zig";
     const system = "engine/system/root.zig";
     const overlay = b.addWriteFiles();
     _ = overlay.addCopyDirectory(dep.path("src"), "src", .{
-        .exclude_extensions = &.{ options, images, system },
+        .exclude_extensions = &.{ options, images, report, up, client, loader, yaml, system },
     });
     patchDockerz(b, dep, overlay, options, &.{
-        .{ "pub const Options = struct {", "pub const Options = struct {\n    image_pull_timeout: @import(\"std\").Io.Timeout = .none," },
+        .{
+            "pub const Options = struct {",
+            \\pub const Options = struct {
+            \\    image_pull_timeout: @import("std").Io.Timeout = .none,
+            \\    preserve_volume_mounts: bool = false,
+            \\    before_apply: ?struct {
+            \\        context: *anyopaque,
+            \\        run: *const fn (*anyopaque) anyerror!void,
+            \\    } = null,
+            ,
+        },
     });
     patchDockerz(b, dep, overlay, images, &.{
-        .{ ".auth = options.auth,", ".auth = options.auth,\n                .timeout = options.image_pull_timeout," },
+        .{ "pullImage(client, reference, options.auth)", "pullImage(client, reference, options)" },
+        .{ "reference: []const u8, auth: registry.Auth", "reference: []const u8, options: Options" },
+        .{ ".auth = auth,", ".auth = options.auth,\n        .timeout = options.image_pull_timeout," },
+    });
+    patchDockerz(b, dep, overlay, report, &.{
+        .{ "failure: ?anyerror = null,", "failure: ?anyerror = null,\n    services_started: bool = false," },
+    });
+    patchDockerz(b, dep, overlay, up, &.{
+        .{ "    // Starts succeeded.", "    report.services_started = true;\n    // Starts succeeded." },
+        .{
+            "            const state = value.State orelse return error.InvalidDaemonResponse;",
+            \\            if (options.preserve_volume_mounts) {
+            \\                for (value.Mounts orelse &.{}) |current| {
+            \\                    const volume_name = current.Name orelse continue;
+            \\                    const target = current.Destination orelse return error.InvalidDaemonResponse;
+            \\                    for (service.mounts) |mount| {
+            \\                        if (mount.source == .volume_index and eq(target, mount.target) and
+            \\                            eq(volume_name, project.volumes[mount.source.volume_index].engine_name)) break;
+            \\                    } else return error.DockerStackVolumeMappingRequired;
+            \\                }
+            \\            }
+            \\            const state = value.State orelse return error.InvalidDaemonResponse;
+            ,
+        },
+        .{
+            "    // Leave named volume data intact if bring-up fails after this point.",
+            \\    if (options.before_apply) |hook| try hook.run(hook.context);
+            \\
+            \\    // Leave named volume data intact if bring-up fails after this point.
+            ,
+        },
+        .{
+            "    errdefer {\n        var index = report.created_containers.items.len;",
+            \\    errdefer {
+            \\        // Give rollback time even when the main request budget was exhausted.
+            \\        if (client.operation_deadline != null)
+            \\            client.operation_deadline = .fromNow(client.io, .{
+            \\                .raw = .fromSeconds(30), .clock = .awake,
+            \\            });
+            \\        var index = report.created_containers.items.len;
+            ,
+        },
+    });
+    patchDockerz(b, dep, overlay, client, &.{
+        .{
+            "    negotiated_version: ?Version,",
+            "    negotiated_version: ?Version,\n    operation_deadline: ?std.Io.Clock.Timestamp = null,",
+        },
+        .{
+            "        var response = try self.client.fetch(url, .{",
+            \\        const timeout = if (self.operation_deadline) |limit| bounded: {
+            \\            if (limit.durationFromNow(self.io).raw.nanoseconds <= 0) return error.Timeout;
+            \\            const requested = if (options.method != .get and options.method != .head and
+            \\                std.meta.eql(options.timeout, (RequestOptions{ .target = "" }).timeout))
+            \\                std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } }
+            \\            else options.timeout;
+            \\            const until = requested.toTimestamp(self.io) orelse limit;
+            \\            break :bounded std.Io.Timeout{ .deadline = if (until.compare(.lt, limit)) until else limit };
+            \\        } else options.timeout;
+            \\        var response = try self.client.fetch(url, .{
+            ,
+        },
+        .{ "            .timeout = options.timeout,", "            .timeout = timeout," },
+    });
+    patchDockerz(b, dep, overlay, loader, &.{
+        .{
+            "    try checkFields(root, allowed_fields);",
+            \\    const yaml_fields = @import("yaml.zig");
+            \\    const previous_context = yaml_fields.field_context;
+            \\    defer yaml_fields.field_context = previous_context;
+            \\    yaml_fields.field_context = if (options.interpolation) |interpolation|
+            \\        if (interpolation.diagnostic) |diagnostic| .{
+            \\            .root = &yaml.docs.items[0],
+            \\            .diagnostic = diagnostic,
+            \\        } else null
+            \\    else null;
+            \\    try checkFields(root, allowed_fields);
+            ,
+        },
+    });
+    patchDockerz(b, dep, overlay, yaml, &.{
+        .{
+            "pub fn checkFields(",
+            \\// Loading is synchronous and does not invoke caller callbacks. Scope diagnostics
+            \\// to this load, without passing a reporting parameter through every parser.
+            \\pub threadlocal var field_context: ?struct {
+            \\    root: *const Yaml.Value,
+            \\    diagnostic: *interpolation.Diagnostic,
+            \\} = null;
+            \\
+            \\fn locateField(value: Yaml.Value, target: Yaml.Map, out: []u8, depth: usize) ?usize {
+            \\    if (depth > 64) return null;
+            \\    switch (value) {
+            \\        .map => |map| {
+            \\            if (map.keys().ptr == target.keys().ptr) return 0;
+            \\            for (map.keys(), map.values()) |key, child| {
+            \\                const part = std.fmt.bufPrint(out, "{s}", .{key}) catch continue;
+            \\                if (part.len == out.len) continue;
+            \\                if (locateField(child, target, out[part.len + 1 ..], depth + 1)) |rest| {
+            \\                    out[part.len] = '.';
+            \\                    return part.len + @as(usize, 1) + rest;
+            \\                }
+            \\            }
+            \\        },
+            \\        .list => |list| for (list, 0..) |child, index| {
+            \\            const part = std.fmt.bufPrint(out, "[{d}]", .{index}) catch continue;
+            \\            if (part.len == out.len) continue;
+            \\            if (locateField(child, target, out[part.len + 1 ..], depth + 1)) |rest| {
+            \\                out[part.len] = '.';
+            \\                return part.len + @as(usize, 1) + rest;
+            \\            }
+            \\        },
+            \\        else => {},
+            \\    }
+            \\    return null;
+            \\}
+            \\
+            \\pub fn checkFields(
+            ,
+        },
+        .{
+            "            return error.UnsupportedComposeField;",
+            \\            if (field_context) |context| {
+            \\                const out = &context.diagnostic.field_buffer;
+            \\                const prefix = locateField(context.root.*, map, out, 0) orelse 0;
+            \\                const suffix = std.fmt.bufPrint(out[prefix..], "{s}", .{key}) catch "";
+            \\                context.diagnostic.field_len = prefix + suffix.len;
+            \\            }
+            \\            return error.UnsupportedComposeField;
+            ,
+        },
     });
     // Dirty or oversized event frames must not grow the subscriber's memory.
     patchDockerz(b, dep, overlay, system, &.{

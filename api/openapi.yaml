@@ -749,25 +749,50 @@ paths:
               schema: { $ref: "#/components/schemas/DockerStackDetail" }
         default: { $ref: "#/components/responses/Error" }
 
+  /docker/stacks/{project}/preview:
+    parameters:
+      - $ref: "#/components/parameters/DockerProjectName"
+    post:
+      operationId: previewDockerStack
+      description: >
+        Reviews the exact saved revision without changing Docker or the draft.
+        Reports definition findings, service images, and legacy Compose
+        resources. A successful review is a snapshot, not a reservation or
+        authorization to deploy; deployment rechecks eligibility. Does not pull
+        images or check registry access. For trusted Docker administrators only.
+      requestBody:
+        $ref: "#/components/requestBodies/DockerStackRevision"
+      responses:
+        "200":
+          description: Review completed. Use can_deploy to determine whether the review permits confirmation.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DockerStackPreview" }
+        "409":
+          description: The requested revision is no longer current, or a stack operation is in progress.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        default: { $ref: "#/components/responses/Error" }
+
   /docker/stacks/{project}/deploy:
     parameters:
       - $ref: "#/components/parameters/DockerProjectName"
     post:
       operationId: deployDockerStack
       description: >
-        Queues the specified saved revision. Compose may recreate changed services
-        and remove containers for deleted services. Poll the stack endpoint for
-        the outcome. A failed or interrupted deploy may have changed the engine.
+        Validates and queues the specified saved revision for deployment through
+        Dockerz. No Compose CLI is used. Deployment may replace changed
+        containers and remove containers for deleted services. A replacement
+        that would detach an existing volume fails with
+        DockerStackVolumeMappingRequired. Retired services can be stopped before
+        replacements start; restart after a failed deployment is best effort.
+        The job checks for blocking legacy resources before changing Docker
+        and can fail with DockerStackMigrationRequired. Poll the stack endpoint for the outcome
+        and follow Location for job details. Failure or uncertain outcome does
+        not prove the Engine was left unchanged. For trusted Docker administrators only.
       requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [revision]
-              properties:
-                revision: { type: integer, minimum: 1 }
+        $ref: "#/components/requestBodies/DockerStackRevision"
       responses:
         "202":
           description: Deployment queued.
@@ -777,6 +802,16 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/DockerStack" }
+        "409":
+          description: The requested revision is no longer current, or a stack operation is in progress.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422":
+          description: The saved YAML is invalid or unsupported (docker_stack_definition_invalid).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
         default: { $ref: "#/components/responses/Error" }
 
   /docker/stacks/{project}/teardown:
@@ -785,23 +820,16 @@ paths:
     post:
       operationId: teardownDockerStack
       description: >
-        Stops and removes the managed project's containers and Compose-owned
-        networks. Preserves saved YAML, images, and volumes. The current saved
-        revision is required even if it differs from the deployed revision;
-        Compose discovers runtime resources by project label, not draft YAML.
-        Poll Location for the job. A successful teardown resets the stack to
-        idle and clears deployed_revision. A failed operation may have removed
-        some resources. Retry only after checking the project.
+        Stops and removes the project's Dockerz-managed containers and networks.
+        Preserves saved YAML, images, and volumes. Requires the current saved
+        revision even if it differs from the deployed revision; the draft does
+        not determine which runtime resources are removed. Poll Location for the
+        job. A successful teardown resets the stack to idle and clears
+        deployed_revision. Legacy containers and networks require retirement
+        outside Hivedenz. A failed operation may have removed some resources.
+        Retry only after checking the project. For trusted Docker administrators only.
       requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [revision]
-              properties:
-                revision: { type: integer, minimum: 1 }
+        $ref: "#/components/requestBodies/DockerStackRevision"
       responses:
         "202":
           description: Teardown queued. The stack is busy (deployment_state is deploying).
@@ -886,10 +914,10 @@ paths:
     post:
       operationId: submitDockerComposeUp
       description: >
-        Applies inline Compose YAML; the path overrides its project name. Definitions
-        are not saved. Supports image, command, environment and network configuration
-        in the dockerz subset. Resolve interpolation before submitting. Unsupported
-        declarations return 422 without queuing a job.
+        Applies inline Compose YAML in the Dockerz subset; the path overrides its
+        project name. Definitions are not saved. Resolve interpolation before
+        submitting. Unsupported declarations return 422 without queuing a job.
+        The hivedenz- project prefix is reserved for saved stacks.
       requestBody:
         required: true
         content:
@@ -904,6 +932,7 @@ paths:
                   description: At most 192 KiB of decoded YAML.
       responses:
         "202": { $ref: "#/components/responses/DockerJobAccepted" }
+        "409": { $ref: "#/components/responses/DockerStackProjectReserved" }
         "422": { $ref: "#/components/responses/Error" }
         default: { $ref: "#/components/responses/Error" }
 
@@ -912,9 +941,12 @@ paths:
       - $ref: "#/components/parameters/DockerProjectName"
     post:
       operationId: submitDockerComposeDown
-      description: Removes project containers and networks owned under the configured Compose labels.
+      description: >
+        Removes project containers and networks owned under the configured
+        Compose labels. The hivedenz- project prefix is reserved for saved stacks.
       responses:
         "202": { $ref: "#/components/responses/DockerJobAccepted" }
+        "409": { $ref: "#/components/responses/DockerStackProjectReserved" }
         default: { $ref: "#/components/responses/Error" }
 
   /docker/jobs/{id}:
@@ -2230,6 +2262,17 @@ components:
                 type: string
                 description: JSON-encoded Docker Engine filter map.
 
+    DockerStackRevision:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [revision]
+            properties:
+              revision: { type: integer, minimum: 1 }
+
     SnapraidProposal:
       required: true
       content:
@@ -2408,6 +2451,9 @@ components:
           description: Last successfully deployed revision; not a guarantee of current Engine state.
         deployment_state: { enum: [idle, deploying, succeeded, failed, unknown] }
         deployment_error: { type: [string, "null"] }
+        deployment_warning:
+          type: [string, "null"]
+          description: Operational warning separate from the deployment state and error.
 
     DockerStackDetail:
       allOf:
@@ -2416,6 +2462,49 @@ components:
           required: [yaml]
           properties:
             yaml: { type: string }
+
+    DockerStackPreview:
+      type: object
+      required: [revision, can_deploy, issues, legacy, services]
+      properties:
+        revision: { type: integer, minimum: 1 }
+        can_deploy: { type: boolean }
+        issues:
+          type: array
+          items:
+            type: object
+            required: [code, message]
+            properties:
+              code: { type: string }
+              message: { type: string }
+              path:
+                type: string
+                description: YAML field associated with the finding, when available.
+        legacy:
+          type: object
+          required: [containers, networks, volumes, mounts, attached_networks]
+          properties:
+            containers: { type: array, items: { type: string } }
+            networks: { type: array, items: { type: string } }
+            volumes: { type: array, items: { type: string } }
+            attached_networks: { type: array, items: { type: string } }
+            mounts:
+              type: array
+              items:
+                type: object
+                required: [container, source, target]
+                properties:
+                  container: { type: string }
+                  source: { type: string }
+                  target: { type: string }
+        services:
+          type: array
+          items:
+            type: object
+            required: [name, image]
+            properties:
+              name: { type: string }
+              image: { type: string }
 
     DockerJob:
       type: object
@@ -2435,10 +2524,37 @@ components:
           type: object
           description: >
             Docker disk usage, a Compose report with created_containers and
-            created_networks counts and cleanup_errors, or a container_wait
+            created_networks counts and cleanup_errors (managed stack jobs may
+            also report ensured_volumes and replacement_recovery), or a container_wait
             result with container_id, condition, exit_code, optional
             error_message, stdout, stderr, logs_truncated, and optional
             logs_error. A failed Compose job can include a report.
+          properties:
+            created_containers: { type: integer, minimum: 0 }
+            created_networks: { type: integer, minimum: 0 }
+            cleanup_errors:
+              type: array
+              items:
+                type: object
+                required: [kind, id, operation, error_code]
+                properties:
+                  kind: { enum: [container, network, volume] }
+                  id: { type: string }
+                  operation: { enum: [stop, remove, inspect, rename, start] }
+                  error_code: { type: string }
+            ensured_volumes:
+              type: array
+              description: Names of managed volumes verified or ensured during deployment.
+              items: { type: string }
+            replacement_recovery:
+              type: array
+              description: Retained originals that could not safely be restored or removed.
+              items:
+                type: object
+                required: [container_name, backup_id]
+                properties:
+                  container_name: { type: string }
+                  backup_id: { type: string }
           additionalProperties: true
 
     SnapraidMemberships:
@@ -2986,6 +3102,12 @@ components:
               minimum: 0
 
   responses:
+    DockerStackProjectReserved:
+      description: The project namespace is reserved for saved stacks (docker_stack_project_reserved).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+
     DockerJobAccepted:
       description: Job queued. Poll Location for its status. A full queue returns 503.
       headers:

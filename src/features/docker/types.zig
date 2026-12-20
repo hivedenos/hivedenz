@@ -56,7 +56,6 @@ pub const Config = struct {
     pool_size: u8 = 4,
     enable_events: bool = false,
     compose_root: ?[:0]const u8 = null,
-    compose_cli: [:0]const u8 = "/usr/bin/docker",
     compose_labels: ComposeLabels = .{},
 
     pub fn effectiveSocketPath(self: Config) [:0]const u8 {
@@ -133,10 +132,7 @@ pub fn validate(config: Config) !void {
         try validateAbsolutePath(config.effectiveSocketPath(), false);
     }
 
-    if (config.compose_root) |root| {
-        try validateAbsolutePath(root, true);
-        try validateAbsolutePath(config.compose_cli, true);
-    }
+    if (config.compose_root) |root| try validateAbsolutePath(root, true);
 
     try validateComposeLabels(config.compose_labels);
 }

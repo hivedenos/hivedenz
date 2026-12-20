@@ -120,6 +120,7 @@ pub fn register(
     try router.tryGet(stacks_path, docker_stacks.list, .{});
     try router.tryGet(stacks_path ++ "/:project", docker_stacks.get, .{});
     try router.tryPut(stacks_path ++ "/:project", docker_stacks.save, .{});
+    try router.tryPost(stacks_path ++ "/:project/preview", docker_stacks.preview, .{});
     try router.tryPost(stacks_path ++ "/:project/deploy", docker_stacks.deploy, .{});
     try router.tryPost(stacks_path ++ "/:project/teardown", docker_stacks.teardown, .{});
 

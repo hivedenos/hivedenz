@@ -50,6 +50,8 @@ fn serve(comptime action: Action, service: *Service, req: *httpz.Request, res: *
         .up => {
             const project = try http.pathParam(req, "project");
             try types.validateProject(project);
+            if (std.mem.startsWith(u8, project, @import("../../../features/docker/stacks.zig").engine_prefix))
+                return error.DockerStackProjectReserved;
             const body = try http.requiredBody(req, struct { yaml: []const u8 });
             if (body.yaml.len > types.yaml_limit) return error.InvalidRequest;
             var loaded = compose.load(service.allocator, body.yaml, .{ .name = project }) catch |err| switch (err) {
@@ -65,6 +67,8 @@ fn serve(comptime action: Action, service: *Service, req: *httpz.Request, res: *
         .down => {
             const project = try http.pathParam(req, "project");
             try types.validateProject(project);
+            if (std.mem.startsWith(u8, project, @import("../../../features/docker/stacks.zig").engine_prefix))
+                return error.DockerStackProjectReserved;
             const name = try service.allocator.dupe(u8, project);
             const status = worker.submit(.{ .compose_down = name }) catch |err| {
                 service.allocator.free(name);

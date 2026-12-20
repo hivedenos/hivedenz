@@ -5,7 +5,7 @@ const Pool = @import("client_pool.zig").ClientPool;
 const Allocator = std.mem.Allocator;
 const compose = dockerz.compose;
 const stacks = @import("stacks.zig");
-const ComposeCli = @import("compose_cli.zig").Cli;
+const stack_engine = @import("stack_engine.zig");
 const docker_logs = @import("logs.zig");
 
 const queue_capacity = 8;
@@ -32,7 +32,16 @@ pub const Kind = enum {
     stack_teardown,
     container_wait,
 };
-pub const StackWork = struct { arena: std.heap.ArenaAllocator, deployment: stacks.Deployment };
+pub const StackWork = struct {
+    arena: std.heap.ArenaAllocator,
+    deployment: stacks.Deployment,
+    project: ?compose.LoadedProject = null,
+
+    pub fn deinit(self: *StackWork) void {
+        if (self.project) |*project| project.deinit();
+        self.arena.deinit();
+    }
+};
 pub const WaitCondition = dockerz.engine.containers.WaitCondition;
 pub const ContainerWaitWork = struct {
     container_id: []const u8,
@@ -88,7 +97,7 @@ const Work = struct {
         switch (self.input) {
             .image_pull, .compose_down => |text| allocator.free(text),
             .compose_up => |*project| project.deinit(),
-            .stack_deploy, .stack_teardown => |*deployment| deployment.arena.deinit(),
+            .stack_deploy, .stack_teardown => |*deployment| deployment.deinit(),
             .container_wait => |wait| allocator.free(wait.container_id),
             .disk_usage => {},
         }
@@ -100,7 +109,7 @@ pub const Worker = struct {
     io: std.Io,
     pool: Pool,
     labels: types.DockerzLabels,
-    compose_cli: ?ComposeCli,
+    stack_store: ?*stacks.Store,
     mutex: std.Io.Mutex = .init,
     ready: std.Io.Condition = .init,
     stopping: bool = false,
@@ -124,14 +133,12 @@ pub const Worker = struct {
         errdefer allocator.destroy(self);
         var worker_config = config;
         worker_config.pool_size = 1;
-        var cli = if (store) |value| try ComposeCli.init(allocator, config, value) else null;
-        errdefer if (cli) |*value| value.deinit();
         self.* = .{
             .allocator = allocator,
             .io = io,
             .pool = try Pool.init(allocator, io, worker_config),
             .labels = labels,
-            .compose_cli = cli,
+            .stack_store = store,
             .thread = undefined,
         };
         errdefer self.pool.deinit();
@@ -147,7 +154,6 @@ pub const Worker = struct {
         self.thread.join();
         for (0..self.count) |offset| self.queue[(self.head + offset) % queue_capacity].deinit(self.allocator);
         for (self.history) |entry| if (entry) |status| self.freeResult(status);
-        if (self.compose_cli) |*cli| cli.deinit();
         self.pool.deinit();
         self.allocator.destroy(self);
     }
@@ -240,30 +246,10 @@ pub const Worker = struct {
     };
 
     fn execute(self: *Worker, input: Input, status: *Status) !void {
-        if (input == .stack_deploy or input == .stack_teardown) {
-            const cli = &(self.compose_cli orelse unreachable);
-            const action: stacks.Action = if (input == .stack_deploy) .deploy else .teardown;
-            const deployment = (if (input == .stack_deploy) input.stack_deploy else input.stack_teardown).deployment;
-            var failure: ?[]const u8 = null;
-            const outcome = switch (action) {
-                .deploy => cli.deploy(self.allocator, self.io, deployment.engine_project, deployment.yaml),
-                .teardown => self.teardownStack(cli, deployment.engine_project),
-            };
-            outcome catch |err| {
-                status.failure = @errorName(err);
-                failure = switch (err) {
-                    error.DockerStackComposeInvalid => "Compose rejected the definition. Check the YAML, interpolation, and referenced files.",
-                    error.DockerStackComposeUnavailable => "Docker Compose could not start. Check the configured Docker CLI and its Compose plugin.",
-                    error.DockerStackResourcesRemain => "Compose left project containers or networks behind. Inspect the project before retrying.",
-                    error.Timeout => "Compose timed out. Inspect the project before retrying.",
-                    else => "Compose did not complete successfully. Check the daemon and inspect the project before retrying.",
-                };
-            };
-            cli.store.finish(deployment.project, deployment.revision, action, failure) catch |err| {
-                std.log.err("could not record Compose operation outcome: {s}", .{@errorName(err)});
-                return err;
-            };
-            return;
+        switch (input) {
+            .stack_deploy => |work| return self.executeStack(.deploy, work, status),
+            .stack_teardown => |work| return self.executeStack(.teardown, work, status),
+            else => {},
         }
         var lease = try self.pool.acquire(null);
         defer lease.release();
@@ -354,27 +340,85 @@ pub const Worker = struct {
         }
     }
 
-    fn teardownStack(self: *Worker, cli: *const ComposeCli, project: []const u8) !void {
-        // Compose may report an in-use network as a warning rather than a failure.
+    fn executeStack(self: *Worker, action: stacks.Action, work: StackWork, status: *Status) !void {
+        const deployment = work.deployment;
+        var warning: ?[]const u8 = null;
+        const outcome = self.applyStack(action, work, status, &warning);
+        var failure: ?[]const u8 = null;
+        outcome catch |err| {
+            status.failure = @errorName(err);
+            failure = switch (err) {
+                error.DockerStackMigrationRequired => "Legacy Docker resources still require migration. Review the saved revision before retrying.",
+                error.DockerStackVolumeMappingRequired => "Replacement would detach a volume. Declare the existing volume by its exact Docker name and mount it at the same destination before retrying.",
+                error.ContainerBackupNameCollision, error.ContainerNotReadyForReplacement => "A container needs inspection before it can be replaced.",
+                error.Timeout, error.DockerTimeout => "Docker timed out. Inspect the project before retrying.",
+                else => "Dockerz did not complete the stack operation. Inspect the job and Docker resources before retrying.",
+            };
+        };
+        try self.stack_store.?.finish(deployment.project, deployment.revision, action, failure, warning);
+    }
+
+    fn applyStack(self: *Worker, action: stacks.Action, work: StackWork, status: *Status, warning: *?[]const u8) !void {
+        const deployment = work.deployment;
         var lease = try self.pool.acquire(null);
         defer lease.release();
-        try cli.teardown(self.allocator, self.io, project);
-        const label = try self.allocator.print("com.docker.compose.project={s}", .{project});
-        defer self.allocator.free(label);
-        const filters = try std.json.Stringify.valueAlloc(self.allocator, .{
-            .label = .{label},
-        }, .{});
-        defer self.allocator.free(filters);
-        const containers = lease.client.containers().list(.{ .all = true, .filters = filters }) catch |err| {
-            return lease.captureError(err, null);
+        lease.client.operation_deadline = deadline(if (action == .deploy) 600 else 120).toTimestamp(self.io);
+        defer lease.client.operation_deadline = null;
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        var applied = if (action == .teardown and deployment.yaml.len != 0)
+            try stack_engine.load(self.allocator, deployment, null)
+        else
+            null;
+        defer if (applied) |*project| project.deinit();
+        const desired = if (work.project) |project| project.value else null;
+        const orphans = stack_engine.authorize(scratch.allocator(), lease.client, deployment, desired) catch |err| switch (err) {
+            error.DockerStackMigrationRequired, error.ContainerBackupNameCollision, error.OutOfMemory => return err,
+            else => return lease.captureError(err, null),
         };
-        defer containers.deinit();
-        if (containers.value.len != 0) return error.DockerStackResourcesRemain;
-        const networks = lease.client.networks().list(.{ .filters = filters }) catch |err| {
-            return lease.captureError(err, null);
+        var retiring: stack_engine.RetiringServices = .{
+            .client = lease.client,
+            .orphans = orphans,
+            .stop = .{ .timeout_signal = 10, .timeout = deadline(15) },
         };
-        defer networks.deinit();
-        if (networks.value.len != 0) return error.DockerStackResourcesRemain;
+        const options: compose.ExecutionOptions = .{
+            .labels = stack_engine.labels,
+            .image_pull_timeout = pull_timeout,
+            .container_replacement = .on_config_change,
+            .preserve_volume_mounts = true,
+            .before_apply = if (orphans.len == 0) null else .{
+                .context = &retiring,
+                .run = stack_engine.RetiringServices.stopBeforeApply,
+            },
+            .stop = retiring.stop,
+        };
+        const executor: compose.Executor = .{ .client = lease.client };
+        var report = switch (action) {
+            .deploy => executor.up(desired.?, options),
+            .teardown => if (applied) |project|
+                executor.downProject(project.value, options)
+            else
+                executor.down(deployment.engine_project, options),
+        };
+        defer report.deinit();
+
+        const cleanup_count = report.cleanup_errors.items.len;
+        retiring.finish(&report);
+        if (!report.services_started and report.cleanup_errors.items.len != cleanup_count) {
+            warning.* = "Some retired containers could not be restarted. Inspect the job before retrying.";
+        }
+        if (report.failure != null) lease.invalidate();
+        if (report.services_started and report.failure != null) {
+            warning.* = "Services started, but cleanup did not finish. Inspect the job before retrying.";
+        }
+        if (report.replacement_recovery.items.len != 0) {
+            warning.* = "A replacement backup remains. Inspect the job and both containers before retrying.";
+        }
+        status.result_json = self.encode(ComposeResult{ .report = &report, .saved_stack = true }) catch blk: {
+            if (warning.* == null) warning.* = "Could not retain Docker job details. Inspect the project before retrying.";
+            break :blk null;
+        };
+        if (!report.services_started) if (report.failure) |err| return err;
     }
 
     fn encode(self: *Worker, value: anytype) ![]const u8 {
@@ -408,6 +452,7 @@ fn conditionWireValue(condition: WaitCondition) []const u8 {
 
 const ComposeResult = struct {
     report: *const compose.Report,
+    saved_stack: bool = false,
 
     pub fn jsonStringify(self: ComposeResult, json: *std.json.Stringify) !void {
         try json.beginObject();
@@ -424,6 +469,14 @@ const ComposeResult = struct {
             .error_code = @errorName(issue.err),
         });
         try json.endArray();
+        if (self.saved_stack or self.report.ensured_volumes.items.len != 0) {
+            try json.objectField("ensured_volumes");
+            try json.write(self.report.ensured_volumes.items);
+        }
+        if (self.saved_stack or self.report.replacement_recovery.items.len != 0) {
+            try json.objectField("replacement_recovery");
+            try json.write(self.report.replacement_recovery.items);
+        }
         try json.endObject();
     }
 };
