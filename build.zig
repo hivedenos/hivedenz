@@ -98,6 +98,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    exe.linker_allow_shlib_undefined = true;
     const options = b.addOptions();
     options.addOption(bool, "web", web);
     exe.root_module.addOptions("build_options", options);
