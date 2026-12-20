@@ -681,19 +681,13 @@ paths:
   /docker/volumes/prune:
     post:
       operationId: pruneDockerVolumes
-      description: Deletes eligible unused volumes and their data according to Docker Engine prune filters.
+      description: >
+        Queues deletion of eligible unused volumes and their data according to Docker Engine prune filters.
+        A successful job reports deleted volume names and reclaimed bytes.
       parameters: [{ $ref: "#/components/parameters/DockerPruneFilters" }]
       requestBody: { $ref: "#/components/requestBodies/DockerPruneFilters" }
       responses:
-        "200":
-          description: Deleted volume names and bytes reclaimed.
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  VolumesDeleted: { type: array, items: { type: string } }
-                  SpaceReclaimed: { type: integer }
+        "202": { $ref: "#/components/responses/DockerJobAccepted" }
         default: { $ref: "#/components/responses/Error" }
 
   /docker/stacks:
@@ -2540,7 +2534,7 @@ components:
       required: [id, kind, state, progress_events]
       properties:
         id: { type: string, pattern: "^[0-9a-f]{32}$" }
-        kind: { enum: [image_pull, disk_usage, compose_up, compose_down, stack_deploy, stack_teardown, container_wait] }
+        kind: { enum: [image_pull, disk_usage, volume_prune, compose_up, compose_down, stack_deploy, stack_teardown, container_wait] }
         state: { enum: [queued, running, succeeded, failed] }
         progress_events:
           type: integer
@@ -2552,13 +2546,16 @@ components:
         result:
           type: object
           description: >
-            Docker disk usage, a Compose report with created_containers and
+            Docker disk usage, a volume prune report with VolumesDeleted and SpaceReclaimed,
+            a Compose report with created_containers and
             created_networks counts and cleanup_errors (managed stack jobs may
             also report ensured_volumes and replacement_recovery), or a container_wait
             result with container_id, condition, exit_code, optional
             error_message, stdout, stderr, logs_truncated, and optional
             logs_error. A failed Compose job can include a report.
           properties:
+            VolumesDeleted: { type: array, items: { type: string } }
+            SpaceReclaimed: { type: integer }
             created_containers: { type: integer, minimum: 0 }
             created_networks: { type: integer, minimum: 0 }
             cleanup_errors:

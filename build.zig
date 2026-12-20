@@ -134,10 +134,10 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run hivedenz");
     run_step.dependOn(&run_cmd.step);
 
+    const test_filters = b.option([]const []const u8, "test-filter", "Filter unit tests by name") orelse &.{};
     const exe_tests = b.addTest(.{
         .root_module = exe.root_module,
-        .filters = b.option([]const []const u8, "test-filter", "Filter unit tests by name") orelse
-            &.{},
+        .filters = test_filters,
     });
     const run_tests = b.addRunArtifact(exe_tests);
 
@@ -145,6 +145,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_tests.step);
 
     const docker_tests = b.addTest(.{
+        .filters = test_filters,
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/docker_tests.zig"),
             .target = target,
@@ -171,7 +172,7 @@ pub fn build(b: *std.Build) void {
     docker_test_step.dependOn(&run_docker_tests.step);
 }
 
-// Keep local Compose deadlines, outcome details and the event frame memory limit.
+// Keep local Docker deadlines, Compose outcome details and the event frame memory limit.
 fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
     const options = "compose/execution/options.zig";
     const images = "compose/execution/images.zig";
@@ -182,9 +183,30 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
     const loader = "compose/loading/root.zig";
     const yaml = "compose/loading/yaml.zig";
     const system = "engine/system/root.zig";
+    const volumes = "engine/volumes/root.zig";
     const overlay = b.addWriteFiles();
     _ = overlay.addCopyDirectory(dep.path("src"), "src", .{
-        .exclude_extensions = &.{ options, images, report, up, compose_root, client, loader, yaml, system },
+        .exclude_extensions = &.{ options, images, report, up, compose_root, client, loader, yaml, system, volumes },
+    });
+    patchDockerz(b, dep, overlay, volumes, &.{
+        .{
+            \\pub const PruneOptions = struct {
+            \\    filters: ?[]const u8 = null,
+            ,
+            \\pub const PruneOptions = struct {
+            \\    filters: ?[]const u8 = null,
+            \\    timeout: std.Io.Timeout,
+            ,
+        },
+        .{
+            \\        return self.client.getJson(PruneResponse, .{
+            \\            .target = target.writer.buffered(),
+            ,
+            \\        return self.client.getJson(PruneResponse, .{
+            \\            .timeout = options.timeout,
+            \\            .target = target.writer.buffered(),
+            ,
+        },
     });
     patchDockerz(b, dep, overlay, options, &.{
         .{

@@ -3,6 +3,7 @@ const dockerz = @import("dockerz");
 const App = @import("../../../app.zig").App;
 const DockerService = @import("../../../features/docker/service.zig").Service;
 const http = @import("http.zig");
+const job_routes = @import("jobs.zig");
 
 const engine_volumes = dockerz.engine.volumes;
 
@@ -118,25 +119,14 @@ pub fn removeService(service: *DockerService, req: *httpz.Request, res: *httpz.R
 }
 
 pub fn pruneService(service: *DockerService, req: *httpz.Request, res: *httpz.Response) !void {
+    const worker = service.jobs orelse return error.DockerDisabled;
     const query = req.query() catch return error.InvalidRequest;
     const body = try http.optionalBody(req, PruneBody);
     const filters = try http.queryString(query, "filters") orelse body.filters;
-
-    var diag = http.emptyDiagnostic();
-    var lease = service.acquire(&diag) catch |err| {
-        http.fail(res, err, &diag);
-        return;
+    const owned = if (filters) |value| try service.allocator.dupe(u8, value) else null;
+    const status = worker.submit(.{ .volume_prune = owned }) catch |err| {
+        if (owned) |value| service.allocator.free(value);
+        return err;
     };
-    defer lease.release();
-
-    const parsed = lease.client.volumes().prune(.{
-        .filters = filters,
-    }) catch |err| {
-        const mapped = lease.captureError(err, &diag);
-        http.fail(res, mapped, &diag);
-        return;
-    };
-    defer parsed.deinit();
-
-    try http.writeJson(res, 200, parsed.value);
+    try job_routes.accepted(req, res, status);
 }

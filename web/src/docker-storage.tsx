@@ -103,11 +103,13 @@ function SectionState({ pending, error, retry }: { pending: boolean; error: unkn
   return <Stack gap="xs"><ErrorNotice error={error} /><Group><Button variant="default" size="compact-sm" onClick={retry}>Try again</Button></Group></Stack>;
 }
 
-export default function DockerDiskUsage({ containers, inventoryReady, refreshing, loadingInventory }: {
+export default function DockerDiskUsage({ containers, inventoryReady, refreshing, loadingInventory, volumePruneJobId, setVolumePruneJobId }: {
   containers: Container[];
   inventoryReady: boolean;
   refreshing: boolean;
   loadingInventory: boolean;
+  volumePruneJobId: string | null;
+  setVolumePruneJobId: (id: string | null) => void;
 }) {
   const { client, request } = useStorage();
   const cache = useQueryClient();
@@ -143,11 +145,35 @@ export default function DockerDiskUsage({ containers, inventoryReady, refreshing
     gcTime: 0,
   });
 
+  const volumePruneJob = useQuery({
+    queryKey: ['docker', 'job', volumePruneJobId],
+    queryFn: ({ signal }) => request(client.GET('/docker/jobs/{id}', {
+      params: { path: { id: volumePruneJobId! } }, signal,
+    })),
+    enabled: volumePruneJobId != null,
+    retry: false,
+    refetchOnWindowFocus: false,
+    refetchInterval: query => {
+      if (query.state.error) return false;
+      const state = query.state.data?.state;
+      return !state || state === 'queued' || state === 'running' ? 1000 : false;
+    },
+  });
+  const volumePruneState = volumePruneJob.data?.state;
+  const volumePruneMissing = volumePruneState !== 'succeeded' && volumePruneState !== 'failed' &&
+    volumePruneJob.error instanceof ApiError && volumePruneJob.error.status === 404;
+  const volumePruneSettled = volumePruneState === 'succeeded' || volumePruneState === 'failed' || volumePruneMissing;
+
   useEffect(() => {
-    if (autoMeasured.current) return;
-    autoMeasured.current = true;
-    measure.mutate();
-  }, [measure.mutate]);
+    if (volumePruneSettled) {
+      autoMeasured.current = true;
+      void cache.invalidateQueries({ queryKey: volumesKey });
+      measure.mutate();
+    } else if (!autoMeasured.current) {
+      autoMeasured.current = true;
+      measure.mutate();
+    }
+  }, [cache, measure.mutate, volumePruneSettled]);
 
   const cleanup = useMutation({
     mutationFn: async (action: CleanupConfirm) => {
@@ -163,11 +189,10 @@ export default function DockerDiskUsage({ containers, inventoryReady, refreshing
           return `Removed ${deleted} image reference${deleted === 1 ? '' : 's'} and reclaimed ${bytes(res.SpaceReclaimed ?? 0)}.`;
         }
         case 'prune-volumes': {
-          const res = await request(client.POST('/docker/volumes/prune', {
+          const job = await request(client.POST('/docker/volumes/prune', {
             params: { query: { filters: JSON.stringify({ all: ['true'] }) } },
           }));
-          const deleted = res.VolumesDeleted?.length ?? 0;
-          return `Removed ${deleted} unused volume${deleted === 1 ? '' : 's'} and reclaimed ${bytes(res.SpaceReclaimed ?? 0)}.`;
+          return { jobId: job.id };
         }
         case 'remove-image': {
           const res = await request(client.DELETE('/docker/images/{id}', { params: { path: { id: action.id } } }));
@@ -179,9 +204,13 @@ export default function DockerDiskUsage({ containers, inventoryReady, refreshing
         }
       }
     },
-    onSuccess: async summary => {
-      setNotice(summary);
+    onSuccess: async result => {
       setConfirm(null);
+      if (typeof result !== 'string') {
+        setVolumePruneJobId(result.jobId);
+        return;
+      }
+      setNotice(result);
       await Promise.all([
         cache.invalidateQueries({ queryKey: imagesKey }),
         cache.invalidateQueries({ queryKey: volumesKey }),
@@ -255,7 +284,8 @@ export default function DockerDiskUsage({ containers, inventoryReady, refreshing
   const volumesReady = volumesKnown && !volumes.isFetching;
   const imageCandidates = imagesReady ? imageRows.filter(row => row.candidate) : [];
   const volumeCandidates = volumesReady ? volumeRows.filter(row => row.candidate) : [];
-  const canClean = inventoryReady && !refreshing && !cleanup.isPending;
+  const volumePrunePending = volumePruneJobId != null && !volumePruneSettled;
+  const canClean = inventoryReady && !refreshing && !cleanup.isPending && !volumePrunePending;
   const canPruneContainers = canClean && statesKnown && stoppedContainers.length > 0;
   const canPruneImages = canClean && imageCandidates.length > 0;
   const canPruneVolumes = canClean && volumeCandidates.length > 0;
@@ -273,6 +303,7 @@ export default function DockerDiskUsage({ containers, inventoryReady, refreshing
   function openCleanup(action: CleanupConfirm) {
     cleanup.reset();
     setNotice(null);
+    setVolumePruneJobId(null);
     setConfirm(action);
   }
 
@@ -292,13 +323,36 @@ export default function DockerDiskUsage({ containers, inventoryReady, refreshing
       ? imageCandidates.some(row => row.id === confirm.id)
       : volumeCandidates.some(row => row.volume.Name === confirm.name));
 
+  const pruned = volumePruneJob.data?.result;
+  const deleted = pruned?.VolumesDeleted?.length ?? 0;
+  const cleanupNotice = volumePruneState === 'succeeded'
+    ? `Removed ${deleted} unused volume${deleted === 1 ? '' : 's'} and reclaimed ${bytes(pruned?.SpaceReclaimed ?? 0)}.`
+    : notice;
+
   return <Stack gap="lg">
     <Text c="dimmed">Review Docker disk usage and container references before removing unused images, volumes, or stopped containers.</Text>
     {loadingInventory ? <Text size="sm" role="status">Checking container references…</Text> :
       !inventoryReady && <Alert color="orange" title="Container inventory not verified">
         Cleanup is unavailable until Docker Manager can verify the container list. Use Refresh to check again.
       </Alert>}
-    {notice && <Alert color="teal" role="status" title="Cleanup completed">{notice}</Alert>}
+    {cleanupNotice && <Alert color="teal" role="status" title="Cleanup completed">{cleanupNotice}</Alert>}
+    {volumePrunePending && !volumePruneJob.isError && <Text size="sm" role="status">
+      {volumePruneState === 'running' ? 'Pruning unused volumes…' : 'Volume prune queued…'}
+    </Text>}
+    {volumePruneState === 'failed' && <Alert color="red" title="Volume prune failed">
+      {volumePruneJob.data?.failure === 'DockerTimeout'
+        ? 'Docker did not respond before the job’s timeout.'
+        : `Docker could not complete volume prune (${volumePruneJob.data?.failure ?? 'unknown error'}).`}
+      {' '}Some volumes may already have been deleted. Check the volume list before retrying.
+    </Alert>}
+    {volumePruneMissing && <Alert color="orange" title="Volume prune result unavailable">
+      The server no longer has this job. Check the volume list before retrying.
+    </Alert>}
+    {volumePrunePending && volumePruneJob.isError && <Stack gap="xs">
+      <ErrorNotice error={volumePruneJob.error} />
+      <Group><Button variant="default" size="compact-sm" loading={volumePruneJob.isFetching}
+        onClick={() => void volumePruneJob.refetch()}>Check prune status</Button></Group>
+    </Stack>}
     <ErrorNotice error={cleanup.error} />
 
     <Paper component="section" aria-label="Engine disk usage" withBorder p="md">

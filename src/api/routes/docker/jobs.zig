@@ -109,7 +109,7 @@ fn serve(comptime action: Action, service: *Service, req: *httpz.Request, res: *
     }
 }
 
-fn accepted(req: *httpz.Request, res: *httpz.Response, status: jobs.Status) !void {
+pub fn accepted(req: *httpz.Request, res: *httpz.Response, status: jobs.Status) !void {
     res.header("Location", try req.arena.print(status_path ++ "{s}", .{&status.id}));
     try http.writeJson(res, 202, status);
 }
@@ -286,6 +286,68 @@ test "Docker job API queues work, retains an owned result and reports streamed p
         .state = "succeeded",
         .progress_events = @as(u64, 0),
         .result = .{ .LayersSize = 42 },
+    });
+    try mock.await(io);
+}
+
+test "Docker volume prune acknowledges before Engine responds and reports success or failure" {
+    const io = std.testing.io;
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    var service = try Service.init(std.testing.allocator, io, .{
+        .tcp = .{ .host = "127.0.0.1", .port = listener.socket.address.getPort() },
+    });
+    defer service.deinit();
+
+    const prune = @import("volumes.zig").pruneService;
+    const first_id = blk: {
+        var wt = httpz.testing.init(.{});
+        defer wt.deinit();
+        wt.query("filters", "{\"all\":[\"true\"]}");
+        wt.header("content-type", "application/json");
+        wt.json(.{ .filters = "{\"label\":[\"ignored\"]}" });
+        try prune(&service, wt.req, wt.res);
+        try wt.expectStatus(202);
+        const value = try wt.getJson();
+        const id = value.object.get("id").?.string;
+        try wt.expectHeader("Location", try wt.arena.print(status_path ++ "{s}", .{id}));
+        try std.testing.expectEqualStrings("queued", value.object.get("state").?.string);
+        break :blk id[0..@sizeOf(jobs.Id)].*;
+    };
+
+    const replies = [_]Reply{
+        .{ .target = "/version", .body = "{\"ApiVersion\":\"1.55\",\"MinAPIVersion\":\"1.44\"}" },
+        .{ .method = .POST, .target = "/v1.55/volumes/prune?filters=%7B%22all%22%3A%5B%22true%22%5D%7D", .body = "{\"VolumesDeleted\":[\"unused_named\"],\"SpaceReclaimed\":2048}" },
+        .{ .method = .POST, .target = "/v1.55/volumes/prune?filters=%7B%22label%22%3A%5B%22temporary%22%5D%7D", .status = .conflict, .body = "{\"message\":\"a prune is already running\"}" },
+    };
+    var mock = try io.concurrent(mockEngine, .{ io, &listener, &replies });
+    defer mock.cancel(io) catch {};
+
+    try expectFinished(&service, first_id, .{
+        .id = @as([]const u8, &first_id),
+        .kind = "volume_prune",
+        .state = "succeeded",
+        .progress_events = @as(u64, 0),
+        .result = .{ .VolumesDeleted = &[_][]const u8{"unused_named"}, .SpaceReclaimed = 2048 },
+    });
+
+    const second_id = blk: {
+        var wt = httpz.testing.init(.{});
+        defer wt.deinit();
+        wt.header("content-type", "application/json");
+        wt.json(.{ .filters = "{\"label\":[\"temporary\"]}" });
+        try prune(&service, wt.req, wt.res);
+        try wt.expectStatus(202);
+        const value = try wt.getJson();
+        break :blk value.object.get("id").?.string[0..@sizeOf(jobs.Id)].*;
+    };
+    try expectFinished(&service, second_id, .{
+        .id = @as([]const u8, &second_id),
+        .kind = "volume_prune",
+        .state = "failed",
+        .progress_events = @as(u64, 0),
+        .failure = "DockerConflict",
     });
     try mock.await(io);
 }

@@ -13,6 +13,7 @@ const history_capacity = 16;
 const result_limit = 256 * 1024;
 const pull_timeout = deadline(120);
 const disk_timeout = deadline(30);
+const volume_prune_timeout = deadline(120);
 const wait_logs_timeout = deadline(4);
 pub const wait_timeout_default_seconds: u32 = 60;
 pub const wait_timeout_max_seconds: u32 = 120;
@@ -26,6 +27,7 @@ pub const Id = [32]u8;
 pub const Kind = enum {
     image_pull,
     disk_usage,
+    volume_prune,
     compose_up,
     compose_down,
     stack_deploy,
@@ -52,6 +54,7 @@ pub const ContainerWaitWork = struct {
 pub const Input = union(Kind) {
     image_pull: []const u8,
     disk_usage,
+    volume_prune: ?[]const u8,
     compose_up: compose.LoadedProject,
     compose_down: []const u8,
     stack_deploy: StackWork,
@@ -99,6 +102,7 @@ const Work = struct {
             .compose_up => |*project| project.deinit(),
             .stack_deploy, .stack_teardown => |*deployment| deployment.deinit(),
             .container_wait => |wait| allocator.free(wait.container_id),
+            .volume_prune => |filters| if (filters) |text| allocator.free(text),
             .disk_usage => {},
         }
     }
@@ -271,6 +275,18 @@ pub const Worker = struct {
                 };
                 defer parsed.deinit();
                 // Disk inventories can exceed the job buffer even within dockerz's response limit.
+                status.result_json = try std.json.Stringify.valueAlloc(
+                    self.allocator,
+                    parsed.value,
+                    .{ .emit_null_optional_fields = false },
+                );
+            },
+            .volume_prune => |filters| {
+                const parsed = lease.client.volumes().prune(.{
+                    .filters = filters,
+                    .timeout = volume_prune_timeout,
+                }) catch |err| return lease.captureError(err, null);
+                defer parsed.deinit();
                 status.result_json = try std.json.Stringify.valueAlloc(
                     self.allocator,
                     parsed.value,

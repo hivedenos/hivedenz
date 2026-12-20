@@ -171,6 +171,7 @@ export default function DockerManager({ pinApp, dirtyRef }: { pinApp: PinApp; di
   const attention = params.get('attention') === '1';
   const cache = useQueryClient();
   const [drafts, setDrafts] = useState<ReadonlyMap<string, Draft>>(() => new Map());
+  const [volumePruneJobId, setVolumePruneJobId] = useState<string | null>(null);
   const dirty = drafts.size > 0;
   useEffect(() => {
     dirtyRef.current = dirty;
@@ -303,7 +304,9 @@ export default function DockerManager({ pinApp, dirtyRef }: { pinApp: PinApp; di
       <Route path="/docker/stacks/external/:project" element={<ExternalStack projects={projects} managed={managedByEngine} pinApp={pinApp} ready={inventoryReady} pending={inventory.isPending || stacks.isPending} error={inventory.error || (!storeDisabled && stacks.error)} retry={() => { void inventory.refetch(); void stacks.refetch(); }} />} />
       <Route path="/docker/containers" element={<Containers containers={containers} managed={managedByEngine} pinApp={pinApp} hasStackData={canIdentifyExternal} pending={inventory.isPending} error={inventory.error} retry={() => void inventory.refetch()} />} />
       <Route path="/docker/containers/:id" element={<ContainerDetail containers={containers} managed={managedByEngine} hasStackData={canIdentifyExternal} pinApp={pinApp} />} />
-      <Route path="/docker/storage" element={<DockerDiskUsage containers={containers} inventoryReady={inventoryReady} refreshing={inventory.isFetching} loadingInventory={inventory.isPending} />} />
+      <Route path="/docker/storage" element={<DockerDiskUsage containers={containers} inventoryReady={inventoryReady}
+        refreshing={inventory.isFetching} loadingInventory={inventory.isPending}
+        volumePruneJobId={volumePruneJobId} setVolumePruneJobId={setVolumePruneJobId} />} />
       <Route path="/docker" element={<Navigate to={stacksPath} replace />} />
       <Route path="*" element={<Alert title="Page not found">This Docker page does not exist. <Link to={stacksPath}>Return to Compose stacks</Link>.</Alert>} />
     </Routes>}
