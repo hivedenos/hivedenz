@@ -17,10 +17,11 @@ type UsageRow = {
   reclaimable: number | null;
 };
 
+type CleanupCandidate = { id: string; label: string };
+type PruneKind = 'prune-containers' | 'prune-images' | 'prune-volumes';
+
 type CleanupConfirm =
-  | { kind: 'prune-containers' }
-  | { kind: 'prune-images' }
-  | { kind: 'prune-volumes' }
+  | { kind: PruneKind; candidates: CleanupCandidate[] }
   | { kind: 'remove-image'; id: string; label: string }
   | { kind: 'remove-volume'; name: string };
 
@@ -246,27 +247,48 @@ export default function DockerDiskUsage({ containers, inventoryReady, refreshing
       count > 0 ? `Referenced by ${count} container${count === 1 ? '' : 's'}` : null;
     return { volume, size, reference, candidate: !referenced && volumeRefsKnown };
   });
-  const imageCandidates = images.isSuccess ? imageRows.filter(row => row.candidate) : [];
-  const volumeCandidates = volumes.isSuccess ? volumeRows.filter(row => row.candidate) : [];
-  const containerCandidates = statesKnown ? stoppedContainers : [];
-  const canClean = !refreshing && !cleanup.isPending;
-  const canPruneContainers = canClean && containerCandidates.length > 0;
-  const canPruneImages = canClean && !images.isFetching && imageCandidates.length > 0;
-  const canPruneVolumes = canClean && !volumes.isFetching && volumeCandidates.length > 0;
-  const confirmAllowed = (() => {
-    if (!confirm || !canClean) return false;
-    switch (confirm.kind) {
-      case 'prune-containers': return canPruneContainers;
-      case 'prune-images': return canPruneImages;
-      case 'prune-volumes': return canPruneVolumes;
-      case 'remove-image': return !images.isFetching && imageCandidates.some(row => row.id === confirm.id);
-      case 'remove-volume': return !volumes.isFetching && volumeCandidates.some(row => row.volume.Name === confirm.name);
+  const imagesReady = images.isSuccess && !images.isFetching;
+  // A list response can succeed while a volume driver reports an incomplete inventory.
+  const volumesKnown = volumes.isSuccess && volumeWarnings.length === 0;
+  const volumesReady = volumesKnown && !volumes.isFetching;
+  const imageCandidates = imagesReady ? imageRows.filter(row => row.candidate) : [];
+  const volumeCandidates = volumesReady ? volumeRows.filter(row => row.candidate) : [];
+  const canClean = inventoryReady && !refreshing && !cleanup.isPending;
+  const canPruneContainers = canClean && statesKnown && stoppedContainers.length > 0;
+  const canPruneImages = canClean && imageCandidates.length > 0;
+  const canPruneVolumes = canClean && volumeCandidates.length > 0;
+
+  function pruneCandidates(kind: PruneKind): CleanupCandidate[] {
+    switch (kind) {
+      case 'prune-containers': return canPruneContainers ? stoppedContainers.map(container => ({
+        id: container.Id, label: container.Names?.[0]?.replace(/^\//, '') || container.Id.slice(0, 12),
+      })) : [];
+      case 'prune-images': return canPruneImages ? imageCandidates.map(({ id, label }) => ({ id, label })) : [];
+      case 'prune-volumes': return canPruneVolumes ? volumeCandidates.map(({ volume: { Name } }) => ({ id: Name, label: Name })) : [];
     }
-  })();
-  const candidates = confirm?.kind === 'prune-containers' ? containerCandidates.map(container => ({
-    id: container.Id, label: container.Names?.[0]?.replace(/^\//, '') || container.Id.slice(0, 12),
-  })) : confirm?.kind === 'prune-images' ? imageCandidates.map(({ id, label }) => ({ id, label })) :
-    confirm?.kind === 'prune-volumes' ? volumeCandidates.map(({ volume }) => ({ id: volume.Name, label: volume.Name })) : null;
+  }
+
+  function openCleanup(action: CleanupConfirm) {
+    cleanup.reset();
+    setNotice(null);
+    setConfirm(action);
+  }
+
+  function reviewPrune(kind: PruneKind) {
+    const candidates = pruneCandidates(kind);
+    if (candidates.length) openCleanup({ kind, candidates });
+  }
+
+  const candidates = confirm && 'candidates' in confirm ? confirm.candidates : null;
+  const currentCandidates = confirm && 'candidates' in confirm ? pruneCandidates(confirm.kind) : null;
+  const reviewChanged = !!(candidates && currentCandidates?.length && (
+    candidates.length !== currentCandidates.length || !sameCandidates(candidates, currentCandidates)
+  ));
+  const confirmAllowed = !!confirm && canClean && ('candidates' in confirm
+    ? !!currentCandidates?.length && !reviewChanged
+    : confirm.kind === 'remove-image'
+      ? imageCandidates.some(row => row.id === confirm.id)
+      : volumeCandidates.some(row => row.volume.Name === confirm.name));
 
   return <Stack gap="lg">
     <Text c="dimmed">Review Docker disk usage and container references before removing unused images, volumes, or stopped containers.</Text>
@@ -323,8 +345,8 @@ export default function DockerDiskUsage({ containers, inventoryReady, refreshing
           </Text>
         </div>
         <Button variant="default" size="compact-sm" disabled={!canPruneContainers}
-          onClick={() => { cleanup.reset(); setNotice(null); setConfirm({ kind: 'prune-containers' }); }}>
-          Prune stopped containers
+          onClick={() => reviewPrune('prune-containers')}>
+          Review stopped containers
         </Button>
       </Group>
     </Paper>
@@ -337,8 +359,8 @@ export default function DockerDiskUsage({ containers, inventoryReady, refreshing
             <Text size="sm" c="dimmed">{imageRefsKnown ? 'Images referenced by any container cannot be removed here.' : 'Image cleanup requires a complete list of container image IDs.'}</Text>
           </div>
           <Button variant="default" size="compact-sm" disabled={!canPruneImages}
-            onClick={() => { cleanup.reset(); setNotice(null); setConfirm({ kind: 'prune-images' }); }}>
-            Prune unused images
+            onClick={() => reviewPrune('prune-images')}>
+            Review image cleanup
           </Button>
         </Group>
         <SectionState pending={images.isPending} error={images.error} retry={() => void images.refetch()} />
@@ -363,9 +385,9 @@ export default function DockerDiskUsage({ containers, inventoryReady, refreshing
                   <CleanupReference reference={reference} known={imageRefsKnown && images.isSuccess} />
                 </Table.Td>
                 <Table.Td ta="right">
-                  <Button variant="default" size="compact-sm" disabled={!candidate || !images.isSuccess || images.isFetching || !canClean}
+                  <Button variant="default" size="compact-sm" disabled={!candidate || !imagesReady || !canClean}
                     aria-label={`Remove image ${label}`}
-                    onClick={() => { cleanup.reset(); setNotice(null); setConfirm({ kind: 'remove-image', id, label }); }}>
+                    onClick={() => openCleanup({ kind: 'remove-image', id, label })}>
                     Remove
                   </Button>
                 </Table.Td>
@@ -382,10 +404,11 @@ export default function DockerDiskUsage({ containers, inventoryReady, refreshing
             <Title order={2} size="h4">Volumes</Title>
             <Text size="sm" c="dimmed">Removing a volume permanently erases its stored data.</Text>
             {!volumeRefsKnown && <Text size="sm" c="dimmed">Volume cleanup requires a complete list of container mounts.</Text>}
+            {volumeWarnings.length > 0 && <Text size="sm" c="dimmed">Volume cleanup is unavailable while Docker reports inventory warnings.</Text>}
           </div>
           <Button variant="light" color="red" size="compact-sm" disabled={!canPruneVolumes}
-            onClick={() => { cleanup.reset(); setNotice(null); setConfirm({ kind: 'prune-volumes' }); }}>
-            Prune unused volumes
+            onClick={() => reviewPrune('prune-volumes')}>
+            Review volume cleanup
           </Button>
         </Group>
         {volumeWarnings.map((warning, index) => <Alert key={index} color="orange" title="Docker volume warning">{warning}</Alert>)}
@@ -407,12 +430,12 @@ export default function DockerDiskUsage({ containers, inventoryReady, refreshing
                 <Table.Td>{volume.Driver}</Table.Td>
                 <Table.Td ta="right" style={{ fontVariantNumeric: 'tabular-nums' }}>{size != null && size >= 0 ? bytes(size) : 'Not reported'}</Table.Td>
                 <Table.Td>
-                  <CleanupReference reference={reference} known={volumeRefsKnown && volumes.isSuccess} />
+                  <CleanupReference reference={reference} known={volumeRefsKnown && volumesKnown} />
                 </Table.Td>
                 <Table.Td ta="right">
-                  <Button variant="light" color="red" size="compact-sm" disabled={!candidate || !volumes.isSuccess || volumes.isFetching || !canClean}
+                  <Button variant="light" color="red" size="compact-sm" disabled={!candidate || !volumesReady || !canClean}
                     aria-label={`Remove volume ${volume.Name}`}
-                    onClick={() => { cleanup.reset(); setNotice(null); setConfirm({ kind: 'remove-volume', name: volume.Name }); }}>
+                    onClick={() => openCleanup({ kind: 'remove-volume', name: volume.Name })}>
                     Remove
                   </Button>
                 </Table.Td>
@@ -427,14 +450,16 @@ export default function DockerDiskUsage({ containers, inventoryReady, refreshing
       title={confirm ? cleanupTitle(confirm) : ''}>
       {confirm && <Stack>
         <Text size="sm">{cleanupDescription(confirm)}</Text>
-        {candidates && candidates.length > 0 && <div>
-          <Text size="sm" fw={650}>Candidates in the current inventory ({candidates.length})</Text>
-          <Text size="sm" c="dimmed">This is an estimate, not the deletion list. Docker applies its prune rules to the live host when you confirm and may remove a different set.</Text>
+        {candidates && <div>
+          <Text size="sm" fw={650}>Candidates at the start of this review ({candidates.length})</Text>
+          <Text size="sm" c="dimmed">This list is an estimate. Prune runs on the whole Docker host and may remove resources other than those listed.</Text>
           <Stack component="ul" aria-label="Cleanup candidates" tabIndex={0} gap={4} my="xs" ps="md" className="docker-cleanup-candidates">
             {candidates.map(({ id, label }) => <li key={id}><Code>{label}</Code></li>)}
           </Stack>
         </div>}
-        {!confirmAllowed && !cleanup.isPending && <Text size="sm" role="status">
+        {reviewChanged ? <Alert color="orange" title="Cleanup candidates changed" role="status">
+          Review the updated list before confirming.
+        </Alert> : !confirmAllowed && !cleanup.isPending && <Text size="sm" role="status">
           Cleanup is unavailable while inventory is being refreshed or no longer supports this action.
         </Text>}
         {(confirm.kind === 'prune-volumes' || confirm.kind === 'remove-volume') && (
@@ -445,11 +470,18 @@ export default function DockerDiskUsage({ containers, inventoryReady, refreshing
         <ErrorNotice error={cleanup.error} />
         <Group justify="end">
           <Button data-autofocus variant="default" disabled={cleanup.isPending} onClick={() => setConfirm(null)}>Cancel</Button>
-          <Button color="red" loading={cleanup.isPending} disabled={!confirmAllowed} onClick={() => cleanup.mutate(confirm)}>{cleanupActionLabel(confirm)}</Button>
+          {reviewChanged && 'candidates' in confirm
+            ? <Button onClick={() => reviewPrune(confirm.kind)}>Review updated list</Button>
+            : <Button color="red" loading={cleanup.isPending} disabled={!confirmAllowed} onClick={() => cleanup.mutate(confirm)}>{cleanupActionLabel(confirm)}</Button>}
         </Group>
       </Stack>}
     </Modal>
   </Stack>;
+}
+
+function sameCandidates(reviewed: CleanupCandidate[], current: CleanupCandidate[]) {
+  const labels = new Map(current.map(({ id, label }) => [id, label]));
+  return reviewed.every(({ id, label }) => labels.get(id) === label);
 }
 
 function CleanupReference({ reference, known }: { reference: string | null; known: boolean }) {
