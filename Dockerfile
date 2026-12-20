@@ -55,6 +55,7 @@ COPY --from=arch-arm-rootfs /rootfs/ /
 RUN printf 'Server = https://ca.us.mirror.archlinuxarm.org/$arch/$repo\n' > /etc/pacman.d/mirrorlist \
     && pacman-key --init && pacman-key --populate archlinuxarm
 
+# Build distributable binaries for the architecture baseline, not the runner's CPU.
 FROM arch-base-${TARGETARCH} AS arch-build
 ARG TARGETARCH
 RUN pacman --disable-sandbox -Syu --noconfirm --needed base-devel btrfs-progs ca-certificates curl e2fsprogs systemd-libs util-linux-libs xfsprogs \
@@ -65,7 +66,7 @@ COPY --chown=builder:builder packaging/PKGBUILD packaging/config.json packaging/
 RUN install -d -o builder -g builder /out
 USER builder
 RUN --mount=type=cache,id=zig-arch-${TARGETARCH},target=/tmp/zig-cache,mode=0777 \
-    ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache /opt/zig/zig build -Dweb=true -Doptimize=ReleaseSafe \
+    ZIG_GLOBAL_CACHE_DIR=/tmp/zig-cache /opt/zig/zig build -Dcpu=baseline -Dweb=true -Doptimize=ReleaseSafe \
     && HIVEDENZ_VERSION="$(cat version)" PKGDEST=/out makepkg --noconfirm
 
 FROM scratch AS arch-package
@@ -81,7 +82,7 @@ WORKDIR /src
 COPY --from=source / /
 COPY packaging/debian.sh packaging/config.json packaging/hivedenz.service ./
 RUN --mount=type=cache,id=zig-debian-${TARGETARCH},target=/root/.cache/zig \
-    /opt/zig/zig build -Dweb=true -Doptimize=ReleaseSafe \
+    /opt/zig/zig build -Dcpu=baseline -Dweb=true -Doptimize=ReleaseSafe \
     && sh debian.sh "$(cat version)"
 
 FROM scratch AS debian-package
@@ -97,7 +98,7 @@ WORKDIR /src
 COPY --from=source / /
 COPY packaging/hivedenz.spec packaging/config.json packaging/hivedenz.service ./
 RUN --mount=type=cache,id=zig-fedora-${TARGETARCH},target=/root/.cache/zig \
-    /opt/zig/zig build -Dweb=true -Doptimize=ReleaseSafe \
+    /opt/zig/zig build -Dcpu=baseline -Dweb=true -Doptimize=ReleaseSafe \
     && install -Dm644 hivedenz.service /src/zig-out/bin/hivedenz.service \
     && install -Dm644 config.json /src/zig-out/bin/config.json \
     && rpmbuild -bb --define "hivedenz_version $(cat version)" --define '_rpmfilename %{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm' \
