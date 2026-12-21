@@ -110,7 +110,13 @@ paths:
                     Cmd: { type: array, items: { type: string } }
                     Env: { type: array, items: { type: string } }
                   additionalProperties: true
-                host_config: { type: object, additionalProperties: true }
+                host_config:
+                  type: object
+                  properties:
+                    NetworkMode:
+                      type: string
+                      description: Docker Engine container network mode (for example bridge, host, none, a network name, or container:<id|name>).
+                  additionalProperties: true
                 networking_config:
                   type: object
                   properties:

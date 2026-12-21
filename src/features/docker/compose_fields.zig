@@ -20,8 +20,9 @@ pub const Scope = enum {
         const allowed: []const []const u8 = switch (scope) {
             .project => &.{ "name", "services", "networks", "volumes", "version" },
             .service => &.{
-                "image",   "command", "network", "environment", "networks",
-                "restart", "ports",   "volumes", "depends_on",  "container_name",
+                "image",          "command", "network", "environment", "networks",
+                "network_mode",   "restart", "ports",   "volumes",     "depends_on",
+                "container_name",
             },
             .network => &.{ "name", "driver", "internal", "external" },
             .volume => &.{ "external", "name", "driver" },

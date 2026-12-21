@@ -373,6 +373,8 @@ pub const Worker = struct {
                 error.DockerStackVolumeMappingRequired => "Replacement would detach a volume. Declare the existing volume by its exact Docker name and mount it at the same destination before retrying.",
                 error.ContainerBackupNameCollision, error.ContainerNotReadyForReplacement => "A container needs inspection before it can be replaced.",
                 error.ContainerNameChanged => "A service’s container name changed. Restore the previous name or tear down the stack before deploying with the new name.",
+                error.ExternalContainerNotFound => "An external container referenced by network_mode was not found. Start it or update network_mode before retrying.",
+                error.ExternalContainerNotRunning => "An external container referenced by network_mode is not running. Start it before retrying.",
                 error.Timeout, error.DockerTimeout => "Docker timed out. Inspect the project before retrying.",
                 else => "Dockerz did not complete the stack operation. Inspect the job and Docker resources before retrying.",
             };

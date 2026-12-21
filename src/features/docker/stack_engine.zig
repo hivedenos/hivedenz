@@ -494,6 +494,11 @@ fn inventory(
     var attached_networks: std.StringHashMapUnmanaged(void) = .empty;
     var mounts: std.ArrayList(Legacy.Mount) = .empty;
     var orphans: std.ArrayList(Orphan) = .empty;
+    const OrphanMeta = struct {
+        names: []const []const u8,
+        network_mode: ?[]const u8,
+    };
+    var orphan_meta: std.ArrayList(OrphanMeta) = .empty;
     var replacement_backup = false;
     const listed = try client.containers().list(.{ .all = true, .filters = filter });
     defer listed.deinit();
@@ -510,6 +515,15 @@ fn inventory(
             if (model != null) {
                 if (desired_service == null) {
                     const state = container.State orelse return error.InvalidDaemonResponse;
+                    const raw_names = container.Names orelse &.{};
+                    const copied_names = try a.alloc([]const u8, raw_names.len);
+                    for (raw_names, copied_names) |raw, *dest| {
+                        dest.* = try a.dupe(u8, std.mem.trimStart(u8, raw, "/"));
+                    }
+                    const net_mode = if (container.HostConfig) |hc|
+                        if (hc.NetworkMode) |mode| try a.dupe(u8, mode) else null
+                    else
+                        null;
                     try orphans.append(a, .{
                         .id = try a.dupe(u8, id),
                         .service = try a.dupe(u8, service),
@@ -519,6 +533,10 @@ fn inventory(
                             .stopped
                         else
                             .busy,
+                    });
+                    try orphan_meta.append(a, .{
+                        .names = copied_names,
+                        .network_mode = net_mode,
                     });
                 }
             }
@@ -579,6 +597,64 @@ fn inventory(
             }
         }.less);
     }
+    if (orphans.items.len >= 2) {
+        const len = orphans.items.len;
+        const provider_of = try a.alloc(?usize, len);
+        const in_degree = try a.alloc(usize, len);
+        const emitted = try a.alloc(bool, len);
+        @memset(provider_of, null);
+        @memset(in_degree, 0);
+        @memset(emitted, false);
+
+        for (orphan_meta.items, 0..) |meta, consumer_idx| {
+            const mode = meta.network_mode orelse continue;
+            if (!std.mem.startsWith(u8, mode, "container:")) continue;
+            const target = mode["container:".len..];
+            if (target.len == 0) continue;
+            for (orphans.items, orphan_meta.items, 0..) |cand, cand_meta, provider_idx| {
+                if (provider_idx == consumer_idx) continue;
+                var matched = std.mem.startsWith(u8, cand.id, target);
+                if (!matched) {
+                    for (cand_meta.names) |cand_name| {
+                        if (std.mem.eql(u8, cand_name, target)) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                if (matched) {
+                    provider_of[consumer_idx] = provider_idx;
+                    in_degree[provider_idx] += 1;
+                    break;
+                }
+            }
+        }
+
+        const ordered = try a.alloc(Orphan, len);
+        var count: usize = 0;
+        for (0..len) |_| {
+            var picked: ?usize = null;
+            for (0..len) |idx| {
+                if (!emitted[idx] and in_degree[idx] == 0) {
+                    picked = idx;
+                    break;
+                }
+            }
+            const idx = picked orelse break;
+            emitted[idx] = true;
+            ordered[count] = orphans.items[idx];
+            count += 1;
+            if (provider_of[idx]) |provider_idx| in_degree[provider_idx] -= 1;
+        }
+        for (0..len) |idx| {
+            if (!emitted[idx]) {
+                ordered[count] = orphans.items[idx];
+                count += 1;
+            }
+        }
+        @memcpy(orphans.items, ordered);
+    }
+
     return .{
         .legacy = .{
             .containers = containers.items,
@@ -652,6 +728,8 @@ pub fn review(a: Allocator, client: *Client, deployment: Deployment) !Preview {
                     error.VolumeNameCollision,
                     error.ExternalNetworkNotFound,
                     error.ExternalVolumeNotFound,
+                    error.ExternalContainerNotFound,
+                    error.ExternalContainerNotRunning,
                     => null,
                     error.DockerStackVolumeMappingRequired => "A replacement would detach a volume. Inspect the container and mount the exact Docker volume at the same destination.",
                     error.ContainerNotReadyForReplacement => "A container is busy. Inspect the current state before replacing or removing it.",
@@ -733,6 +811,22 @@ fn resourceFindings(
                 try issue(a, issues, "container_name_collision", path, name);
             }
         } else |err| if (err != error.NotFound) return err;
+        if (service.network_mode) |mode| switch (mode) {
+            .container => |target| {
+                const mode_path = try a.print("services.{s}.network_mode", .{service.name});
+                if (client.containers().get(target)) |found| {
+                    defer found.deinit();
+                    const running = if (found.value.State) |state| state.Running orelse false else false;
+                    if (!running) {
+                        try issue(a, issues, "external_network_container_not_running", mode_path, try a.dupe(u8, target));
+                    }
+                } else |err| {
+                    if (err != error.NotFound) return err;
+                    try issue(a, issues, "external_network_container_missing", mode_path, try a.dupe(u8, target));
+                }
+            },
+            else => {},
+        };
     }
     for (project.networks) |network| {
         const path = try a.print("networks.{s}", .{network.key});
@@ -767,6 +861,154 @@ fn resourceFindings(
                 try issue(a, issues, "external_volume_missing", path, try a.dupe(u8, volume.engine_name));
             }
         }
+    }
+}
+
+test "Compose network_mode parses supported modes, interpolates, and manages default networks" {
+    const testing = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Explicit-mode-only stack must not synthesize a default network.
+    const explicit_only =
+        \\services:
+        \\  host_svc:
+        \\    image: alpine
+        \\    network_mode: "${HOST_MODE:-host}"
+        \\  none_svc:
+        \\    image: alpine
+        \\    network_mode: none
+        \\  bridge_svc:
+        \\    image: alpine
+        \\    network_mode: bridge
+        \\    ports:
+        \\      - "8080:80"
+        \\  shared_svc:
+        \\    image: alpine
+        \\    network_mode: "service:${PROVIDER}"
+        \\    depends_on:
+        \\      - bridge_svc
+        \\  ext_svc:
+        \\    image: alpine
+        \\    network_mode: "container:${EXT_TARGET}"
+    ;
+    var loaded = try load(testing.allocator, .{
+        .project = "demo",
+        .engine_project = "hivedenz-demo",
+        .revision = 1,
+        .yaml = explicit_only,
+        .variables = &.{
+            .{ .name = "PROVIDER", .value = "bridge_svc" },
+            .{ .name = "EXT_TARGET", .value = "vpn-sidecar" },
+        },
+        .migration_complete = true,
+    }, null);
+    defer loaded.deinit();
+    try testing.expectEqual(@as(usize, 0), loaded.value.networks.len);
+    try testing.expectEqual(compose.NetworkMode.host, loaded.value.services[0].network_mode.?);
+    try testing.expectEqual(compose.NetworkMode.none, loaded.value.services[1].network_mode.?);
+    try testing.expectEqual(compose.NetworkMode.bridge, loaded.value.services[2].network_mode.?);
+    try testing.expectEqualStrings("bridge_svc", loaded.value.services[3].network_mode.?.service);
+    try testing.expectEqualStrings("vpn-sidecar", loaded.value.services[4].network_mode.?.container);
+    for (loaded.value.services) |svc| try testing.expectEqual(@as(usize, 0), svc.networks.len);
+
+    // Editor inspection accepts network_mode and observes interpolated variables.
+    const inspected = try inspectDefinition(arena, explicit_only, &.{});
+    for (inspected.issues) |item| {
+        try testing.expect(!std.mem.eql(u8, item.code, "unsupported_compose_field"));
+    }
+    try testing.expectEqual(@as(usize, 3), inspected.variables.len);
+
+    // Mixed stack synthesizes default network only for services without network_mode.
+    const mixed =
+        \\services:
+        \\  host_svc:
+        \\    image: alpine
+        \\    network_mode: host
+        \\  ordinary:
+        \\    image: alpine
+    ;
+    var mixed_loaded = try load(testing.allocator, .{
+        .project = "demo",
+        .engine_project = "hivedenz-demo",
+        .revision = 1,
+        .yaml = mixed,
+        .migration_complete = true,
+    }, null);
+    defer mixed_loaded.deinit();
+    try testing.expectEqual(@as(usize, 1), mixed_loaded.value.networks.len);
+    try testing.expectEqualStrings("default", mixed_loaded.value.networks[0].key);
+    try testing.expectEqual(@as(usize, 0), mixed_loaded.value.services[0].networks.len);
+    try testing.expectEqual(@as(usize, 1), mixed_loaded.value.services[1].networks.len);
+}
+
+test "Compose network_mode rejects invalid modes, conflicts, ports, missing targets, and cycles" {
+    const testing = std.testing;
+    const Case = struct { yaml: []const u8, err: anyerror };
+    const cases = [_]Case{
+        .{
+            .yaml = "services:\n  app:\n    image: alpine\n    network_mode: ''\n",
+            .err = error.InvalidNetworkMode,
+        },
+        .{
+            .yaml = "services:\n  app:\n    image: alpine\n    network_mode: null\n",
+            .err = error.InvalidNetworkMode,
+        },
+        .{
+            .yaml = "services:\n  app:\n    image: alpine\n    network_mode: custom\n",
+            .err = error.InvalidNetworkMode,
+        },
+        .{
+            .yaml = "services:\n  app:\n    image: alpine\n    network_mode: 'service:'\n",
+            .err = error.InvalidNetworkMode,
+        },
+        .{
+            .yaml = "services:\n  app:\n    image: alpine\n    network_mode: 'container:bad/name'\n",
+            .err = error.InvalidNetworkMode,
+        },
+        .{
+            .yaml = "services:\n  app:\n    image: alpine\n    network_mode: host\n    networks:\n      - default\n",
+            .err = error.ConflictingServiceNetworks,
+        },
+        .{
+            .yaml = "services:\n  app:\n    image: alpine\n    network_mode: host\n    ports:\n      - '8080:80'\n",
+            .err = error.ConflictingNetworkModePorts,
+        },
+        .{
+            .yaml = "services:\n  vpn:\n    image: alpine\n  app:\n    image: alpine\n    network_mode: service:vpn\n    ports:\n      - '8080:80'\n",
+            .err = error.ConflictingNetworkModePorts,
+        },
+        .{
+            .yaml = "services:\n  app:\n    image: alpine\n    network_mode: container:ext\n    ports:\n      - '8080:80'\n",
+            .err = error.ConflictingNetworkModePorts,
+        },
+        .{
+            .yaml = "services:\n  app:\n    image: alpine\n    network_mode: service:missing\n",
+            .err = error.UnknownServiceDependency,
+        },
+        .{
+            .yaml = "services:\n  app:\n    image: alpine\n    network_mode: service:app\n",
+            .err = error.SelfServiceDependency,
+        },
+        .{
+            .yaml = "services:\n  a:\n    image: alpine\n    network_mode: service:b\n  b:\n    image: alpine\n    network_mode: service:a\n",
+            .err = error.ServiceDependencyCycle,
+        },
+        .{
+            .yaml = "services:\n  a:\n    image: alpine\n    network_mode: service:b\n  b:\n    image: alpine\n    depends_on:\n      - a\n",
+            .err = error.ServiceDependencyCycle,
+        },
+    };
+    for (cases) |tc| {
+        var diagnostic: compose.InterpolationDiagnostic = .{};
+        try testing.expectError(tc.err, load(testing.allocator, .{
+            .project = "demo",
+            .engine_project = "hivedenz-demo",
+            .revision = 1,
+            .yaml = tc.yaml,
+            .migration_complete = true,
+        }, &diagnostic));
     }
 }
 
@@ -812,15 +1054,23 @@ pub const RetiringServices = struct {
     pub fn finish(self: RetiringServices, report: *compose.Report) void {
         const targets = if (report.services_started) self.orphans else self.orphans[0..self.attempted];
         const record_errors = if (report.cleanup_errors.ensureUnusedCapacity(report.arena.allocator(), targets.len)) |_| true else |_| false;
-        for (targets) |orphan| {
-            if (report.services_started) {
+        if (report.services_started) {
+            for (targets) |orphan| {
                 self.client.containers().remove(orphan.id, .{}) catch |err| {
                     if (err != error.NotFound) record(report, record_errors, orphan.id, .remove, err);
                 };
-            } else if (orphan.state == .running) {
-                self.client.containers().start(orphan.id, .{}) catch |err| {
-                    record(report, record_errors, orphan.id, .start, err);
-                };
+            }
+        } else {
+            // Restart providers before namespace consumers.
+            var idx = targets.len;
+            while (idx > 0) {
+                idx -= 1;
+                const orphan = targets[idx];
+                if (orphan.state == .running) {
+                    self.client.containers().start(orphan.id, .{}) catch |err| {
+                        record(report, record_errors, orphan.id, .start, err);
+                    };
+                }
             }
         }
     }

@@ -178,6 +178,7 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
     const images = "compose/execution/images.zig";
     const report = "compose/execution/report.zig";
     const up = "compose/execution/up.zig";
+    const down = "compose/execution/down.zig";
     const compose_root = "compose/root.zig";
     const client = "engine/client.zig";
     const loader = "compose/loading/root.zig";
@@ -192,8 +193,8 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
     const overlay = b.addWriteFiles();
     _ = overlay.addCopyDirectory(dep.path("src"), "src", .{
         .exclude_extensions = &.{
-            options,  images, report,   up,              compose_root, client,  loader, yaml, interpolation,
-            networks, ports,  services, compose_volumes, system,       volumes,
+            options,       images,   report, up,       down,            compose_root, client,  loader, yaml,
+            interpolation, networks, ports,  services, compose_volumes, system,       volumes,
         },
     });
     _ = overlay.addCopyFile(b.path("src/features/docker/compose_fields.zig"), "src/compose/loading/fields.zig");
@@ -245,6 +246,122 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
     });
     patchDockerz(b, dep, overlay, report, &.{
         .{ "failure: ?anyerror = null,", "failure: ?anyerror = null,\n    services_started: bool = false," },
+    });
+    patchDockerz(b, dep, overlay, down, &.{
+        .{
+            \\const ContainerRemoval = struct {
+            \\    id: []const u8,
+            \\    rank: usize,
+            \\    discovery_index: usize,
+            ,
+            \\const ContainerRemoval = struct {
+            \\    id: []const u8,
+            \\    names: []const []const u8,
+            \\    network_mode: ?[]const u8,
+            \\    rank: usize,
+            \\    discovery_index: usize,
+            ,
+        },
+        .{
+            \\        containers[nc] = .{
+            \\            .id = try a.dupe(u8, item.Id orelse return error.InvalidDaemonResponse),
+            \\            .rank = shutdown_ranks.get(service) orelse 0,
+            \\            .discovery_index = nc,
+            \\        };
+            ,
+            \\        const raw_names = item.Names orelse &.{};
+            \\        const copied_names = try a.alloc([]const u8, raw_names.len);
+            \\        for (raw_names, copied_names) |raw, *dest| {
+            \\            dest.* = try a.dupe(u8, std.mem.trimStart(u8, raw, "/"));
+            \\        }
+            \\        const net_mode = if (item.HostConfig) |hc|
+            \\            if (hc.NetworkMode) |mode| try a.dupe(u8, mode) else null
+            \\        else
+            \\            null;
+            \\        containers[nc] = .{
+            \\            .id = try a.dupe(u8, item.Id orelse return error.InvalidDaemonResponse),
+            \\            .names = copied_names,
+            \\            .network_mode = net_mode,
+            \\            .rank = shutdown_ranks.get(service) orelse 0,
+            \\            .discovery_index = nc,
+            \\        };
+            ,
+        },
+        .{
+            \\    // Owned services absent from the model have no known dependencies.
+            \\    if (shutdown_ranks.count() != 0)
+            \\        std.mem.sort(ContainerRemoval, containers[0..nc], {}, ContainerRemoval.lessThan);
+            ,
+            \\    // Owned services absent from the model have no known dependencies.
+            \\    if (shutdown_ranks.count() != 0)
+            \\        std.mem.sort(ContainerRemoval, containers[0..nc], {}, ContainerRemoval.lessThan);
+            \\    try orderNetworkConsumersFirst(a, containers[0..nc]);
+            ,
+        },
+        .{
+            "fn destroy(",
+            \\fn matchesContainerRef(container: ContainerRemoval, target: []const u8) bool {
+            \\    if (target.len == 0) return false;
+            \\    if (std.mem.startsWith(u8, container.id, target)) return true;
+            \\    for (container.names) |name| {
+            \\        if (std.mem.eql(u8, name, target)) return true;
+            \\    }
+            \\    return false;
+            \\}
+            \\
+            \\fn orderNetworkConsumersFirst(a: std.mem.Allocator, items: []ContainerRemoval) !void {
+            \\    if (items.len < 2) return;
+            \\    const provider_of = try a.alloc(?usize, items.len);
+            \\    const in_degree = try a.alloc(usize, items.len);
+            \\    const emitted = try a.alloc(bool, items.len);
+            \\    @memset(provider_of, null);
+            \\    @memset(in_degree, 0);
+            \\    @memset(emitted, false);
+            \\
+            \\    for (items, 0..) |item, consumer_idx| {
+            \\        const mode = item.network_mode orelse continue;
+            \\        if (!std.mem.startsWith(u8, mode, "container:")) continue;
+            \\        const target = mode["container:".len..];
+            \\        for (items, 0..) |candidate, provider_idx| {
+            \\            if (provider_idx == consumer_idx) continue;
+            \\            if (matchesContainerRef(candidate, target)) {
+            \\                provider_of[consumer_idx] = provider_idx;
+            \\                in_degree[provider_idx] += 1;
+            \\                break;
+            \\            }
+            \\        }
+            \\    }
+            \\
+            \\    const ordered = try a.alloc(ContainerRemoval, items.len);
+            \\    var count: usize = 0;
+            \\    for (0..items.len) |_| {
+            \\        var picked: ?usize = null;
+            \\        for (0..items.len) |idx| {
+            \\            if (!emitted[idx] and in_degree[idx] == 0) {
+            \\                picked = idx;
+            \\                break;
+            \\            }
+            \\        }
+            \\        const idx = picked orelse break;
+            \\        emitted[idx] = true;
+            \\        ordered[count] = items[idx];
+            \\        count += 1;
+            \\        if (provider_of[idx]) |provider_idx| {
+            \\            in_degree[provider_idx] -= 1;
+            \\        }
+            \\    }
+            \\    for (0..items.len) |idx| {
+            \\        if (!emitted[idx]) {
+            \\            ordered[count] = items[idx];
+            \\            count += 1;
+            \\        }
+            \\    }
+            \\    @memcpy(items, ordered);
+            \\}
+            \\
+            \\fn destroy(
+            ,
+        },
     });
     patchDockerz(b, dep, overlay, up, &.{
         .{ "apply(client, project, options, &report)", "apply(client, project, options, &report, false, {})" },
@@ -313,7 +430,6 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             ,
         },
         .{ "var resolved_images: std.StringHashMapUnmanaged([]const u8)", "var resolved_images: std.StringHashMapUnmanaged(?[]const u8)" },
-        .{ "for (project.services, services) |service, *plan| {", "for (project.services, services, 0..) |service, *plan, index| {" },
         .{
             \\            entry.value_ptr.* = try resolveImage(client, a, service.image, options);
             \\        }
@@ -333,6 +449,10 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             \\            if (options.container_replacement == .on_config_change) {
             \\                _ = try checkBackup(client, report, name);
             \\            }
+            \\            const donor_replaced = if (service.network_mode) |mode| switch (mode) {
+            \\                .service => |donor_name| services[serviceIndex(project.services, donor_name)].action != .reuse,
+            \\                else => false,
+            \\            } else false;
             \\            if (client.containers().get(name)) |inspected| {
             \\                defer inspected.deinit();
             \\                if (service.container_name != null) {
@@ -340,8 +460,30 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             \\                }
             \\                const config = inspected.value.Config orelse return error.ContainerNameCollision;
             \\                try checkServiceOwner(options, project.name, service.name, config.Labels);
-            \\                plan.action = .{ .reuse = try a.dupe(u8, inspected.value.Id orelse return error.InvalidDaemonResponse) };
-            \\                impacts[index] = .{ .action = .resolve_image, .image_cached = false };
+            \\                if (donor_replaced) {
+            \\                    if (options.container_replacement == .reject) return error.ConfigurationChanged;
+            \\                    if (options.preserve_volume_mounts) {
+            \\                        for (inspected.value.Mounts orelse &.{}) |current| {
+            \\                            const volume_name = current.Name orelse continue;
+            \\                            const target = current.Destination orelse return error.InvalidDaemonResponse;
+            \\                            for (service.mounts) |mount| {
+            \\                                if (mount.source == .volume_index and eq(target, mount.target) and
+            \\                                    eq(volume_name, project.volumes[mount.source.volume_index].engine_name)) break;
+            \\                            } else return error.DockerStackVolumeMappingRequired;
+            \\                        }
+            \\                    }
+            \\                    const state = inspected.value.State orelse return error.InvalidDaemonResponse;
+            \\                    if (state.Paused == true or state.Restarting == true) return error.ContainerNotReadyForReplacement;
+            \\                    plan.action = .{ .replace = .{
+            \\                        .id = try a.dupe(u8, inspected.value.Id orelse return error.InvalidDaemonResponse),
+            \\                        .backup_name = "",
+            \\                        .was_running = state.Running orelse return error.InvalidDaemonResponse,
+            \\                    } };
+            \\                    impacts[index] = .{ .action = .replace, .image_cached = false };
+            \\                } else {
+            \\                    plan.action = .{ .reuse = try a.dupe(u8, inspected.value.Id orelse return error.InvalidDaemonResponse) };
+            \\                    impacts[index] = .{ .action = .resolve_image, .image_cached = false };
+            \\                }
             \\            } else |err| {
             \\                if (err != error.NotFound) return err;
             \\                plan.action = .create;
@@ -411,10 +553,16 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
         .{
             "        plan.action = .{ .reuse = try a.dupe(u8, value.Id orelse return error.InvalidDaemonResponse) };",
             \\        plan.action = .{ .reuse = try a.dupe(u8, value.Id orelse return error.InvalidDaemonResponse) };
-            \\        if (reviewing) impacts[index] = .{ .action = .preserve };
+            \\        if (reviewing) {
+            \\            const donor_uncertain = donor != null and impacts[donor.?].action == .resolve_image;
+            \\            impacts[index] = .{ .action = if (donor_uncertain) .resolve_image else .preserve };
+            \\        }
             ,
         },
-        .{ "    // Starts succeeded.", "    report.services_started = true;\n    // Starts succeeded." },
+        .{
+            "    // Delete dependent backups first so Docker can release their donors.",
+            "    report.services_started = true;\n    // Delete dependent backups first so Docker can release their donors.",
+        },
         .{
             "            const state = value.State orelse return error.InvalidDaemonResponse;",
             \\            if (options.preserve_volume_mounts) {
@@ -576,6 +724,7 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             \\            "network",
             \\            "environment",
             \\            "networks",
+            \\            "network_mode",
             \\            "restart",
             \\            "ports",
             \\            "volumes",

@@ -66,8 +66,8 @@
             .hash = "httpz-0.0.0-PNVzrFNMCQBySpfunggKlQQoD_FvF3yADlqg3xfbdX8p",
         },
         .dockerz = .{
-            .url = "git+https://github.com/ermalguni/dockerz#f4e5b081ae28197388e7f3f09aed19b80d2d4f18",
-            .hash = "dockerz-0.1.0-IZo1-dUEBgAorC2IkcJYGpszSRtD1Aujk17xojpY_zUZ",
+            .url = "git+https://github.com/ermalguni/dockerz#94403d50ae858f8b558cfdd0aa315d227774963e",
+            .hash = "dockerz-0.1.0-IZo1-VhuBgCfgp3f7hrWCi5ipy7SSjRJEsEQif7TGjlO",
         },
     },
     // Specifies the set of files and directories that are included in this package.

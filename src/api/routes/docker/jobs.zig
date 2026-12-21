@@ -121,6 +121,8 @@ const Reply = struct {
     managed_filter: ?[]const u8 = "io.dockerz.managed",
     status: std.http.Status = .ok,
     body: []const u8 = "",
+    body_contains: ?[]const u8 = null,
+    body_omits: ?[]const u8 = null,
 };
 
 fn mockEngine(io: std.Io, listener: *std.Io.net.Server, replies: []const Reply) !void {
@@ -142,6 +144,19 @@ fn mockEngine(io: std.Io, listener: *std.Io.net.Server, replies: []const Reply) 
             }
         } else {
             try std.testing.expectEqualStrings(reply.target, request.head.target);
+        }
+        if (reply.body_contains != null or reply.body_omits != null) {
+            var body_buf: [4096]u8 = undefined;
+            var body_reader = request.readerExpectNone(&body_buf);
+            var req_body: [8192]u8 = undefined;
+            const n = try body_reader.readSliceShort(&req_body);
+            const slice = req_body[0..n];
+            if (reply.body_contains) |needle| {
+                try std.testing.expect(std.mem.find(u8, slice, needle) != null);
+            }
+            if (reply.body_omits) |forbidden| {
+                try std.testing.expect(std.mem.find(u8, slice, forbidden) == null);
+            }
         }
         try request.respond(reply.body, .{ .status = reply.status, .keep_alive = false });
     }
@@ -581,6 +596,214 @@ test "Docker container wait job captures exit code, daemon error, and final logs
             .logs_error = "DockerNotFound",
         },
     });
+    try mock.await(io);
+}
+
+test "Compose network_mode preview propagates provider replacement and checks external targets" {
+    const stack_engine = @import("../../../features/docker/stack_engine.zig");
+    const io = std.testing.io;
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    const missing = "{\"message\":\"missing\"}";
+    const image = "{\"Id\":\"sha256:new\"}";
+    const vpn_old =
+        \\{"Id":"vpn-old","Image":"sha256:old","State":{"Running":true},"Config":{"Labels":{"io.hivedenz.stack.managed":"true","com.docker.compose.project":"demo","com.docker.compose.service":"vpn"}}}
+    ;
+    const app_old =
+        \\{"Id":"app-old","Image":"sha256:new","State":{"Running":true},"HostConfig":{"NetworkMode":"container:vpn-old"},"Config":{"Labels":{"io.hivedenz.stack.managed":"true","com.docker.compose.project":"demo","com.docker.compose.service":"app"}}}
+    ;
+    const ext_running =
+        \\{"Id":"ext-123","State":{"Running":true}}
+    ;
+    const replies = [_]Reply{
+        .{ .target = "/version", .body = "{\"ApiVersion\":\"1.55\",\"MinAPIVersion\":\"1.44\"}" },
+        // Review 1: upstream resolves external donors before image/network checks; shared external container inspected once.
+        .{ .target = "/v1.55/containers/json?all=true&filters=", .query_prefix = true, .managed_filter = null, .body = "[]" },
+        .{ .target = "/v1.55/networks?filters=", .query_prefix = true, .managed_filter = null, .body = "[]" },
+        .{ .target = "/v1.55/volumes?filters=", .query_prefix = true, .managed_filter = null, .body = "{\"Volumes\":[]}" },
+        .{ .target = "/v1.55/containers/ext-vpn/json", .body = ext_running },
+        .{ .target = "/v1.55/networks/demo_default", .status = .not_found, .body = missing },
+        .{ .target = "/v1.55/images/alpine/json", .body = image },
+        .{ .target = "/v1.55/containers/demo-vpn-1-dockerz-rollback/json", .status = .not_found, .body = missing },
+        .{ .target = "/v1.55/containers/demo-vpn-1/json", .body = vpn_old },
+        .{ .target = "/v1.55/containers/demo-c1-1-dockerz-rollback/json", .status = .not_found, .body = missing },
+        .{ .target = "/v1.55/containers/demo-c1-1/json", .status = .not_found, .body = missing },
+        .{ .target = "/v1.55/containers/demo-c2-1-dockerz-rollback/json", .status = .not_found, .body = missing },
+        .{ .target = "/v1.55/containers/demo-c2-1/json", .status = .not_found, .body = missing },
+        .{ .target = "/v1.55/containers/demo-app-1-dockerz-rollback/json", .status = .not_found, .body = missing },
+        .{ .target = "/v1.55/containers/demo-app-1/json", .body = app_old },
+        .{ .target = "/v1.55/containers/json?all=true&filters=", .query_prefix = true, .managed_filter = "io.hivedenz.stack.managed", .body = "[]" },
+        // Review 2: stopped external container fails before image inspect and reports external_network_container_not_running at services.app.network_mode.
+        .{ .target = "/v1.55/containers/json?all=true&filters=", .query_prefix = true, .managed_filter = null, .body = "[]" },
+        .{ .target = "/v1.55/networks?filters=", .query_prefix = true, .managed_filter = null, .body = "[]" },
+        .{ .target = "/v1.55/volumes?filters=", .query_prefix = true, .managed_filter = null, .body = "{\"Volumes\":[]}" },
+        .{ .target = "/v1.55/containers/ext-stopped/json", .body = "{\"Id\":\"ext-s\",\"State\":{\"Running\":false}}" },
+        .{ .target = "/v1.55/containers/demo-app-1/json", .status = .not_found, .body = missing },
+        .{ .target = "/v1.55/containers/ext-stopped/json", .body = "{\"Id\":\"ext-s\",\"State\":{\"Running\":false}}" },
+    };
+    var mock = try io.concurrent(mockEngine, .{ io, &listener, &replies });
+    defer mock.cancel(io) catch {};
+    var service = try Service.init(std.testing.allocator, io, .{
+        .tcp = .{ .host = "127.0.0.1", .port = listener.socket.address.getPort() },
+    });
+    defer service.deinit();
+    var lease = try service.acquire(null);
+    defer lease.release();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const first = try stack_engine.review(arena.allocator(), lease.client, .{
+        .project = "demo",
+        .engine_project = "demo",
+        .revision = 1,
+        .yaml =
+        \\services:
+        \\  app:
+        \\    image: alpine
+        \\    network_mode: service:vpn
+        \\  vpn:
+        \\    image: alpine
+        \\  c1:
+        \\    image: alpine
+        \\    network_mode: container:ext-vpn
+        \\  c2:
+        \\    image: alpine
+        \\    network_mode: container:ext-vpn
+        ,
+        .migration_complete = true,
+    });
+    try std.testing.expect(first.can_deploy);
+    const impact = first.impact orelse return error.MissingDeploymentImpact;
+    try std.testing.expectEqual(@as(usize, 4), impact.len);
+    try std.testing.expectEqual(.replace, impact[0].action);
+    try std.testing.expectEqualStrings("app", impact[0].service);
+    try std.testing.expectEqual(.replace, impact[1].action);
+    try std.testing.expectEqualStrings("vpn", impact[1].service);
+
+    const second = try stack_engine.review(arena.allocator(), lease.client, .{
+        .project = "demo",
+        .engine_project = "demo",
+        .revision = 2,
+        .yaml =
+        \\services:
+        \\  app:
+        \\    image: alpine
+        \\    network_mode: container:ext-stopped
+        ,
+        .migration_complete = true,
+    });
+    try mock.await(io);
+    try std.testing.expect(!second.can_deploy);
+    try std.testing.expectEqual(@as(usize, 1), second.issues.len);
+    try std.testing.expectEqualStrings("external_network_container_not_running", second.issues[0].code);
+    try std.testing.expectEqualStrings("services.app.network_mode", second.issues[0].path.?);
+}
+
+test "Compose network_mode replacement orders stop, create, rollback, and inline teardown" {
+    const stack_engine = @import("../../../features/docker/stack_engine.zig");
+    const io = std.testing.io;
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    const missing = "{\"message\":\"missing\"}";
+    const image = "{\"Id\":\"sha256:new\"}";
+    const vpn_old =
+        \\{"Id":"vpn-old","Image":"sha256:old","State":{"Running":true},"Config":{"Labels":{"io.hivedenz.stack.managed":"true","com.docker.compose.project":"demo","com.docker.compose.service":"vpn"}}}
+    ;
+    const app_old =
+        \\{"Id":"app-old","Image":"sha256:new","State":{"Running":true},"HostConfig":{"NetworkMode":"container:vpn-old"},"Config":{"Labels":{"io.hivedenz.stack.managed":"true","com.docker.compose.project":"demo","com.docker.compose.service":"app"}}}
+    ;
+    const inline_list =
+        \\[{"Id":"vpn-id","Names":["/demo-vpn-1"],"HostConfig":{"NetworkMode":"demo_default"},"Labels":{"io.dockerz.managed":"true","com.docker.compose.project":"demo","com.docker.compose.service":"vpn"}},{"Id":"app-id","Names":["/demo-app-1"],"HostConfig":{"NetworkMode":"container:vpn-id"},"Labels":{"io.dockerz.managed":"true","com.docker.compose.project":"demo","com.docker.compose.service":"app"}}]
+    ;
+    const actual_replies = [_]Reply{
+        .{ .target = "/version", .body = "{\"ApiVersion\":\"1.55\",\"MinAPIVersion\":\"1.44\"}" },
+        // Preflight: vpn (provider, network_mode: none), app (consumer, network_mode: service:vpn).
+        .{ .target = "/v1.55/images/alpine/json", .body = image },
+        .{ .target = "/v1.55/containers/demo-vpn-1-dockerz-rollback/json", .status = .not_found, .body = missing },
+        .{ .target = "/v1.55/containers/demo-vpn-1/json", .body = vpn_old },
+        .{ .target = "/v1.55/containers/demo-app-1-dockerz-rollback/json", .status = .not_found, .body = missing },
+        .{ .target = "/v1.55/containers/demo-app-1/json", .body = app_old },
+        // Upstream replaces in dependency order: provider (vpn) stop/rename/create, then consumer (app) referencing vpn-new without NetworkingConfig.
+        .{ .method = .POST, .target = "/v1.55/containers/vpn-old/stop", .status = .no_content },
+        .{ .method = .POST, .target = "/v1.55/containers/vpn-old/rename?name=demo-vpn-1-dockerz-rollback", .status = .no_content },
+        .{
+            .method = .POST,
+            .target = "/v1.55/containers/create?name=demo-vpn-1",
+            .status = .created,
+            .body = "{\"Id\":\"vpn-new\",\"Warnings\":[]}",
+            .body_contains = "\"NetworkMode\":\"none\"",
+            .body_omits = "NetworkingConfig",
+        },
+        .{ .method = .POST, .target = "/v1.55/containers/app-old/stop", .status = .no_content },
+        .{ .method = .POST, .target = "/v1.55/containers/app-old/rename?name=demo-app-1-dockerz-rollback", .status = .no_content },
+        .{
+            .method = .POST,
+            .target = "/v1.55/containers/create?name=demo-app-1",
+            .status = .created,
+            .body = "{\"Id\":\"app-new\",\"Warnings\":[]}",
+            .body_contains = "\"NetworkMode\":\"container:vpn-new\"",
+            .body_omits = "NetworkingConfig",
+        },
+        // Start in forward order: vpn-new succeeds, app-new fails -> triggers rollback!
+        .{ .method = .POST, .target = "/v1.55/containers/vpn-new/start", .status = .no_content },
+        .{ .method = .POST, .target = "/v1.55/containers/app-new/start", .status = .internal_server_error, .body = "{\"message\":\"boom\"}" },
+        // Rollback removes created containers in reverse order (app-new, then vpn-new)...
+        .{ .method = .POST, .target = "/v1.55/containers/app-new/stop", .status = .no_content },
+        .{ .method = .DELETE, .target = "/v1.55/containers/app-new", .status = .no_content },
+        .{ .method = .POST, .target = "/v1.55/containers/vpn-new/stop", .status = .no_content },
+        .{ .method = .DELETE, .target = "/v1.55/containers/vpn-new", .status = .no_content },
+        // ...and restores backups in forward order (vpn-old BEFORE app-old)!
+        .{ .method = .POST, .target = "/v1.55/containers/vpn-old/rename?name=demo-vpn-1", .status = .no_content },
+        .{ .method = .POST, .target = "/v1.55/containers/vpn-old/start", .status = .no_content },
+        .{ .method = .POST, .target = "/v1.55/containers/app-old/rename?name=demo-app-1", .status = .no_content },
+        .{ .method = .POST, .target = "/v1.55/containers/app-old/start", .status = .no_content },
+        // Inline teardown (project_name only) removes consumer (app-id) BEFORE provider (vpn-id).
+        .{ .target = "/v1.55/containers/json?all=true&filters=", .query_prefix = true, .body = inline_list },
+        .{ .target = "/v1.55/networks?filters=", .query_prefix = true, .body = "[]" },
+        .{ .method = .POST, .target = "/v1.55/containers/app-id/stop", .status = .no_content },
+        .{ .method = .DELETE, .target = "/v1.55/containers/app-id", .status = .no_content },
+        .{ .method = .POST, .target = "/v1.55/containers/vpn-id/stop", .status = .no_content },
+        .{ .method = .DELETE, .target = "/v1.55/containers/vpn-id", .status = .no_content },
+    };
+    var mock = try io.concurrent(mockEngine, .{ io, &listener, &actual_replies });
+    defer mock.cancel(io) catch {};
+    var service = try Service.init(std.testing.allocator, io, .{
+        .tcp = .{ .host = "127.0.0.1", .port = listener.socket.address.getPort() },
+    });
+    defer service.deinit();
+    var lease = try service.acquire(null);
+    defer lease.release();
+
+    var loaded = try stack_engine.load(std.testing.allocator, .{
+        .project = "demo",
+        .engine_project = "demo",
+        .revision = 1,
+        .yaml =
+        \\services:
+        \\  app:
+        \\    image: alpine
+        \\    network_mode: service:vpn
+        \\  vpn:
+        \\    image: alpine
+        \\    network_mode: none
+        ,
+        .migration_complete = true,
+    }, null);
+    defer loaded.deinit();
+
+    const executor: compose.Executor = .{ .client = lease.client };
+    var up_report = executor.up(loaded.value, stack_engine.execution_options);
+    defer up_report.deinit();
+    try std.testing.expect(up_report.failure != null);
+    try std.testing.expectEqual(@as(usize, 0), up_report.cleanup_errors.items.len);
+
+    var down_report = executor.down("demo", .{});
+    defer down_report.deinit();
+    try std.testing.expectEqual(@as(?anyerror, null), down_report.failure);
+    try std.testing.expectEqual(@as(usize, 0), down_report.cleanup_errors.items.len);
+
     try mock.await(io);
 }
 

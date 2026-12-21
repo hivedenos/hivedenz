@@ -129,7 +129,12 @@ fn checkResources(service: *Service) !void {
     defer inspect.deinit();
     inspect.param("id", id);
     try serve(routes.containers.getService, service, &inspect, 200);
-    try std.testing.expectEqualStrings(id, (try inspect.getJson()).object.get("Id").?.string);
+    const inspected = try inspect.getJson();
+    try std.testing.expectEqualStrings(id, inspected.object.get("Id").?.string);
+    try std.testing.expectEqualStrings(
+        name,
+        inspected.object.get("HostConfig").?.object.get("NetworkMode").?.string,
+    );
 
     var rename = httpz.testing.init(.{});
     defer rename.deinit();
