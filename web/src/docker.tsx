@@ -1,14 +1,14 @@
-import { Alert, Badge, Button, Code, FileButton, Group, Modal, NativeSelect, Paper, SegmentedControl, Skeleton, Stack, Table, Tabs, Text, Textarea, TextInput, Title } from '@mantine/core';
+import { Alert, Badge, Button, Code, FileButton, Group, Modal, NativeSelect, Paper, PasswordInput, SegmentedControl, Skeleton, Stack, Table, Tabs, Text, Textarea, TextInput, Title } from '@mantine/core';
 import { skipToken, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, Pin, Plus, Search } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
-import type { RefObject } from 'react';
+import type { ReactNode, RefObject } from 'react';
 import { Link, Navigate, Route, Routes, useLocation, useNavigationType, useParams, useSearchParams } from 'react-router-dom';
 import { ApiError, useStorage } from './api';
 import type { DockerAppSource } from './docker-apps';
 import { readLogStream } from './docker-log-stream';
 import DockerDiskUsage from './docker-storage';
-import type { components } from './schema';
+import type { components, operations } from './schema';
 import { ErrorNotice } from './ui';
 
 type Container = components['schemas']['DockerContainer'] & { Id: string };
@@ -20,7 +20,10 @@ type StackPreview = components['schemas']['DockerStackPreview'];
 type StackRevision = { project: string; revision: number };
 type AcceptedDeployment = { id: string; revision: number };
 type InventoryState = { isPending: boolean; error: unknown; refetch: () => void };
-type Draft = { project: string; yaml: string; revision: number };
+type ComposeVariables = components['schemas']['DockerComposeVariables'];
+type ComposeInspection = operations['inspectDockerComposeDefinition']['responses'][200]['content']['application/json'];
+type Draft = { project: string; yaml: string; revision: number; variables: ComposeVariables };
+const noVariables: ComposeVariables = [];
 type EditDraft = (value: Draft | null, expected?: Draft | null) => void;
 const composeProject = 'com.docker.compose.project';
 const composeService = 'com.docker.compose.service';
@@ -474,6 +477,131 @@ function ComposeDraftSources({ disabled, onLoad }: { disabled: boolean; onLoad: 
   </Stack>;
 }
 
+function removeComposeRanges(yaml: string, ranges: ComposeInspection['removals']) {
+  const bytes = new TextEncoder().encode(yaml);
+  let read = 0;
+  let write = 0;
+  for (const { start, end } of ranges) {
+    if (write !== read) bytes.copyWithin(write, read, start);
+    write += start - read;
+    read = end;
+  }
+  bytes.copyWithin(write, read);
+  return new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes.subarray(0, write + bytes.length - read));
+}
+
+function ComposeDraftInspection({ yaml, variables, disabled, onVariablesChange, onYamlChange }: {
+  yaml: string;
+  variables: ComposeVariables;
+  disabled: boolean;
+  onVariablesChange: (variables: ComposeVariables) => void;
+  onYamlChange: (yaml: string) => void;
+}) {
+  const { client, request } = useStorage();
+  const heading = useId();
+  const [attempt, setAttempt] = useState(0);
+  const [removal, setRemoval] = useState<{ before: string; after: string; count: number }>();
+  const [inspection, setInspection] = useState<{
+    yaml: string;
+    variables: ComposeVariables;
+    attempt: number;
+    result?: ComposeInspection;
+    error?: unknown;
+  }>();
+
+  useEffect(() => {
+    if (!yaml.trim()) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        const result = await request(client.POST('/docker/compose-inspection', {
+          body: { yaml, variables }, signal: controller.signal,
+        }));
+        if (!controller.signal.aborted) setInspection({ yaml, variables, attempt, result });
+      } catch (error) {
+        if (!controller.signal.aborted) setInspection(previous => ({
+          yaml, variables, attempt, error, result: previous?.yaml === yaml ? previous.result : undefined,
+        }));
+      }
+    }, 350);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [attempt, client, request, variables, yaml]);
+
+  const result = inspection?.yaml === yaml ? inspection.result : undefined;
+  const current = inspection?.yaml === yaml && inspection.variables === variables && inspection.attempt === attempt;
+  const names = new Map(result?.variables.map(variable => [variable.name, variable]));
+  const values = new Map(variables.map(variable => [variable.name, variable.value]));
+  const unused = variables.filter(({ name }) => !names.has(name));
+  const undo = removal?.after === yaml ? removal : undefined;
+  if (!yaml.trim() && !variables.length && !undo) return null;
+  const issues = current ? result?.issues : undefined;
+  const removals = current ? result?.removals : undefined;
+  const hasVariables = names.size > 0 || unused.length > 0;
+
+  function setValue(name: string, value: string) {
+    onVariablesChange(values.has(name)
+      ? variables.map(variable => variable.name === name ? { name, value } : variable)
+      : [...variables, { name, value }]);
+  }
+  function field(name: string, description: string, missing: boolean) {
+    const value = values.get(name);
+    return <Group key={name} align="flex-end" wrap="nowrap">
+      <PasswordInput
+        label={<Code>{name}</Code>}
+        description={value === '' ? `${description} Set to an empty value.` : description}
+        error={missing ? 'Enter a value for this variable.' : undefined}
+        value={value ?? ''}
+        autoComplete="off"
+        spellCheck={false}
+        disabled={disabled}
+        style={{ minWidth: 0, flex: 1 }}
+        onChange={event => setValue(name, event.currentTarget.value)}
+      />
+      {value !== undefined && <Button type="button" variant="subtle" disabled={disabled}
+        aria-label={`Unset ${name}`} onClick={() => onVariablesChange(variables.filter(variable => variable.name !== name))}>
+        Unset
+      </Button>}
+    </Group>;
+  }
+
+  return <>
+    {!current && !hasVariables && yaml.trim() &&
+      <Text size="sm" role="status">Checking Compose YAML…</Text>}
+    {current && inspection.error ? <Group align="center">
+      <ErrorNotice error={inspection.error} />
+      <Button type="button" size="compact-sm" variant="default" onClick={() => setAttempt(value => value + 1)}>Check again</Button>
+    </Group> : null}
+    {hasVariables && <Paper component="section" aria-labelledby={heading} withBorder p="md">
+      <Stack gap="sm">
+        <Title id={heading} order={3} size="h4">Compose variables</Title>
+        <Text size="sm" c="dimmed">
+          Values are saved with this stack revision. Unset a value to use its Compose fallback, if it has one.
+        </Text>
+        {[...names.values()].map(({ name, required, missing }) =>
+          field(name, required ? 'Required for this configuration.' : 'Optional override.', current && missing))}
+        {unused.map(({ name }) => field(name, current ? 'Not used by the current configuration.' : 'Saved value.', false))}
+      </Stack>
+    </Paper>}
+    {!!issues?.length && <ComposeFindings title="Compose definition findings" issues={issues}
+      action={!!removals?.length && <Stack gap="xs">
+        <Text size="sm">Removal changes only this draft. Review the YAML before saving.</Text>
+        <Group><Button type="button" size="compact-sm" variant="default" disabled={disabled} onClick={() => {
+          const after = removeComposeRanges(yaml, removals);
+          setRemoval({ before: yaml, after, count: removals.length });
+          onYamlChange(after);
+        }}>Remove all unsupported fields</Button></Group>
+      </Stack>}
+    />}
+    {undo && <Group gap="xs">
+      <Text size="sm" role="status">{undo.count === 1 ? 'Removed 1 unsupported field' : `Removed ${undo.count} unsupported fields`} from the draft.</Text>
+      <Button type="button" size="compact-sm" variant="subtle" disabled={disabled} onClick={() => {
+        setRemoval(undefined);
+        onYamlChange(undo.before);
+      }}>Undo removal</Button>
+    </Group>}
+  </>;
+}
+
 function StackEditor({ saved, summary, draft, containers = [], onChange, disabled, canDeploy, refreshing }: { saved?: StackDetail; summary?: StackSummary; draft?: Draft; containers?: Container[]; onChange: EditDraft; disabled: boolean; canDeploy?: boolean; refreshing?: boolean }) {
   const { client, request } = useStorage();
   const cache = useQueryClient();
@@ -484,7 +612,10 @@ function StackEditor({ saved, summary, draft, containers = [], onChange, disable
   });
   const [reviewOpen, setReviewOpen] = useState(false);
   const [discard, setDiscard] = useState(false);
-  const baseline = saved ? { project: saved.project, yaml: saved.yaml, revision: saved.revision } : { project: '', yaml: '', revision: 0 };
+  const yamlInput = useRef<HTMLTextAreaElement>(null);
+  const baseline = saved
+    ? { project: saved.project, yaml: saved.yaml, revision: saved.revision, variables: saved.variables ?? noVariables }
+    : { project: '', yaml: '', revision: 0, variables: noVariables };
   const form = draft ?? baseline;
   const latest = summary && (!saved || summary.revision >= saved.revision) ? summary : saved;
   const deploying = latest?.deployment_state === 'deploying';
@@ -492,7 +623,13 @@ function StackEditor({ saved, summary, draft, containers = [], onChange, disable
   const validProject = projectPattern.test(form.project);
   function edit(changes: Partial<Draft>, expected?: Draft | null) {
     const next = { ...form, ...changes };
-    onChange(next.project !== baseline.project || next.yaml !== baseline.yaml ? next : null, expected);
+    let changed = next.project !== baseline.project || next.yaml !== baseline.yaml ||
+      next.variables.length !== baseline.variables.length;
+    if (!changed && next.variables !== baseline.variables) {
+      const original = new Map(baseline.variables.map(({ name, value }) => [name, value]));
+      changed = next.variables.some(({ name, value }) => original.get(name) !== value);
+    }
+    onChange(changed ? next : null, expected);
   }
   const composeImport = useMutation({
     gcTime: 0,
@@ -502,7 +639,10 @@ function StackEditor({ saved, summary, draft, containers = [], onChange, disable
       : readLocalCompose(source),
   });
   const save = useMutation({
-    mutationFn: (value: Draft) => request(client.PUT('/docker/stacks/{project}', { params: { path: { project: value.project } }, body: { revision: value.revision, yaml: value.yaml } })),
+    mutationFn: (value: Draft) => request(client.PUT('/docker/stacks/{project}', {
+      params: { path: { project: value.project } },
+      body: { revision: value.revision, yaml: value.yaml, variables: value.variables },
+    })),
     onSuccess: (detail, submitted) => {
       cache.setQueryData(detailKey(detail.project), detail);
       onChange(null, submitted);
@@ -518,10 +658,10 @@ function StackEditor({ saved, summary, draft, containers = [], onChange, disable
     const project = typeof source === 'string' ? source : form.project;
     const replacesName = !!form.project && form.project !== project;
     if ((form.yaml || replacesName) && !window.confirm(replacesName
-      ? 'Replace the current stack name and any unsaved Compose YAML?'
-      : 'Replace the unsaved Compose YAML?')) return;
+      ? 'Replace the current stack name and unsaved Compose edits, including variable values?'
+      : 'Replace the unsaved Compose YAML and variable values?')) return;
     composeImport.mutate(source, { onSuccess: yaml => {
-      edit({ project, yaml }, draft ?? null);
+      edit({ project, yaml, variables: noVariables }, draft ?? null);
       composeImport.reset();
     } });
   }
@@ -591,7 +731,14 @@ function StackEditor({ saved, summary, draft, containers = [], onChange, disable
               : <Alert color="red" role="alert" title="Local file could not be loaded">{composeImport.error.message}</Alert>)}
             <TextInput required label="Stack name" description="Use up to 64 lowercase letters, digits, hyphens, and underscores. Start with a letter or digit." value={form.project} maxLength={64} onChange={event => edit({ project: event.currentTarget.value })} disabled={save.isPending || composeImport.isPending} error={form.project && !validProject ? 'Enter a valid stack name.' : undefined} />
           </>}
-          <Textarea required label="Compose YAML" description="Saving this file does not change running containers." placeholder="services:" className="compose-yaml" value={form.yaml} onChange={event => edit({ yaml: event.currentTarget.value })} rows={11} spellCheck={false} autoCapitalize="off" autoComplete="off" wrap="off" readOnly={save.isPending || composeImport.isPending} />
+          <Textarea ref={yamlInput} required label="Compose YAML" description="Saving this file does not change running containers." placeholder="services:" className="compose-yaml" value={form.yaml} onChange={event => edit({ yaml: event.currentTarget.value })} rows={11} spellCheck={false} autoCapitalize="off" autoComplete="off" wrap="off" readOnly={save.isPending || composeImport.isPending} />
+          <ComposeDraftInspection key={baseline.revision} yaml={form.yaml} variables={form.variables}
+            disabled={save.isPending || composeImport.isPending || disabled || deploying}
+            onVariablesChange={variables => edit({ variables })}
+            onYamlChange={yaml => {
+              edit({ yaml });
+              yamlInput.current?.focus({ preventScroll: true });
+            }} />
           <ErrorNotice error={save.error} />
           {conflict && <Alert color="orange" title="A newer revision was saved">Your changes have been kept. Copy any edits you want to keep, then discard your local changes to load the latest version.</Alert>}
           <Group>
@@ -624,7 +771,7 @@ function StackEditor({ saved, summary, draft, containers = [], onChange, disable
     {latest && acceptedDeployment && <StackDeploymentJob key={acceptedDeployment.id}
       id={acceptedDeployment.id} revision={acceptedDeployment.revision} engineProject={latest.engine_project} containers={containers} />}
     <Modal opened={discard} onClose={() => setDiscard(false)} title="Discard unsaved Compose edits?">
-      <Stack><Text size="sm">The saved Compose file and running containers will not change.</Text>
+      <Stack><Text size="sm">The saved Compose definition and running containers will not change.</Text>
         <Group justify="end"><Button data-autofocus variant="default" onClick={() => setDiscard(false)}>Keep editing</Button><Button color="red" onClick={() => { onChange(null); save.reset(); composeImport.reset(); setDiscard(false); }}>Discard edits</Button></Group>
       </Stack>
     </Modal>
@@ -759,6 +906,20 @@ const reviewFindingLabels: Record<string, string> = {
   external_volume_missing: 'External volume not found',
 };
 
+function ComposeFindings({ title, issues, action }: { title: string; issues: components['schemas']['DockerComposeIssue'][]; action?: ReactNode }) {
+  return <Alert color="orange" title={title}>
+    <Stack gap="sm">
+      <Stack component="ul" gap="xs" my={0} ps="md" style={{ overflowWrap: 'anywhere' }}>
+        {issues.map(({ code, path, message }, index) => <li key={`${code}:${path ?? ''}:${index}`}>
+          {path ? <><Code>{path}</Code>{' '}</> : null}
+          {Object.hasOwn(reviewFindingLabels, code) ? `${reviewFindingLabels[code]}: ` : null}{message}
+        </li>)}
+      </Stack>
+      {action}
+    </Stack>
+  </Alert>;
+}
+
 const reviewActions = [
   { action: 'create', label: 'Create', color: 'teal', description: 'Create and start a new container.' },
   { action: 'replace', label: 'Replace', color: 'orange', description: 'Replace the current container. This may interrupt the service.' },
@@ -808,14 +969,7 @@ function StackReview({ preview }: { preview: StackPreview }) {
     </Stack> : canDeploy && <Alert color="orange" title="Deployment impact unavailable">
       The server did not provide an impact preview. Refresh and review again before deploying.
     </Alert>}
-    {issues.length > 0 ? <Alert color="orange" title={canDeploy ? 'Review findings' : 'Resolve these findings before deploying'}>
-      <Stack component="ul" gap="xs" my={0} ps="md" style={{ overflowWrap: 'anywhere' }}>
-        {issues.map(({ code, path, message }, index) => <li key={`${code}:${path ?? ''}:${index}`}>
-          {path ? <><Code>{path}</Code>{' '}</> : null}
-          {Object.hasOwn(reviewFindingLabels, code) ? `${reviewFindingLabels[code]}: ` : null}{message}
-        </li>)}
-      </Stack>
-    </Alert> : null}
+    {issues.length > 0 && <ComposeFindings title={canDeploy ? 'Review findings' : 'Resolve these findings before deploying'} issues={issues} />}
     {resourceGroups.some(({ names }) => names.length > 0) ? <Alert color="orange" title="Legacy Docker resources">
       <Stack gap="xs" style={{ overflowWrap: 'anywhere' }}>
         {resourceGroups.map(({ label, names }) => names.length > 0 ? <div key={label}>

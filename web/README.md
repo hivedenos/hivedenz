@@ -109,6 +109,8 @@ In **Docker Manager → Stacks → New stack**, name the stack and paste its YAM
 
 Loading an import fills the editor without saving or changing Docker. **Save draft** creates the managed copy and leaves the original file untouched. Edit the managed copy in Hivedenz; changes to the original file do not sync. Review the saved draft before deploying it.
 
+The editor checks Compose YAML as you edit or import it. **Compose variables** lists the names used by the current configuration, flags missing values, and offers overrides for variables with defaults. Use **Unset** to remove a binding and return to the Compose fallback, if there is one. **Save draft** saves the YAML and its bindings together without changing the source YAML. Bindings are stored like Compose YAML, not in a separate secret store; restrict access to the stack records and their backups.
+
 Hivedenz keeps saved revisions and deployment state together in a private record inside each stack’s folder. Existing root-level stack records move into their named folders when Hivedenz opens the store. Back up the Compose root before upgrading; an older release will not find the relocated records at their new paths.
 
 ### Supported stack YAML
@@ -117,7 +119,7 @@ Managed stacks accept a Dockerz subset of Compose: `services`, `networks`, and `
 
 Run `bash tests/docker-live.sh` on a host where a user-namespaced Docker daemon can start OCI workloads. If it cannot, run `HIVEDENZ_DISPOSABLE_DOCKER_VM=yes bash tests/docker-live.sh` as root **inside a disposable VM**. Or run `zig build test-docker -Ddocker-test-socket=/path/to/socket` against a separately provisioned disposable Engine. The direct socket test requires Docker Compose and both locally imported fixture images from the script: `hivedenz-teardown-fixture:local` and `hivedenz-anonymous-fixture:local`. Never point either path at an Engine with real workloads.
 
-Full Compose files may require changes. Build images separately; `build`, `env_file`, `pull_policy`, and `healthcheck` are not supported. There is no implicit `.env` lookup or interpolation from the Hivedenz environment. Use explicit values, interpolation defaults, or `$$` for a literal dollar sign where interpolation applies. The review reports unsupported definitions before deployment.
+Full Compose files may require changes. Build images separately; `build`, `env_file`, `pull_policy`, and `healthcheck` are not supported. There is no implicit `.env` lookup or interpolation from the Hivedenz environment. Use stack bindings, literal YAML values, interpolation defaults, or `$$` for a literal dollar sign where interpolation applies. The editor and deployment review list all unsupported fields, including when variables still need values. In the editor, **Remove all unsupported fields** edits the draft without saving or deploying it. Use **Undo removal** to restore the YAML before making further YAML edits.
 
 ### Rolling back to the Compose CLI release
 

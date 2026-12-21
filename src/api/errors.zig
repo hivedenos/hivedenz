@@ -367,6 +367,8 @@ pub fn from(res: *httpz.Response, err: anyerror) void {
         error.DockerStackLimit => send(res, 409, "docker_stack_limit", "The saved Compose stack or revision limit has been reached."),
         error.DockerStackFileTooLarge => send(res, 413, "docker_stack_file_too_large", "A Compose file can be at most 192 KiB."),
         error.DockerStackInvalid => send(res, 422, "docker_stack_invalid", "Enter a valid stack name and a non-empty Compose file."),
+        error.DockerStackVariablesInvalid => send(res, 422, "docker_stack_variables_invalid", "Use unique Compose variable names and valid text values."),
+        error.DockerStackVariablesTooLarge => send(res, 413, "docker_stack_variables_too_large", "Saved Compose variable names and values can use at most 32 KiB of JSON."),
         error.DockerStackDefinitionInvalid => send(res, 422, "docker_stack_definition_invalid", "The saved definition is invalid or unsupported by Dockerz. Review it before deploying."),
         error.DockerStackProjectReserved => send(res, 409, "docker_stack_project_reserved", "This Docker project namespace is reserved for saved stacks."),
         error.DockerDisabled => send(

@@ -116,6 +116,7 @@ pub fn register(
 
     const docker_base = "/api/v1/docker";
     const docker_stacks = @import("routes/docker/stacks.zig");
+    try router.tryPost(docker_base ++ "/compose-inspection", docker_stacks.inspectDefinition, .{});
     const stacks_path = docker_base ++ "/stacks";
     try router.tryGet(stacks_path, docker_stacks.list, .{});
     try router.tryGet(stacks_path ++ "/:project", docker_stacks.get, .{});

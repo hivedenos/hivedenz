@@ -13,13 +13,336 @@ pub const execution_options: compose.ExecutionOptions = .{
 };
 
 pub fn load(a: Allocator, deployment: Deployment, diagnostic: ?*compose.InterpolationDiagnostic) !compose.LoadedProject {
+    return loadDeployment(a, deployment, diagnostic, null);
+}
+
+fn loadDeployment(
+    a: Allocator,
+    deployment: Deployment,
+    diagnostic: ?*compose.InterpolationDiagnostic,
+    reporter: ?compose.FieldReporter,
+) !compose.LoadedProject {
     return compose.load(a, deployment.yaml, .{
         .name = deployment.engine_project,
-        .interpolation = .{ .diagnostic = diagnostic },
+        .interpolation = .{ .diagnostic = diagnostic, .variables = deployment.variables },
+        .field_reporter = reporter,
     });
 }
 
 pub const Issue = struct { code: []const u8, message: []const u8, path: ?[]const u8 = null };
+
+const VariableFinding = struct { name: []const u8, required: bool, missing: bool };
+const Inspection = struct {
+    variables: []const VariableFinding,
+    issues: []const Issue,
+    removals: []const compose.FieldRemoval,
+};
+
+const DefinitionFindings = struct {
+    arena: Allocator,
+    issues: *std.ArrayList(Issue),
+    removals: ?*std.ArrayList(compose.FieldRemoval) = null,
+
+    fn reporter(self: *DefinitionFindings) compose.FieldReporter {
+        return .{
+            .context = self,
+            .unsupported = unsupported,
+            .include_removals = self.removals != null,
+        };
+    }
+
+    fn unsupported(context: *anyopaque, path: []const u8, removal: ?compose.FieldRemoval) !void {
+        const self: *DefinitionFindings = @ptrCast(@alignCast(context));
+        if (removal) |span| try self.removals.?.append(self.arena, span);
+        // A very long service name must not inflate every finding below it.
+        const limit = 1024;
+        const display = if (path.len <= limit)
+            try self.arena.dupe(u8, path)
+        else trimmed: {
+            var suffix = path.len - limit;
+            while (path[suffix] & 0xC0 == 0x80) : (suffix += 1) {}
+            break :trimmed try self.arena.print("…{s}", .{path[suffix..]});
+        };
+        try issue(self.arena, self.issues, "unsupported_compose_field", display, "Not supported by Hivedenz.");
+    }
+
+    fn appendError(
+        self: *DefinitionFindings,
+        err: anyerror,
+        diagnostic: *const compose.InterpolationDiagnostic,
+    ) !void {
+        if (err == error.OutOfMemory) return err;
+        if (err == error.UnsupportedComposeField and self.issues.items.len != 0) return;
+        try self.issues.append(self.arena, try definitionIssue(self.arena, err, diagnostic));
+    }
+};
+
+const VariableScan = struct {
+    arena: Allocator,
+    items: std.StringArrayHashMapUnmanaged(VariableFinding) = .empty,
+
+    fn visit(context: *anyopaque, name: []const u8, required: bool, missing: bool) !void {
+        const self: *VariableScan = @ptrCast(@alignCast(context));
+        const entry = try self.items.getOrPut(self.arena, name);
+        if (!entry.found_existing) {
+            const stable_name = try self.arena.dupe(u8, name);
+            entry.key_ptr.* = stable_name;
+            entry.value_ptr.* = .{ .name = stable_name, .required = required, .missing = missing };
+        } else {
+            entry.value_ptr.required = entry.value_ptr.required or required;
+            entry.value_ptr.missing = entry.value_ptr.missing or missing;
+        }
+    }
+};
+
+/// Inspect the editor draft without contacting Docker or persisting values.
+pub fn inspectDefinition(
+    arena: Allocator,
+    yaml: []const u8,
+    variables: []const compose.Variable,
+) !Inspection {
+    var scan: VariableScan = .{ .arena = arena };
+    var issues: std.ArrayList(Issue) = .empty;
+    var removals: std.ArrayList(compose.FieldRemoval) = .empty;
+    var findings: DefinitionFindings = .{ .arena = arena, .issues = &issues, .removals = &removals };
+    var observer: compose.InterpolationObserver = .{
+        .context = &scan,
+        .visit = VariableScan.visit,
+    };
+    var diagnostic: compose.InterpolationDiagnostic = .{};
+    var loaded = compose.load(arena, yaml, .{
+        .name = "hivedenz-inspection",
+        .field_reporter = findings.reporter(),
+        .interpolation = .{
+            .variables = variables,
+            .diagnostic = &diagnostic,
+            .observer = &observer,
+        },
+    }) catch |err| {
+        if (err != error.MissingVariable or !observer.missing) {
+            try findings.appendError(err, &diagnostic);
+        }
+        return .{ .variables = scan.items.values(), .issues = issues.items, .removals = removals.items };
+    };
+    loaded.deinit();
+    return .{ .variables = scan.items.values(), .issues = issues.items, .removals = removals.items };
+}
+
+fn definitionIssue(arena: Allocator, err: anyerror, diagnostic: *const compose.InterpolationDiagnostic) !Issue {
+    const detail = diagnostic.text();
+    const path = diagnostic.fieldPath();
+    return .{
+        .code = "definition_invalid",
+        .path = if (path.len == 0) "yaml" else try arena.dupe(u8, path),
+        .message = if (detail.len == 0) @errorName(err) else try arena.dupe(u8, detail),
+    };
+}
+
+test "Compose variable inspection follows active branches and agrees with deployment" {
+    const testing = std.testing;
+    var request = std.heap.ArenaAllocator.init(testing.allocator);
+    defer request.deinit();
+    const arena = request.allocator();
+    const yaml =
+        \\# ${COMMENT}
+        \\services:
+        \\  web:
+        \\    image: "nginx:${TAG:-${FALLBACK:?set a tag}}"
+        \\    x-unused: $EXTENSION
+        \\    environment:
+        \\      $KEY: "${TZ}"
+        \\      AGAIN: "prefix:$TZ"
+        \\      SECOND: "${ANOTHER}${THIRD}"
+        \\      LITERAL: "$$ESCAPED"
+        \\      CONDITIONAL: "${ENABLE:+$NESTED}"
+    ;
+    const empty = try inspectDefinition(arena, yaml, &.{});
+    try testing.expectEqualDeep(@as([]const VariableFinding, &.{
+        .{ .name = "TAG", .required = false, .missing = false },
+        .{ .name = "FALLBACK", .required = true, .missing = true },
+        .{ .name = "TZ", .required = true, .missing = true },
+        .{ .name = "ANOTHER", .required = true, .missing = true },
+        .{ .name = "THIRD", .required = true, .missing = true },
+        .{ .name = "ENABLE", .required = false, .missing = false },
+    }), empty.variables);
+    try testing.expectEqual(0, empty.issues.len);
+
+    const bindings: []const compose.Variable = &.{
+        .{ .name = "TAG", .value = "stable" },
+        .{ .name = "TZ", .value = "Etc/UTC" },
+        .{ .name = "ANOTHER", .value = "" },
+        .{ .name = "THIRD", .value = "$LITERAL" },
+        .{ .name = "ENABLE", .value = "1" },
+        .{ .name = "NESTED", .value = "a: #b" },
+    };
+    const filled = try inspectDefinition(arena, yaml, bindings);
+    try testing.expectEqual(0, filled.issues.len);
+    for (filled.variables) |finding| {
+        try testing.expect(!finding.missing);
+        try testing.expect(!std.mem.eql(u8, finding.name, "FALLBACK"));
+    }
+
+    var deployed = try load(testing.allocator, .{
+        .project = "test",
+        .engine_project = "hivedenz-test",
+        .revision = 1,
+        .yaml = yaml,
+        .migration_complete = false,
+        .variables = bindings,
+    }, null);
+    defer deployed.deinit();
+    const web = deployed.value.services[0];
+    try testing.expectEqualStrings("nginx:stable", web.image);
+    try testing.expectEqualStrings("$LITERAL", web.environment[2].value.?);
+    try testing.expectEqualStrings("$ESCAPED", web.environment[3].value.?);
+    try testing.expectEqualStrings("a: #b", web.environment[4].value.?);
+}
+
+test "Compose inspection reports unsupported fields across scopes even with missing variables" {
+    const testing = std.testing;
+    var request = std.heap.ArenaAllocator.init(testing.allocator);
+    defer request.deinit();
+    const arena = request.allocator();
+    const yaml =
+        \\secrets:
+        \\  ignored:
+        \\    file: /ignored
+        \\services:
+        \\  a:
+        \\    container_name: a
+        \\    healthcheck:
+        \\      test: [CMD, true]
+        \\    environment:
+        \\      networks: "${TZ}"
+        \\      build: literal
+        \\    x-extra:
+        \\      ignored: "${NOT_A_VARIABLE}"
+        \\    networks:
+        \\      default:
+        \\        priority: 10
+        \\        aliases: [test]
+        \\    depends_on:
+        \\      b:
+        \\        condition: service_started
+        \\        custom: yes
+        \\    ports:
+        \\      - "80"
+        \\      - target: 80
+        \\        mode: host
+        \\    volumes:
+        \\      - type: bind
+        \\        source: /a
+        \\        target: /b
+        \\        bind:
+        \\          propagation: shared
+        \\  b:
+        \\    build: .
+        \\networks:
+        \\  default:
+        \\    internal: true
+        \\    ipam:
+        \\      driver: default
+        \\volumes:
+        \\  x-data:
+        \\    driver: local
+        \\    driver_opts:
+        \\      type: none
+    ;
+    const expected_paths: []const []const u8 = &.{
+        "secrets",
+        "services.a.container_name",
+        "services.a.healthcheck",
+        "services.a.networks.default.priority",
+        "services.a.depends_on.b.custom",
+        "services.a.ports[1].mode",
+        "services.a.volumes[0].bind",
+        "services.b.build",
+        "networks.default.ipam",
+        "volumes.x-data.driver_opts",
+    };
+    const inspected = try inspectDefinition(arena, yaml, &.{});
+    try testing.expectEqualDeep(@as([]const VariableFinding, &.{
+        .{ .name = "TZ", .required = true, .missing = true },
+    }), inspected.variables);
+    try testing.expectEqual(expected_paths.len, inspected.issues.len);
+    for (inspected.issues, expected_paths) |finding, path| {
+        try testing.expectEqualStrings("unsupported_compose_field", finding.code);
+        try testing.expectEqualStrings(path, finding.path.?);
+    }
+
+    var issues: std.ArrayList(Issue) = .empty;
+    var findings: DefinitionFindings = .{ .arena = arena, .issues = &issues };
+    var diagnostic: compose.InterpolationDiagnostic = .{};
+    try testing.expectError(error.MissingVariable, loadDeployment(testing.allocator, .{
+        .project = "test",
+        .engine_project = "hivedenz-test",
+        .revision = 1,
+        .yaml = yaml,
+        .migration_complete = false,
+    }, &diagnostic, findings.reporter()));
+    try findings.appendError(error.MissingVariable, &diagnostic);
+    try testing.expectEqual(expected_paths.len + 1, issues.items.len);
+    try testing.expectEqualStrings("services.a.environment.networks", issues.items[expected_paths.len].path.?);
+}
+
+test "Compose removal ranges preserve supported YAML and shared list prefixes" {
+    const testing = std.testing;
+    var request = std.heap.ArenaAllocator.init(testing.allocator);
+    defer request.deinit();
+    const arena = request.allocator();
+    const source =
+        "---\r\n" ++
+        "# Café — supported content\r\n" ++
+        "services:\r\n" ++
+        "  web:\r\n" ++
+        "    container_name: demo # removed with the field\r\n" ++
+        "    build:\r\n" ++
+        "      context: .\r\n" ++
+        "      # Nested comment\r\n" ++
+        "      dockerfile: Dockerfile\r\n" ++
+        "    # Keep this image comment\r\n" ++
+        "    image: 'nginx:stable'\r\n" ++
+        "    ports:\r\n" ++
+        "      - mode: ingress\r\n" ++
+        "        target: 80\r\n" ++
+        "        published: 8080\r\n" ++
+        "    environment:\r\n" ++
+        "      build: '${VALUE}'\r\n" ++
+        "    x-note: keep\r\n" ++
+        "    healthcheck:";
+    const expected =
+        "---\r\n" ++
+        "# Café — supported content\r\n" ++
+        "services:\r\n" ++
+        "  web:\r\n" ++
+        "    # Keep this image comment\r\n" ++
+        "    image: 'nginx:stable'\r\n" ++
+        "    ports:\r\n" ++
+        "      - \r\n" ++
+        "        target: 80\r\n" ++
+        "        published: 8080\r\n" ++
+        "    environment:\r\n" ++
+        "      build: '${VALUE}'\r\n" ++
+        "    x-note: keep\r\n";
+
+    const inspected = try inspectDefinition(arena, source, &.{});
+    try testing.expectEqual(4, inspected.removals.len);
+    var cleaned: std.ArrayList(u8) = .empty;
+    var cursor: usize = 0;
+    for (inspected.removals) |span| {
+        try testing.expect(cursor <= span.start and span.start < span.end and span.end <= source.len);
+        try cleaned.appendSlice(arena, source[cursor..span.start]);
+        cursor = span.end;
+    }
+    try cleaned.appendSlice(arena, source[cursor..]);
+    try testing.expectEqualStrings(expected, cleaned.items);
+
+    const reparsed = try inspectDefinition(arena, cleaned.items, &.{.{ .name = "VALUE", .value = "test" }});
+    try testing.expectEqual(0, reparsed.issues.len);
+    try testing.expectEqual(0, reparsed.removals.len);
+    try testing.expectEqualStrings("VALUE", reparsed.variables[0].name);
+}
+
 pub const Legacy = struct {
     containers: []const []const u8 = &.{},
     networks: []const []const u8 = &.{},
@@ -226,12 +549,9 @@ pub fn review(a: Allocator, client: *Client, deployment: Deployment) !Preview {
     var result: Preview = .{ .revision = deployment.revision };
     var issues: std.ArrayList(Issue) = .empty;
     var diagnostic: compose.InterpolationDiagnostic = .{};
-    var loaded: ?compose.LoadedProject = load(a, deployment, &diagnostic) catch |err| blk: {
-        if (err == error.OutOfMemory) return err;
-        const detail = diagnostic.text();
-        const path = diagnostic.fieldPath();
-        const message = if (detail.len == 0) @errorName(err) else try a.dupe(u8, detail);
-        try issue(a, &issues, "definition_invalid", if (path.len == 0) "yaml" else try a.dupe(u8, path), message);
+    var findings: DefinitionFindings = .{ .arena = a, .issues = &issues };
+    var loaded: ?compose.LoadedProject = loadDeployment(a, deployment, &diagnostic, findings.reporter()) catch |err| blk: {
+        try findings.appendError(err, &diagnostic);
         result.can_deploy = false;
         break :blk null;
     };

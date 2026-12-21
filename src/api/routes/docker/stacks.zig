@@ -7,6 +7,8 @@ const Service = @import("../../../features/docker/service.zig").Service;
 const jobs = @import("../../../features/docker/jobs.zig");
 const job_routes = @import("jobs.zig");
 const http = @import("http.zig");
+const Variable = @import("dockerz").compose.Variable;
+const DefinitionBody = struct { yaml: []const u8, variables: []const Variable = &.{} };
 
 pub fn list(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const store = app.docker.stacks orelse return error.DockerStackStoreDisabled;
@@ -17,15 +19,26 @@ pub fn get(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const store = app.docker.stacks orelse return error.DockerStackStoreDisabled;
     const project = try http.pathParam(req, "project");
     const detail = try store.get(req.arena, project);
-    try http.writeJson(res, 200, StackJson{ .summary = detail.summary, .yaml = detail.yaml });
+    try http.writeJson(res, 200, StackJson{ .summary = detail.summary, .yaml = detail.yaml, .variables = detail.variables });
 }
 
 pub fn save(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const store = app.docker.stacks orelse return error.DockerStackStoreDisabled;
     const project = try http.pathParam(req, "project");
-    const body = try http.requiredBody(req, struct { yaml: []const u8, revision: u32 });
-    const detail = try store.save(req.arena, project, body.revision, body.yaml);
-    try http.writeJson(res, 200, StackJson{ .summary = detail.summary, .yaml = detail.yaml });
+    const body = try http.requiredBody(req, struct {
+        yaml: []const u8,
+        revision: u32,
+        variables: []const Variable = &.{},
+    });
+    const detail = try store.save(req.arena, project, body.revision, body.yaml, body.variables);
+    try http.writeJson(res, 200, StackJson{ .summary = detail.summary, .yaml = detail.yaml, .variables = detail.variables });
+}
+
+pub fn inspectDefinition(_: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    const body = try http.requiredBody(req, DefinitionBody);
+    try stacks.validateYaml(body.yaml);
+    try stacks.validateVariables(req.arena, body.variables);
+    try http.writeJson(res, 200, try stack_engine.inspectDefinition(req.arena, body.yaml, body.variables));
 }
 
 pub fn listSources(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
@@ -110,6 +123,7 @@ fn submit(service: *Service, req: *httpz.Request, res: *httpz.Response, action: 
 const StackJson = struct {
     summary: stacks.Summary,
     yaml: ?[]const u8 = null,
+    variables: []const Variable = &.{},
 
     pub fn jsonStringify(self: StackJson, json: *std.json.Stringify) !void {
         try json.beginObject();
@@ -121,6 +135,8 @@ const StackJson = struct {
         if (self.yaml) |yaml| {
             try json.objectField("yaml");
             try json.write(yaml);
+            try json.objectField("variables");
+            try json.write(self.variables);
         }
         try json.endObject();
     }
@@ -222,7 +238,7 @@ test "live Dockerz cutover refuses legacy ownership and preserves volume bytes t
         \\  state:
         \\
     ;
-    const saved = try store.save(a, "smoke", 0, yaml);
+    const saved = try store.save(a, "smoke", 0, yaml, &.{});
     const path = try a.print("{s}/fixture.yaml", .{root});
     try tmp.dir.writeFile(io, .{ .sub_path = "fixture.yaml", .data = yaml });
     const host = try a.print("unix://{s}", .{socket});
@@ -247,7 +263,7 @@ test "live Dockerz cutover refuses legacy ownership and preserves volume bytes t
             "    depends_on: [smoke]\nvolumes:\n  state:\n    external: true\n    name: {s}\n",
         .{volume_name},
     );
-    _ = try store.save(a, "smoke", 1, converted);
+    _ = try store.save(a, "smoke", 1, converted, &.{});
     var lease = try service.acquire(null);
     defer lease.release();
     const label = try a.print("com.docker.compose.project={s}", .{saved.summary.engine_project});
@@ -330,7 +346,7 @@ test "live Dockerz cutover refuses legacy ownership and preserves volume bytes t
             "volumes:\n  state:\n    external: true\n    name: {s}\n",
         .{volume_name},
     );
-    _ = try store.save(a, "smoke", 2, modified);
+    _ = try store.save(a, "smoke", 2, modified, &.{});
     const orphan = try lease.client.containers().get(old_name);
     defer orphan.deinit();
     try std.testing.expect(orphan.value.State.?.Running == true);
@@ -352,7 +368,7 @@ test "live Dockerz cutover refuses legacy ownership and preserves volume bytes t
     try std.testing.expectEqualStrings(sentinel, try liveVolumeData(a, host, volume_name, .read));
 
     const draft = "services: [invalid draft";
-    _ = try store.save(a, "smoke", 3, draft);
+    _ = try store.save(a, "smoke", 3, draft, &.{});
     try std.testing.expectError(error.DockerStackRevisionConflict, liveStackJob(&service, .teardown, 3, null));
     try liveStackJob(&service, .teardown, 4, null);
     try liveStackJob(&service, .teardown, 4, null); // Already absent is a successful retry.
@@ -381,7 +397,7 @@ test "live Dockerz cutover refuses legacy ownership and preserves volume bytes t
         \\    image: hivedenz-anonymous-fixture:local
         \\
     ;
-    _ = try store.save(a, "smoke", 4, anonymous_yaml);
+    _ = try store.save(a, "smoke", 4, anonymous_yaml, &.{});
     try liveStackJob(&service, .deploy, 5, null);
     const anonymous = try lease.client.containers().get(smoke_name);
     defer anonymous.deinit();
@@ -392,7 +408,7 @@ test "live Dockerz cutover refuses legacy ownership and preserves volume bytes t
     defer lease.client.volumes().remove(anonymous_volume, .{}) catch |err| {
         std.log.warn("Could not remove disposable volume {s}: {s}", .{ anonymous_volume, @errorName(err) });
     };
-    _ = try store.save(a, "smoke", 5, anonymous_yaml ++ "    environment:\n      UPDATED: yes\n");
+    _ = try store.save(a, "smoke", 5, anonymous_yaml ++ "    environment:\n      UPDATED: yes\n", &.{});
     {
         const deployment = try store.preview(a, "smoke", 6);
         const review = try stack_engine.review(a, lease.client, deployment);
@@ -420,7 +436,7 @@ test "managed deploy rejects unsupported YAML without claiming or contacting Doc
     });
     defer service.deinit();
     const store = service.stacks.?;
-    _ = try store.save(wt.req.arena, "smoke", 0, "services:\n  server:\n    build: .\n");
+    _ = try store.save(wt.req.arena, "smoke", 0, "services:\n  server:\n    build: .\n", &.{});
     wt.param("project", "smoke");
     wt.header("content-type", "application/json");
     wt.json(.{ .revision = 1 });

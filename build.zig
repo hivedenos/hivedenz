@@ -182,12 +182,21 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
     const client = "engine/client.zig";
     const loader = "compose/loading/root.zig";
     const yaml = "compose/loading/yaml.zig";
+    const interpolation = "compose/loading/interpolation.zig";
+    const networks = "compose/loading/networks.zig";
+    const ports = "compose/loading/ports.zig";
+    const services = "compose/loading/services.zig";
+    const compose_volumes = "compose/loading/volumes.zig";
     const system = "engine/system/root.zig";
     const volumes = "engine/volumes/root.zig";
     const overlay = b.addWriteFiles();
     _ = overlay.addCopyDirectory(dep.path("src"), "src", .{
-        .exclude_extensions = &.{ options, images, report, up, compose_root, client, loader, yaml, system, volumes },
+        .exclude_extensions = &.{
+            options,  images, report,   up,              compose_root, client,  loader, yaml, interpolation,
+            networks, ports,  services, compose_volumes, system,       volumes,
+        },
     });
+    _ = overlay.addCopyFile(b.path("src/features/docker/compose_fields.zig"), "src/compose/loading/fields.zig");
     patchDockerz(b, dep, overlay, volumes, &.{
         .{
             \\pub const PruneOptions = struct {
@@ -423,6 +432,9 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             \\pub const Executor = execution.Executor;
             \\pub const inspectUp = @import("execution/up.zig").inspectUp;
             \\pub const ServiceImpact = @import("execution/up.zig").ServiceImpact;
+            \\pub const InterpolationObserver = @import("loading/interpolation.zig").Observer;
+            \\pub const FieldReporter = @import("loading/fields.zig").Reporter;
+            \\pub const FieldRemoval = @import("loading/fields.zig").Removal;
             ,
         },
     });
@@ -449,6 +461,38 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
     });
     patchDockerz(b, dep, overlay, loader, &.{
         .{
+            "pub const Options = struct {",
+            \\pub const Options = struct {
+            \\    field_reporter: ?@import("fields.zig").Reporter = null,
+            ,
+        },
+        .{
+            \\    const allowed_fields: []const []const u8 = &.{
+            \\        "name",
+            \\        "services",
+            \\        "networks",
+            \\        "volumes",
+            \\        "version",
+            \\    };
+            \\
+            ,
+            "",
+        },
+        .{
+            "pub const InterpolationOptions = struct {",
+            \\pub const InterpolationOptions = struct {
+            \\    observer: ?*@import("interpolation.zig").Observer = null,
+            ,
+        },
+        .{
+            "        try @import(\"yaml.zig\").interpolate(yaml_allocator, &yaml.docs.items[0], interpolation);",
+            \\        try @import("yaml.zig").interpolate(yaml_allocator, &yaml.docs.items[0], interpolation);
+            \\        if (interpolation.observer) |observer| {
+            \\            if (observer.missing) return error.MissingVariable;
+            \\        }
+            ,
+        },
+        .{
             "    try checkFields(root, allowed_fields);",
             \\    const yaml_fields = @import("yaml.zig");
             \\    const previous_context = yaml_fields.field_context;
@@ -459,11 +503,85 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             \\            .diagnostic = diagnostic,
             \\        } else null
             \\    else null;
-            \\    try checkFields(root, allowed_fields);
+            \\    const unsupported_fields = if (options.field_reporter) |reporter|
+            \\        try @import("fields.zig").inspect(yaml_allocator, yaml.tree.?, reporter)
+            \\    else strict: {
+            \\        try checkFields(root, .project);
+            \\        break :strict false;
+            \\    };
+            ,
+        },
+        .{
+            "    // the version field is discardable",
+            \\    if (unsupported_fields) return error.UnsupportedComposeField;
+            \\
+            \\    // the version field is discardable
             ,
         },
     });
+    patchDockerz(b, dep, overlay, networks, &.{
+        .{
+            \\    try checkFields(
+            \\        map,
+            \\        &.{
+            \\            "name",
+            \\            "driver",
+            \\            "internal",
+            \\            "external",
+            \\        },
+            \\    );
+            ,
+            "    try checkFields(map, .network);",
+        },
+        .{ "checkFields(attachment, &.{\"aliases\"})", "checkFields(attachment, .attachment)" },
+    });
+    patchDockerz(b, dep, overlay, ports, &.{
+        .{
+            "checkFields(map, &.{ \"target\", \"published\", \"host_ip\", \"protocol\" })",
+            "checkFields(map, .port)",
+        },
+    });
+    patchDockerz(b, dep, overlay, services, &.{
+        .{
+            \\    try checkFields(
+            \\        map,
+            \\        &.{
+            \\            "image",
+            \\            "command",
+            \\            "network",
+            \\            "environment",
+            \\            "networks",
+            \\            "restart",
+            \\            "ports",
+            \\            "volumes",
+            \\            "depends_on",
+            \\        },
+            \\    );
+            ,
+            "    try checkFields(map, .service);",
+        },
+        .{
+            "checkFields(options, &.{ \"condition\", \"required\", \"restart\" })",
+            "checkFields(options, .dependency)",
+        },
+    });
+    patchDockerz(b, dep, overlay, compose_volumes, &.{
+        .{ "yaml.checkFields(map, &.{ \"external\", \"name\", \"driver\" })", "yaml.checkFields(map, .volume)" },
+        .{ "yaml.checkFields(map, &.{ \"type\", \"source\", \"target\", \"read_only\" })", "yaml.checkFields(map, .mount)" },
+    });
     patchDockerz(b, dep, overlay, yaml, &.{
+        .{
+            "        .variables = options.variables,",
+            "        .variables = options.variables,\n        .observer = options.observer,",
+        },
+        .{
+            "    variables: []const interpolation.Variable,",
+            "    variables: []const interpolation.Variable,\n    observer: ?*interpolation.Observer,",
+        },
+        .{
+            "interpolation.expand(self.allocator, text, self.variables, self.diagnostic)",
+            "interpolation.expandObserved(self.allocator, text, self.variables, self.diagnostic, self.observer)",
+        },
         .{
             "pub fn checkFields(",
             \\// Loading is synchronous and does not invoke caller callbacks. Scope diagnostics
@@ -503,6 +621,16 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             \\pub fn checkFields(
             ,
         },
+        .{ "    allowed: []const []const u8,", "    scope: @import(\"fields.zig\").Scope," },
+        .{
+            \\        if (std.mem.startsWith(u8, key, "x-")) continue;
+            \\
+            \\        for (allowed) |field| {
+            \\            if (std.mem.eql(u8, key, field)) break;
+            \\        } else {
+            ,
+            "        if (!scope.allows(key)) {",
+        },
         .{
             "            return error.UnsupportedComposeField;",
             \\            if (field_context) |context| {
@@ -512,6 +640,102 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             \\                context.diagnostic.field_len = prefix + suffix.len;
             \\            }
             \\            return error.UnsupportedComposeField;
+            ,
+        },
+    });
+    // Let editor inspection record unresolved names without changing deployment semantics.
+    patchDockerz(b, dep, overlay, interpolation, &.{
+        .{
+            "pub fn expand(",
+            \\pub const Observer = struct {
+            \\    context: *anyopaque,
+            \\    visit: *const fn (*anyopaque, []const u8, bool, bool) anyerror!void,
+            \\    missing: bool = false,
+            \\
+            \\    fn record(self: *Observer, name: []const u8, required: bool, missing: bool) !void {
+            \\        self.missing = self.missing or missing;
+            \\        try self.visit(self.context, name, required, missing);
+            \\    }
+            \\};
+            \\
+            \\pub fn expand(
+            \\    allocator: std.mem.Allocator,
+            \\    input: []const u8,
+            \\    environment: []const Variable,
+            \\    diagnostic: ?*Diagnostic,
+            \\) ![]const u8 {
+            \\    return expandObserved(allocator, input, environment, diagnostic, null);
+            \\}
+            \\
+            \\pub fn expandObserved(
+            ,
+        },
+        .{
+            "    diagnostic: ?*Diagnostic,\n) ![]const u8 {\n    if (diagnostic)",
+            "    diagnostic: ?*Diagnostic,\n    observer: ?*Observer,\n) ![]const u8 {\n    if (diagnostic)",
+        },
+        .{ "        &output,\n        0,", "        observer,\n        &output,\n        0," },
+        .{
+            "    output: *std.ArrayList(u8),\n    depth: usize,",
+            "    observer: ?*Observer,\n    output: *std.ArrayList(u8),\n    depth: usize,",
+        },
+        .{
+            "            const resolved = value orelse {",
+            \\            if (observer) |scan| {
+            \\                try scan.record(name, true, value == null);
+            \\                if (value == null) {
+            \\                    if (braced) i += 1;
+            \\                    continue;
+            \\                }
+            \\            }
+            \\            const resolved = value orelse {
+            ,
+        },
+        .{
+            "        switch (operator) {",
+            \\        if (observer) |scan| {
+            \\            try scan.record(name, operator == '?', operator == '?' and !present);
+            \\            if (operator == '?' and !present) continue;
+            \\        }
+            \\        switch (operator) {
+            ,
+        },
+        .{
+            \\            } else {
+            \\                try expandInto(
+            \\                    allocator,
+            \\                    word,
+            \\                    environment,
+            \\                    diagnostic,
+            \\                    output,
+            ,
+            \\            } else {
+            \\                try expandInto(
+            \\                    allocator,
+            \\                    word,
+            \\                    environment,
+            \\                    diagnostic,
+            \\                    observer,
+            \\                    output,
+            ,
+        },
+        .{
+            \\            '+' => if (present) {
+            \\                try expandInto(
+            \\                    allocator,
+            \\                    word,
+            \\                    environment,
+            \\                    diagnostic,
+            \\                    output,
+            ,
+            \\            '+' => if (present) {
+            \\                try expandInto(
+            \\                    allocator,
+            \\                    word,
+            \\                    environment,
+            \\                    diagnostic,
+            \\                    observer,
+            \\                    output,
             ,
         },
     });

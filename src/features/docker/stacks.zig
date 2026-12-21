@@ -2,6 +2,8 @@ const std = @import("std");
 const types = @import("types.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const Variable = @import("dockerz").compose.Variable;
+const variable_bytes_limit = 32 * 1024;
 
 const stack_limit = 128;
 const entry_limit = 4096;
@@ -26,7 +28,11 @@ pub const Summary = struct {
     deployment_warning: ?[]const u8 = null,
 };
 
-pub const Detail = struct { summary: Summary, yaml: []const u8 };
+pub const Detail = struct {
+    summary: Summary,
+    yaml: []const u8,
+    variables: []const Variable,
+};
 pub const Source = struct { project: []const u8, filename: []const u8 };
 
 pub const Action = enum { deploy, teardown };
@@ -37,11 +43,12 @@ pub const Deployment = struct {
     revision: u32,
     yaml: []const u8,
     migration_complete: bool,
+    variables: []const Variable = &.{},
 };
 
 pub const Begin = struct { summary: Summary, deployment: Deployment };
 
-// The header gives the length of the applied suffix; older records contain only draft YAML.
+// Suffix lengths leave legacy records readable without scanning the YAML or loading bindings.
 const Metadata = struct {
     engine_project: EngineProject,
     revision: u32,
@@ -50,12 +57,29 @@ const Metadata = struct {
     deployment_error: ?[]const u8,
     deployment_warning: ?[]const u8 = null,
     applied_yaml_len: usize = 0,
+    draft_variables_len: usize = 0,
+    applied_variables_len: usize = 0,
     migration_complete: bool = false,
 };
 
-const Yaml = struct {
-    draft: []const u8,
-    applied: []const u8 = "",
+const Snapshot = struct {
+    yaml: []const u8 = "",
+    encoded_variables: []const u8 = "",
+
+    fn variables(self: Snapshot, arena: Allocator) ![]const Variable {
+        if (self.encoded_variables.len == 0) return &.{};
+        return std.json.parseFromSliceLeaky(
+            []const Variable,
+            arena,
+            self.encoded_variables,
+            .{},
+        ) catch |err| return storageError(err);
+    }
+};
+
+const Snapshots = struct {
+    draft: Snapshot,
+    applied: Snapshot = .{},
 };
 
 const Record = struct {
@@ -64,22 +88,46 @@ const Record = struct {
     draft_offset: usize,
     draft_len: usize,
 
-    fn readDraft(self: Record, io: Io, arena: Allocator) ![]const u8 {
-        return self.readYaml(io, arena, self.draft_offset, self.draft_len);
+    fn readDraft(self: Record, io: Io, arena: Allocator) !Snapshot {
+        return .{
+            .yaml = try self.readBytes(io, arena, self.draft_offset, self.draft_len),
+            .encoded_variables = try self.readBytes(
+                io,
+                arena,
+                self.variablesOffset(),
+                self.metadata.draft_variables_len,
+            ),
+        };
     }
 
-    fn readApplied(self: Record, io: Io, arena: Allocator) ![]const u8 {
-        const len = self.metadata.applied_yaml_len;
+    fn readApplied(self: Record, io: Io, arena: Allocator) !Snapshot {
+        return .{
+            .yaml = try self.readBytes(
+                io,
+                arena,
+                self.draft_offset + self.draft_len,
+                self.metadata.applied_yaml_len,
+            ),
+            .encoded_variables = try self.readBytes(
+                io,
+                arena,
+                self.variablesOffset() + self.metadata.draft_variables_len,
+                self.metadata.applied_variables_len,
+            ),
+        };
+    }
+
+    fn variablesOffset(self: Record) usize {
+        return self.draft_offset + self.draft_len + self.metadata.applied_yaml_len;
+    }
+
+    fn readBytes(self: Record, io: Io, arena: Allocator, offset: usize, len: usize) ![]const u8 {
         if (len == 0) return "";
-        return self.readYaml(io, arena, self.draft_offset + self.draft_len, len);
-    }
-
-    fn readYaml(self: Record, io: Io, arena: Allocator, offset: usize, len: usize) ![]const u8 {
-        const yaml = try arena.alloc(u8, len);
-        const count = self.file.readPositionalAll(io, yaml, offset) catch |err|
+        const bytes = try arena.alloc(u8, len);
+        const count = self.file.readPositionalAll(io, bytes, offset) catch |err|
             return storageError(err);
-        if (count != yaml.len) return error.DockerStackStorageUnavailable;
-        return yaml;
+        if (count != bytes.len) return error.DockerStackStorageUnavailable;
+        return bytes;
     }
 };
 
@@ -234,9 +282,11 @@ pub const Store = struct {
         defer self.mutex.unlock(self.io);
         const record = try self.openRecord(arena, project);
         defer record.file.close(self.io);
+        const draft = try record.readDraft(self.io, arena);
         return .{
             .summary = self.summary(project, record.metadata),
-            .yaml = try record.readDraft(self.io, arena),
+            .yaml = draft.yaml,
+            .variables = try draft.variables(arena),
         };
     }
 
@@ -246,10 +296,12 @@ pub const Store = struct {
         project: []const u8,
         expected_revision: u32,
         yaml: []const u8,
+        variables: []const Variable,
     ) !Detail {
         try validateProject(project);
         const key = projectKey(project);
         try validateYaml(yaml);
+        const encoded = try encodeVariables(arena, variables);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -278,10 +330,10 @@ pub const Store = struct {
             };
         }
         try self.commit(project, metadata, .{
-            .draft = yaml,
-            .applied = if (existing) |record| try record.readApplied(self.io, arena) else "",
+            .draft = .{ .yaml = yaml, .encoded_variables = encoded },
+            .applied = if (existing) |record| try record.readApplied(self.io, arena) else .{},
         }, existing != null);
-        return .{ .summary = self.summary(project, metadata), .yaml = yaml };
+        return .{ .summary = self.summary(project, metadata), .yaml = yaml, .variables = variables };
     }
 
     pub fn preview(self: *Store, arena: Allocator, project: []const u8, revision: u32) !Deployment {
@@ -308,7 +360,7 @@ pub const Store = struct {
 
         const record = try self.openReadyRecord(arena, project, revision);
         defer record.file.close(self.io);
-        const yaml: Yaml = .{
+        const snapshots: Snapshots = .{
             .draft = try record.readDraft(self.io, arena),
             .applied = try record.readApplied(self.io, arena),
         };
@@ -317,8 +369,8 @@ pub const Store = struct {
             project,
             record.metadata,
             switch (action) {
-                .deploy => yaml.draft,
-                .teardown => yaml.applied,
+                .deploy => snapshots.draft,
+                .teardown => snapshots.applied,
             },
         );
         try self.active.ensureUnusedCapacity(self.allocator, 1);
@@ -326,7 +378,7 @@ pub const Store = struct {
         metadata.deployment_state = .deploying;
         metadata.deployment_error = null;
         metadata.deployment_warning = null;
-        try self.commit(project, metadata, yaml, true);
+        try self.commit(project, metadata, snapshots, true);
         self.active.putAssumeCapacityNoClobber(key, revision);
         return .{ .summary = self.summary(project, metadata), .deployment = deployment };
     }
@@ -382,7 +434,7 @@ pub const Store = struct {
             .draft = draft,
             .applied = if (failure != null) try record.readApplied(self.io, arena) else switch (action) {
                 .deploy => draft,
-                .teardown => "",
+                .teardown => .{},
             },
         }, true);
     }
@@ -525,7 +577,7 @@ pub const Store = struct {
         };
         const file = opened.file;
         errdefer file.close(self.io);
-        if (opened.stat.size > header_limit + 2 * types.yaml_limit) {
+        if (opened.stat.size > header_limit + 2 * (types.yaml_limit + variable_bytes_limit)) {
             return error.DockerStackStorageUnavailable;
         }
 
@@ -541,7 +593,8 @@ pub const Store = struct {
         if (!validMetadata(metadata)) return error.DockerStackStorageUnavailable;
         // Only Dockerz records can have an applied snapshot, even before the flag was added.
         if (metadata.applied_yaml_len != 0) metadata.migration_complete = true;
-        const draft_len = opened.stat.size -| (draft_offset + metadata.applied_yaml_len);
+        const draft_len = opened.stat.size -| (draft_offset + metadata.applied_yaml_len +
+            metadata.draft_variables_len + metadata.applied_variables_len);
         if (draft_len == 0 or draft_len > types.yaml_limit) return error.DockerStackStorageUnavailable;
         return .{
             .file = file,
@@ -555,11 +608,13 @@ pub const Store = struct {
         self: *Store,
         project: []const u8,
         metadata: Metadata,
-        yaml: Yaml,
+        snapshots: Snapshots,
         replace: bool,
     ) !void {
         var header = metadata;
-        header.applied_yaml_len = yaml.applied.len;
+        header.applied_yaml_len = snapshots.applied.yaml.len;
+        header.draft_variables_len = snapshots.draft.encoded_variables.len;
+        header.applied_variables_len = snapshots.applied.encoded_variables.len;
         std.debug.assert(validMetadata(header));
         const dir = if (replace)
             (try self.openProject(project, .write)) orelse return error.DockerStackStorageUnavailable
@@ -578,8 +633,12 @@ pub const Store = struct {
         std.json.Stringify.value(header, .{}, &writer.interface) catch |err|
             return storageError(err);
         writer.interface.writeByte('\n') catch |err| return storageError(err);
-        writer.interface.writeAll(yaml.draft) catch |err| return storageError(err);
-        writer.interface.writeAll(yaml.applied) catch |err| return storageError(err);
+        for ([_][]const u8{
+            snapshots.draft.yaml,
+            snapshots.applied.yaml,
+            snapshots.draft.encoded_variables,
+            snapshots.applied.encoded_variables,
+        }) |part| writer.interface.writeAll(part) catch |err| return storageError(err);
         writer.interface.flush() catch |err| return storageError(err);
         target.file.sync(self.io) catch |err| return storageError(err);
         if (replace) {
@@ -680,10 +739,41 @@ fn validateProject(project: []const u8) !void {
     types.validateProject(project) catch return error.DockerStackInvalid;
 }
 
-fn validateYaml(yaml: []const u8) !void {
+pub fn validateYaml(yaml: []const u8) !void {
     if (yaml.len > types.yaml_limit) return error.DockerStackFileTooLarge;
     if (!std.unicode.utf8ValidateSlice(yaml)) return error.DockerStackInvalid;
     if (std.mem.trim(u8, yaml, " \t\r\n").len == 0) return error.DockerStackInvalid;
+}
+
+pub fn validateVariables(arena: Allocator, variables: []const Variable) !void {
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(arena);
+    for (variables) |variable| {
+        if (variable.name.len == 0 or std.ascii.isDigit(variable.name[0])) {
+            return error.DockerStackVariablesInvalid;
+        }
+        for (variable.name) |char| {
+            if (char != '_' and !std.ascii.isAlphanumeric(char)) {
+                return error.DockerStackVariablesInvalid;
+            }
+        }
+        if (!std.unicode.utf8ValidateSlice(variable.value) or
+            std.mem.indexOfScalar(u8, variable.value, 0) != null)
+        {
+            return error.DockerStackVariablesInvalid;
+        }
+        if ((try seen.getOrPut(arena, variable.name)).found_existing) {
+            return error.DockerStackVariablesInvalid;
+        }
+    }
+}
+
+fn encodeVariables(arena: Allocator, variables: []const Variable) ![]const u8 {
+    if (variables.len == 0) return "";
+    try validateVariables(arena, variables);
+    const encoded = try std.json.Stringify.valueAlloc(arena, variables, .{});
+    if (encoded.len > variable_bytes_limit) return error.DockerStackVariablesTooLarge;
+    return encoded;
 }
 
 fn projectKey(project: []const u8) ProjectKey {
@@ -696,14 +786,15 @@ fn deploymentFor(
     arena: Allocator,
     project: []const u8,
     metadata: Metadata,
-    yaml: []const u8,
+    snapshot: Snapshot,
 ) !Deployment {
     return .{
         .project = try arena.dupe(u8, project),
         .engine_project = try arena.dupe(u8, &metadata.engine_project),
         .revision = metadata.revision,
-        .yaml = yaml,
+        .yaml = snapshot.yaml,
         .migration_complete = metadata.migration_complete,
+        .variables = try snapshot.variables(arena),
     };
 }
 
@@ -717,6 +808,9 @@ fn validMetadata(value: Metadata) bool {
         if (revision == 0 or revision > value.revision) return false;
     }
     if (value.applied_yaml_len > types.yaml_limit) return false;
+    if (value.draft_variables_len > variable_bytes_limit or
+        value.applied_variables_len > variable_bytes_limit) return false;
+    if (value.applied_variables_len != 0 and value.applied_yaml_len == 0) return false;
     if (value.applied_yaml_len != 0 and value.deployed_revision == null) return false;
     if (value.deployment_warning) |message| {
         if (!validMessage(message)) return false;
@@ -761,11 +855,15 @@ test "Compose stack drafts persist exact bytes and reject stale edits" {
     const engine_project = engine: {
         const store = try Store.init(testing.allocator, testing.io, root);
         defer store.deinit();
-        try testing.expectError(error.DockerStackInvalid, store.save(arena, "example", 0, " \t\n"));
+        try testing.expectError(error.DockerStackInvalid, store.save(arena, "example", 0, " \t\n", &.{}));
         const oversized = try arena.alloc(u8, types.yaml_limit + 1);
         @memset(oversized, 'x');
-        try testing.expectError(error.DockerStackFileTooLarge, store.save(arena, "example", 0, oversized));
-        const saved = try store.save(arena, "example", 0, original);
+        try testing.expectError(error.DockerStackFileTooLarge, store.save(arena, "example", 0, oversized, &.{}));
+        try testing.expectError(error.DockerStackVariablesInvalid, store.save(arena, "example", 0, original, &.{
+            .{ .name = "TAG", .value = "first" },
+            .{ .name = "TAG", .value = "second" },
+        }));
+        const saved = try store.save(arena, "example", 0, original, &.{.{ .name = "NOTE", .value = "a\nb: $c" }});
         try testing.expectEqual(1, saved.summary.revision);
         try testing.expect(std.mem.startsWith(u8, &saved.summary.engine_project, engine_prefix));
         const permissions = (try store.dir.statFile(
@@ -779,11 +877,12 @@ test "Compose stack drafts persist exact bytes and reject stale edits" {
     };
     const reopened = try Store.init(testing.allocator, testing.io, root);
     defer reopened.deinit();
-    try testing.expectError(error.DockerStackRevisionConflict, reopened.save(arena, "example", 0, "stale"));
+    try testing.expectError(error.DockerStackRevisionConflict, reopened.save(arena, "example", 0, "stale", &.{}));
     const read = try reopened.get(arena, "example");
     try testing.expectEqualStrings(original, read.yaml);
+    try testing.expectEqualStrings("a\nb: $c", read.variables[0].value);
     try testing.expectEqual(engine_project, read.summary.engine_project);
-    const edited = try reopened.save(arena, "example", 1, "services: {}\n");
+    const edited = try reopened.save(arena, "example", 1, "services: {}\n", &.{});
     try testing.expectEqual(2, edited.summary.revision);
     try testing.expectEqual(engine_project, edited.summary.engine_project);
 }
@@ -797,11 +896,12 @@ test "Compose deployments serialize claims and preserve last success on failure"
     const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     const store = try Store.init(testing.allocator, testing.io, root);
     defer store.deinit();
-    _ = try store.save(arena, "web", 0, "services: {}\n");
+    _ = try store.save(arena, "web", 0, "services: {}\n", &.{.{ .name = "TAG", .value = "stable" }});
     const first = try store.begin(arena, "web", 1, .deploy);
+    try testing.expectEqualStrings("stable", first.deployment.variables[0].value);
     try testing.expectEqual(.deploying, first.summary.deployment_state);
     try testing.expectError(error.DockerStackDeploying, store.begin(arena, "web", 1, .deploy));
-    try testing.expectError(error.DockerStackDeploying, store.save(arena, "web", 1, "services: {}"));
+    try testing.expectError(error.DockerStackDeploying, store.save(arena, "web", 1, "services: {}", &.{}));
     try testing.expectError(error.DockerStackDeploying, store.preview(arena, "web", 1));
     try testing.expectError(error.DockerStackRevisionConflict, store.finish("web", 2, .deploy, null, null));
     try store.finish("web", 1, .deploy, null, "Old container cleanup failed.");
@@ -810,11 +910,12 @@ test "Compose deployments serialize claims and preserve last success on failure"
     try testing.expectEqual(@as(?[]const u8, null), applied.deployment_error);
     try testing.expectEqualStrings("Old container cleanup failed.", applied.deployment_warning.?);
 
-    _ = try store.save(arena, "web", 1, "services:\n  web: {}\n");
+    _ = try store.save(arena, "web", 1, "services:\n  web: {}\n", &.{.{ .name = "TAG", .value = "edge" }});
     try testing.expectError(error.DockerStackRevisionConflict, store.begin(arena, "web", 1, .deploy));
     try testing.expectError(error.DockerStackRevisionConflict, store.preview(arena, "web", 1));
     const preview = try store.preview(arena, "web", 2);
     try testing.expectEqualStrings("services:\n  web: {}\n", preview.yaml);
+    try testing.expectEqualStrings("edge", preview.variables[0].value);
     try testing.expectEqualStrings(&applied.engine_project, preview.engine_project);
     try testing.expectEqual(@as(u32, 2), preview.revision);
     try testing.expect(preview.migration_complete);
@@ -829,6 +930,7 @@ test "Compose deployments serialize claims and preserve last success on failure"
 
     const down = try store.begin(arena, "web", 2, .teardown);
     try testing.expectEqualStrings("services: {}\n", down.deployment.yaml);
+    try testing.expectEqualStrings("stable", down.deployment.variables[0].value);
     try testing.expectError(error.DockerStackDeploying, store.begin(arena, "web", 2, .deploy));
     try store.finish("web", 2, .teardown, "Some resources remain.", null);
     try testing.expectEqual(@as(?u32, 1), (try store.get(arena, "web")).summary.deployed_revision);
@@ -840,8 +942,10 @@ test "Compose deployments serialize claims and preserve last success on failure"
     try testing.expectEqual(@as(?u32, null), removed.summary.deployed_revision);
     try testing.expectEqual(2, removed.summary.revision);
     try testing.expectEqualStrings("services:\n  web: {}\n", removed.yaml);
+    try testing.expectEqualStrings("edge", removed.variables[0].value);
     const after_down = try store.begin(arena, "web", 2, .teardown);
     try testing.expectEqualStrings("", after_down.deployment.yaml);
+    try testing.expectEqual(0, after_down.deployment.variables.len);
     try testing.expect(after_down.deployment.migration_complete);
     try store.finish("web", 2, .teardown, null, null);
 }
@@ -856,10 +960,10 @@ test "Compose store ignores abandoned writes and marks interrupted claims unknow
     {
         const store = try Store.init(testing.allocator, testing.io, root);
         defer store.deinit();
-        _ = try store.save(arena, "example", 0, "services: {}\n");
+        _ = try store.save(arena, "example", 0, "services: {}\n", &.{});
         _ = try store.begin(arena, "example", 1, .deploy);
         try store.finish("example", 1, .deploy, null, "Cleanup incomplete.");
-        _ = try store.save(arena, "example", 1, "services:\n  changed: {}\n");
+        _ = try store.save(arena, "example", 1, "services:\n  changed: {}\n", &.{});
         _ = try store.begin(arena, "example", 2, .deploy);
         // A crash before rename can leave a partial staging file alongside the record.
         try store.dir.writeFile(testing.io, .{
@@ -907,7 +1011,7 @@ test "Compose legacy records never use their draft as an applied snapshot" {
     try testing.expectEqual(@as(?u32, 3), old.summary.deployed_revision);
     try testing.expectEqual(@as(?[]const u8, null), old.summary.deployment_warning);
     const draft = "services:\n  replacement: {}\n";
-    _ = try store.save(arena, "legacy", 3, draft);
+    _ = try store.save(arena, "legacy", 3, draft, &.{});
     const down = try store.begin(arena, "legacy", 4, .teardown);
     try testing.expectEqualStrings("", down.deployment.yaml);
     try testing.expect(!down.deployment.migration_complete);
@@ -974,7 +1078,7 @@ test "Compose deployment outcome storage failure releases the in-memory claim" {
     const store = try Store.init(testing.allocator, testing.io, root);
     defer store.deinit();
 
-    _ = try store.save(arena, "web", 0, "services: {}\n");
+    _ = try store.save(arena, "web", 0, "services: {}\n", &.{});
     _ = try store.begin(arena, "web", 1, .deploy);
     try store.dir.rename("web/" ++ record_name, store.dir, "offline", testing.io);
     try testing.expectError(error.DockerStackNotFound, store.finish("web", 1, .deploy, null, null));
@@ -1072,9 +1176,9 @@ test "Compose sources are immediate regular files and remain untouched when impo
     try testing.expectError(error.DockerStackInvalid, store.readSource(arena, "../preferred"));
 
     const copied = try store.readSource(arena, "preferred");
-    _ = try store.save(arena, "preferred", 0, copied);
+    _ = try store.save(arena, "preferred", 0, copied, &.{});
     try testing.expectError(error.DockerStackNotFound, store.readSource(arena, "preferred"));
-    try testing.expectError(error.DockerStackRevisionConflict, store.save(arena, "preferred", 0, yml));
+    try testing.expectError(error.DockerStackRevisionConflict, store.save(arena, "preferred", 0, yml, &.{}));
     try testing.expectEqualStrings(yaml, (try store.get(arena, "preferred")).yaml);
     const remaining = try store.listSources(arena);
     try testing.expectEqual(1, remaining.len);

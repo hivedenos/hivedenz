@@ -690,6 +690,53 @@ paths:
         "202": { $ref: "#/components/responses/DockerJobAccepted" }
         default: { $ref: "#/components/responses/Error" }
 
+  /docker/compose-inspection:
+    post:
+      operationId: inspectDockerComposeDefinition
+      description: Inspects unsaved Compose values and validates the definition without contacting Docker or saving anything. The response never includes supplied variable values.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [yaml]
+              properties:
+                yaml: { type: string }
+                variables: { $ref: "#/components/schemas/DockerComposeVariables" }
+      responses:
+        "200":
+          description: Referenced variables, all unsupported fields, and the first other definition error if available.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [variables, issues, removals]
+                properties:
+                  variables:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, required, missing]
+                      properties:
+                        name: { type: string }
+                        required: { type: boolean }
+                        missing: { type: boolean }
+                  issues:
+                    type: array
+                    items: { $ref: "#/components/schemas/DockerComposeIssue" }
+                  removals:
+                    type: array
+                    description: Ordered, non-overlapping UTF-8 byte ranges for unsupported fields in the submitted YAML. The end offset is exclusive.
+                    items:
+                      type: object
+                      required: [start, end]
+                      properties:
+                        start: { type: integer, minimum: 0 }
+                        end: { type: integer, minimum: 1 }
+        default: { $ref: "#/components/responses/Error" }
+
   /docker/compose-sources:
     get:
       operationId: listDockerComposeSources
@@ -776,6 +823,7 @@ paths:
                   type: string
                   description: At most 192 KiB of decoded YAML, subject to the 256 KiB HTTP request limit.
                 revision: { type: integer, minimum: 0 }
+                variables: { $ref: "#/components/schemas/DockerComposeVariables" }
       responses:
         "200":
           description: Newly saved draft.
@@ -2502,13 +2550,35 @@ components:
           type: [string, "null"]
           description: Operational warning separate from the deployment state and error.
 
+    DockerComposeVariables:
+      type: array
+      description: Explicit interpolation bindings. Omit a name to use its Compose fallback, if any. Saved bindings use at most 32 KiB of JSON and may contain sensitive values.
+      items:
+        type: object
+        additionalProperties: false
+        required: [name, value]
+        properties:
+          name: { type: string, pattern: "^[A-Za-z_][A-Za-z0-9_]*$" }
+          value: { type: string }
+
     DockerStackDetail:
       allOf:
         - { $ref: "#/components/schemas/DockerStack" }
         - type: object
-          required: [yaml]
+          required: [yaml, variables]
           properties:
             yaml: { type: string }
+            variables: { $ref: "#/components/schemas/DockerComposeVariables" }
+
+    DockerComposeIssue:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string }
+        message: { type: string }
+        path:
+          type: string
+          description: YAML field associated with the finding, when available.
 
     DockerStackPreview:
       type: object
@@ -2518,15 +2588,7 @@ components:
         can_deploy: { type: boolean }
         issues:
           type: array
-          items:
-            type: object
-            required: [code, message]
-            properties:
-              code: { type: string }
-              message: { type: string }
-              path:
-                type: string
-                description: YAML field associated with the finding, when available.
+          items: { $ref: "#/components/schemas/DockerComposeIssue" }
         legacy:
           type: object
           required: [containers, networks, volumes, mounts, attached_networks]
