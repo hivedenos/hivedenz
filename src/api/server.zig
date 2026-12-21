@@ -35,6 +35,7 @@ pub fn run(allocator: std.mem.Allocator, app: *App) !void {
     );
     defer server.deinit();
     defer server.stop();
+    defer app.docker.terminal.shutdown.set(app.io);
 
     const router = try server.router(.{});
 

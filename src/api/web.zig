@@ -42,7 +42,7 @@ fn serve(_: *App, req: *httpz.Request, res: *httpz.Response) !void {
     res.header("Cache-Control", asset.cache_control);
     res.header("X-Content-Type-Options", "nosniff");
     res.header("Referrer-Policy", "no-referrer");
-    res.header("Content-Security-Policy", "default-src 'none'; script-src 'self'; " ++
+    res.header("Content-Security-Policy", "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; " ++
         "style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; " ++
         "connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
     if (req.method == .HEAD) {

@@ -6,6 +6,8 @@ import type { ReactNode, RefObject } from 'react';
 import { Link, Navigate, Route, Routes, useLocation, useNavigationType, useParams, useSearchParams } from 'react-router-dom';
 import { ApiError, useStorage } from './api';
 import type { DockerAppSource } from './docker-apps';
+import ContainerFiles from './docker-files';
+import ContainerTerminal from './docker-terminal';
 import { readLogStream } from './docker-log-stream';
 import DockerDiskUsage from './docker-storage';
 import type { components, operations } from './schema';
@@ -1377,7 +1379,8 @@ function ContainerDetail({ containers, managed, hasStackData, pinApp }: {
   const { state: routeState } = useLocation();
   const [params, setParams] = useSearchParams();
   const activeTab = params.get('tab');
-  const tab = activeTab === 'logs' || activeTab === 'resources' ? activeTab : 'overview';
+  const tab = activeTab === 'logs' || activeTab === 'resources' || activeTab === 'files' || activeTab === 'terminal'
+    ? activeTab : 'overview';
   const origin = routeState?.containerOrigin as { pathname: string; search: string } | undefined;
   const backLabel = origin ? origin.pathname === stacksPath ? 'Back to stacks' : 'Back to stack' : 'Back to containers';
   const { client, request } = useStorage();
@@ -1429,6 +1432,8 @@ function ContainerDetail({ containers, managed, hasStackData, pinApp }: {
         <Tabs.List aria-label="Container detail sections">
           <Tabs.Tab value="overview">Overview</Tabs.Tab>
           <Tabs.Tab value="logs">Logs</Tabs.Tab>
+          <Tabs.Tab value="files">Files</Tabs.Tab>
+          <Tabs.Tab value="terminal">Terminal</Tabs.Tab>
           <Tabs.Tab value="resources">Resources</Tabs.Tab>
         </Tabs.List>
         <Tabs.Panel value="overview" pt="md">
@@ -1452,6 +1457,14 @@ function ContainerDetail({ containers, managed, hasStackData, pinApp }: {
         <Tabs.Panel value="logs" pt="md">
           {tab === 'logs' && (id ? <ContainerLogs key={id} id={id} />
             : <Alert color="orange" title="Logs unavailable">Docker did not report a container ID.</Alert>)}
+        </Tabs.Panel>
+        <Tabs.Panel value="files" pt="md">
+          {tab === 'files' && (id ? <ContainerFiles key={id} id={id} />
+            : <Alert color="orange">Docker did not report a container ID.</Alert>)}
+        </Tabs.Panel>
+        <Tabs.Panel value="terminal" pt="md">
+          {tab === 'terminal' && (id ? <ContainerTerminal key={id} id={id} running={state?.Status === 'running'} />
+            : <Alert color="orange">Docker did not report a container ID.</Alert>)}
         </Tabs.Panel>
         <Tabs.Panel value="resources" pt="md">
           {tab === 'resources' && <ContainerResources detail={data} />}

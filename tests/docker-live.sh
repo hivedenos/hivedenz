@@ -66,6 +66,12 @@ static void stop(int signal_number) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "interactive") == 0) {
+        char line[64];
+        if (fputs("fixture ready\r\n", stdout) == EOF || fflush(stdout) == EOF) return 1;
+        if (!fgets(line, sizeof(line), stdin) || strcmp(line, "fixture input\n") != 0) return 2;
+        return fputs("fixture accepted\n", stdout) == EOF ? 1 : 7;
+    }
     if (argc == 2 && strcmp(argv[1], "hold") == 0) {
         if (signal(SIGTERM, stop) == SIG_ERR) return 1;
         for (;;) pause();
@@ -86,7 +92,9 @@ int main(int argc, char **argv) {
     return 0;
 }
 EOF
-tar --owner=0 --group=0 -C "$work/rootfs" -cf - fixture |
+mkdir "$work/rootfs/nested"
+printf '\000\377\n' >"$work/rootfs/nested/sample.bin"
+tar --owner=0 --group=0 -C "$work/rootfs" -cf - fixture nested |
     "${engine[@]}" import --change 'CMD ["/fixture"]' - hivedenz-teardown-fixture:local >/dev/null
 if ! "${engine[@]}" run --rm --network none hivedenz-teardown-fixture:local; then
     printf 'The isolated Docker Engine could not start a minimal OCI workload.\n' >&2

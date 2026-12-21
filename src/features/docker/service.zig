@@ -4,6 +4,7 @@ const ClientPool = @import("client_pool.zig").ClientPool;
 const Worker = @import("jobs.zig").Worker;
 const Subscriber = @import("events.zig").Subscriber;
 const Store = @import("stacks.zig").Store;
+const Terminal = @import("terminal.zig").Registry;
 
 const OwnedComposeLabels = struct {
     managed: []u8,
@@ -58,6 +59,9 @@ pub const Service = struct {
     pool: ?ClientPool = null,
     log_pool: ?ClientPool = null,
     log_slot: std.Io.Mutex = .init,
+    download_slot: std.Io.Mutex = .init,
+    terminal_pool: ?ClientPool = null,
+    terminal: Terminal = .{},
     jobs: ?*Worker = null,
     events: ?*Subscriber = null,
     stacks: ?*Store = null,
@@ -78,6 +82,9 @@ pub const Service = struct {
         var log_pool = try ClientPool.init(allocator, io, log_config);
         errdefer log_pool.deinit();
 
+        var terminal_pool = try ClientPool.init(allocator, io, log_config);
+        errdefer terminal_pool.deinit();
+
         const stacks = if (cfg.compose_root) |root| try Store.init(allocator, io, root) else null;
         errdefer if (stacks) |store| store.deinit();
 
@@ -91,6 +98,7 @@ pub const Service = struct {
             .allocator = allocator,
             .pool = pool,
             .log_pool = log_pool,
+            .terminal_pool = terminal_pool,
             .jobs = jobs,
             .events = events,
             .stacks = stacks,
@@ -103,6 +111,8 @@ pub const Service = struct {
         if (self.jobs) |jobs| jobs.stop();
         if (self.pool) |*pool| pool.deinit();
         if (self.log_pool) |*pool| pool.deinit();
+        std.debug.assert(self.terminal.active == null);
+        if (self.terminal_pool) |*pool| pool.deinit();
         if (self.stacks) |store| store.deinit();
         if (self.compose_labels) |*labels| labels.deinit(self.allocator);
         self.* = undefined;

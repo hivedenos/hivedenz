@@ -236,6 +236,170 @@ paths:
               schema: { type: string }
         default: { $ref: "#/components/responses/Error" }
 
+  /docker/containers/{id}/files:
+    parameters:
+      - $ref: "#/components/parameters/DockerContainerId"
+    get:
+      operationId: listDockerContainerFiles
+      description: >
+        Lists immediate children of an absolute path, including in stopped
+        containers. Docker sends a recursive archive; paths exceeding 32 MiB
+        of archive data or 512 immediate entries fail without a partial listing.
+      parameters:
+        - name: path
+          in: query
+          schema: { type: string, default: "/" }
+      responses:
+        "200":
+          description: Directory contents.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, kind]
+                      properties:
+                        name: { type: string }
+                        kind: { type: string, enum: [file, directory, symlink, hardlink, special] }
+                        size_bytes: { type: integer, format: int64, minimum: 0 }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/containers/{id}/files/content:
+    parameters:
+      - $ref: "#/components/parameters/DockerContainerId"
+    get:
+      operationId: downloadDockerContainerFile
+      parameters:
+        - name: path
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Single regular file as an attachment, up to 8 MiB.
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/containers/{id}/files/archive:
+    parameters:
+      - $ref: "#/components/parameters/DockerContainerId"
+    get:
+      operationId: downloadDockerContainerArchive
+      parameters:
+        - name: path
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Docker's original tar archive as an attachment, up to 32 MiB.
+          content:
+            application/x-tar:
+              schema: { type: string, format: binary }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/containers/{id}/terminal:
+    parameters:
+      - $ref: "#/components/parameters/DockerContainerId"
+    post:
+      operationId: startDockerContainerTerminal
+      description: >
+        Opens one interactive TTY in a running container. The ready event carries
+        a 32-character lowercase hexadecimal session ID, output carries base64
+        bytes, exit carries the decimal process exit code, and end carries a
+        termination reason when no exit code is available. The HTTP stream owns
+        the session; closing it disconnects the terminal. Sessions are limited
+        to 15 minutes total or two minutes idle. Command arguments are passed
+        directly to Docker.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              description: Provide rows and columns together.
+              properties:
+                command:
+                  type: array
+                  minItems: 1
+                  items: { type: string }
+                  default: ["/bin/sh"]
+                rows: { type: integer, minimum: 1, maximum: 65535 }
+                columns: { type: integer, minimum: 1, maximum: 65535 }
+      responses:
+        "200":
+          description: A stream of terminal events.
+          content:
+            text/event-stream:
+              schema: { type: string }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/containers/{id}/terminal/{session}/input:
+    parameters:
+      - $ref: "#/components/parameters/DockerContainerId"
+      - name: session
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      operationId: sendDockerContainerTerminalInput
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [data]
+              properties:
+                data:
+                  type: string
+                  description: Standard base64, up to 4096 decoded bytes.
+      responses:
+        "204": { description: Input accepted. }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/containers/{id}/terminal/{session}/resize:
+    parameters:
+      - $ref: "#/components/parameters/DockerContainerId"
+      - name: session
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      operationId: resizeDockerContainerTerminal
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [rows, columns]
+              properties:
+                rows: { type: integer, minimum: 1, maximum: 65535 }
+                columns: { type: integer, minimum: 1, maximum: 65535 }
+      responses:
+        "204": { description: Resize accepted. }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/containers/{id}/terminal/{session}:
+    parameters:
+      - $ref: "#/components/parameters/DockerContainerId"
+      - name: session
+        in: path
+        required: true
+        schema: { type: string }
+    delete:
+      operationId: closeDockerContainerTerminal
+      responses:
+        "204": { description: Session close requested. }
+        default: { $ref: "#/components/responses/Error" }
+
   /docker/containers/{id}/wait:
     parameters:
       - $ref: "#/components/parameters/DockerContainerId"

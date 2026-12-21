@@ -154,6 +154,53 @@ fn checkResources(service: *Service) !void {
     try withParam(routes.volumes.getService, service, "name", name, 404);
 }
 
+fn checkFilesAndTerminal(service: *Service) !void {
+    var lease = try service.acquire(null);
+    defer lease.release();
+    const containers = lease.client.containers();
+    const allocator = std.testing.allocator;
+    var host: std.json.Value = .{ .object = .empty };
+    defer host.object.deinit(allocator);
+    try host.object.put(allocator, "NetworkMode", .{ .string = "none" });
+    const created = try containers.create(.{
+        .config = .{ .Image = fixture_image, .Cmd = &.{ "/fixture", "hold" } },
+        .host_config = host,
+        .networking_config = null,
+    }, .{});
+    defer created.deinit();
+    const id = created.value.Id;
+    defer containers.remove(id, .{ .force = true }) catch |err|
+        std.log.warn("Docker filesystem/terminal test cleanup failed: {s}", .{@errorName(err)});
+
+    var listing = try containers.listDirectory(id, "/nested", .{
+        .max_archive_bytes = 32 * 1024,
+        .max_entries = 4,
+    });
+    defer listing.deinit();
+    try std.testing.expectEqual(@as(usize, 1), listing.entries.len);
+    try std.testing.expectEqualStrings("sample.bin", listing.entries[0].name);
+
+    var bytes: [3]u8 = undefined;
+    var file: std.Io.Writer = .fixed(&bytes);
+    try containers.readFile(id, "/nested/sample.bin", &file, .{ .max_file_bytes = bytes.len });
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0xff, '\n' }, file.buffered());
+    try containers.start(id, .{});
+
+    var session = try containers.execInteractive(id, .{ .command = &.{ "/fixture", "interactive" } });
+    defer session.deinit();
+    const ready = "fixture ready";
+    try std.testing.expectEqualStrings(ready, try session.reader().take(ready.len));
+    try session.resize(.{ .rows = 32, .columns = 100 });
+    try session.writer().writeAll("fixture input\n");
+    try session.writer().flush();
+
+    var output: [512]u8 = undefined;
+    var snapshot: std.Io.Writer = .fixed(&output);
+    _ = try session.reader().streamRemaining(&snapshot);
+    try std.testing.expect(std.mem.find(u8, snapshot.buffered(), "fixture accepted") != null);
+    try std.testing.expectEqual(@as(i64, 7), try session.exitCode());
+}
+
 fn withParam(handler: anytype, service: *Service, key: []const u8, value: []const u8, status: u16) !void {
     var wt = httpz.testing.init(.{});
     defer wt.deinit();
@@ -171,4 +218,5 @@ test "live Docker Engine smoke covers system, images, networks, volumes and cont
     try checkSystem(&service);
     try checkImages(&service);
     try checkResources(&service);
+    try checkFilesAndTerminal(&service);
 }

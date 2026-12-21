@@ -149,6 +149,17 @@ pub fn register(
     try router.tryGet(container_item, docker_containers.get, .{});
     try router.tryGet(container_item ++ "/logs", docker_containers.logs, .{});
     try router.tryGet(container_item ++ "/logs/follow", @import("routes/docker/log_stream.zig").handle, .{});
+    const files = @import("routes/docker/files.zig");
+    try router.tryGet(container_item ++ "/files", files.list, .{});
+    try router.tryGet(container_item ++ "/files/content", files.content, .{});
+    try router.tryGet(container_item ++ "/files/archive", files.archive, .{});
+    const terminal = @import("routes/docker/terminal.zig");
+    const terminal_path = container_item ++ "/terminal";
+    const terminal_item = terminal_path ++ "/:session";
+    try router.tryPost(terminal_path, terminal.start, .{});
+    try router.tryPost(terminal_item ++ "/input", terminal.input, .{});
+    try router.tryPost(terminal_item ++ "/resize", terminal.resize, .{});
+    try router.tryDelete(terminal_item, terminal.close, .{});
     try router.tryPost(container_item ++ "/wait", docker_jobs.handle(.container_wait), .{});
     try router.tryPost(container_item ++ "/start", docker_containers.start, .{});
     try router.tryPost(container_item ++ "/stop", docker_containers.stop, .{});

@@ -74,6 +74,18 @@ provide container inventory and controls, logs, images, and saved Compose stacks
 Dockerz is the only stack executor. The Hivedenz runtime does not need the
 Docker CLI or the Compose plugin.
 
+The **Files** tab browses running and stopped containers without modifying
+them. Docker sends a recursive archive for a listing; directories that exceed
+32 MiB of archive data or 512 immediate entries cannot be listed. File
+downloads are limited to 8 MiB and tar downloads to 32 MiB. File contents may
+include secrets or sensitive data from container mounts.
+
+The **Terminal** tab opens one interactive session at a time in a running
+container, using `/bin/sh` by default and the container’s configured user.
+It reports the process exit code when Docker provides it. Closing, leaving
+the tab, or timing out disconnects the terminal; Docker does not guarantee
+that every process started in the session will stop.
+
 Packaged installs set `docker.compose_root` to `/var/lib/hivedenz/compose`.
 Add this setting to existing configs to enable saved stacks. Use a private,
 persistent directory. Each saved stack has its own folder. The browser can
