@@ -74,8 +74,12 @@ provide container inventory and controls, logs, images, and saved Compose stacks
 Dockerz is the only stack executor. The Hivedenz runtime does not need the
 Docker CLI or the Compose plugin.
 
-Set `docker.compose_root` to a private, persistent directory to enable saved
-stacks. Saving a draft does not change Docker. Use **Review deployment** in the
+Packaged installs set `docker.compose_root` to `/var/lib/hivedenz/compose`.
+Add this setting to existing configs to enable saved stacks. Use a private,
+persistent directory. Each saved stack has its own folder. The browser can
+create a draft from scratch, import a local file, or copy a Compose file from
+a direct child folder of the configured root. See the [stack import guide](web/README.md#creating-and-importing-stacks).
+Saving a draft does not change Docker. Use **Review deployment** in the
 browser, or `POST /api/v1/docker/stacks/{project}/preview` with the saved
 `revision`, to check the definition and inspect live resource conflicts. Review
 does not pull images or reserve resources. Deploy revalidates the requested

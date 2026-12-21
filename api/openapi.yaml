@@ -690,6 +690,47 @@ paths:
         "202": { $ref: "#/components/responses/DockerJobAccepted" }
         default: { $ref: "#/components/responses/Error" }
 
+  /docker/compose-sources:
+    get:
+      operationId: listDockerComposeSources
+      description: Lists importable immediate child folders under the configured Compose root. Does not read the YAML or contact Docker.
+      responses:
+        "200":
+          description: Available Compose sources.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [project, filename]
+                      properties:
+                        project: { type: string }
+                        filename: { type: string, enum: [compose.yaml, compose.yml] }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/compose-sources/{project}:
+    parameters:
+      - $ref: "#/components/parameters/DockerProjectName"
+    get:
+      operationId: readDockerComposeSource
+      description: Reads an importable Compose file without creating a draft or contacting Docker. Save the returned YAML as a new draft using the stack endpoint.
+      responses:
+        "200":
+          description: Compose source contents.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [yaml]
+                properties:
+                  yaml: { type: string }
+        default: { $ref: "#/components/responses/Error" }
+
   /docker/stacks:
     get:
       operationId: listDockerStacks

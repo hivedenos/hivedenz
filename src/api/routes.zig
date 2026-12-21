@@ -123,6 +123,9 @@ pub fn register(
     try router.tryPost(stacks_path ++ "/:project/preview", docker_stacks.preview, .{});
     try router.tryPost(stacks_path ++ "/:project/deploy", docker_stacks.deploy, .{});
     try router.tryPost(stacks_path ++ "/:project/teardown", docker_stacks.teardown, .{});
+    const sources_path = docker_base ++ "/compose-sources";
+    try router.tryGet(sources_path, docker_stacks.listSources, .{});
+    try router.tryGet(sources_path ++ "/:project", docker_stacks.readSource, .{});
 
     const docker_jobs = @import("routes/docker/jobs.zig");
     try router.tryGet(docker_jobs.status_path ++ ":id", docker_jobs.handle(.status), .{});

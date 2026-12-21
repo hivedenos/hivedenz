@@ -1,4 +1,4 @@
-import { Alert, Badge, Button, Code, Group, Modal, NativeSelect, Paper, SegmentedControl, Skeleton, Stack, Table, Tabs, Text, Textarea, TextInput, Title } from '@mantine/core';
+import { Alert, Badge, Button, Code, FileButton, Group, Modal, NativeSelect, Paper, SegmentedControl, Skeleton, Stack, Table, Tabs, Text, Textarea, TextInput, Title } from '@mantine/core';
 import { skipToken, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, Pin, Plus, Search } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
@@ -21,7 +21,7 @@ type StackRevision = { project: string; revision: number };
 type AcceptedDeployment = { id: string; revision: number };
 type InventoryState = { isPending: boolean; error: unknown; refetch: () => void };
 type Draft = { project: string; yaml: string; revision: number };
-type EditDraft = (value: Draft | null, expected?: Draft) => void;
+type EditDraft = (value: Draft | null, expected?: Draft | null) => void;
 const composeProject = 'com.docker.compose.project';
 const composeService = 'com.docker.compose.service';
 const stacksPath = '/docker/stacks';
@@ -70,7 +70,7 @@ function DockerQueryState({ pending, error, retry }: { pending: boolean; error: 
   if (pending) return <Stack gap="sm" role="status" aria-label="Loading Docker information"><Skeleton height={36} /><Skeleton height={36} /></Stack>;
   if (!error) return null;
   if (error instanceof ApiError && error.code === 'docker_disabled') return <Alert color="gray" title="Docker is disabled">Docker is not enabled on this Hivedenz server.</Alert>;
-  if (error instanceof ApiError && error.code === 'docker_stack_store_disabled') return <Alert color="gray" title="Managed Compose stacks are disabled">Configure the Compose storage directory on the Hivedenz server to save and deploy stacks.</Alert>;
+  if (error instanceof ApiError && error.code === 'docker_stack_store_disabled') return <Alert color="gray" title="Managed Compose stacks are disabled">Set <Code>docker.compose_root</Code> in the server’s <Code>config.json</Code>, then restart Hivedenz to enable saving and deploying stacks.</Alert>;
   return <Stack gap="xs"><ErrorNotice error={error} /><Group><Button variant="default" onClick={retry}>Try again</Button></Group></Stack>;
 }
 
@@ -180,9 +180,9 @@ export default function DockerManager({ pinApp, dirtyRef }: { pinApp: PinApp; di
     window.addEventListener('beforeunload', warn);
     return () => { dirtyRef.current = false; window.removeEventListener('beforeunload', warn); };
   }, [dirty, dirtyRef]);
-  function updateDraft(key: string, value: Draft | null, expected?: Draft) {
+  function updateDraft(key: string, value: Draft | null, expected?: Draft | null) {
     setDrafts(current => {
-      if (expected && current.get(key) !== expected) return current;
+      if (expected !== undefined && (current.get(key) ?? null) !== expected) return current;
       const next = new Map(current);
       if (value) next.set(key, value);
       else next.delete(key);
@@ -345,7 +345,7 @@ function ExternalStack({ projects, managed, pinApp, ready, pending, error, retry
 
 function ManagedStack({ drafts, updateDraft, managed, inventory, inventoryReady, projects, pinApp, disabled, canDeploy }: {
   drafts: ReadonlyMap<string, Draft>;
-  updateDraft: (project: string, value: Draft | null, expected?: Draft) => void;
+  updateDraft: (project: string, ...args: Parameters<EditDraft>) => void;
   managed: StackSummary[];
   inventory: InventoryState;
   inventoryReady: boolean;
@@ -420,6 +420,60 @@ function ManagedStack({ drafts, updateDraft, managed, inventory, inventoryReady,
   </Stack>;
 }
 
+const localComposeMaxBytes = 192 * 1024;
+
+async function readLocalCompose(file: File) {
+  if (file.size > localComposeMaxBytes) throw new Error('Choose a file no larger than 192 KiB.');
+  const bytes = await file.arrayBuffer().catch(() => { throw new Error('The browser could not read this file. Choose the file again.'); });
+  let yaml: string;
+  try {
+    yaml = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    throw new Error('This file is not valid UTF-8. Choose a UTF-8 YAML file.');
+  }
+  if (!yaml.trim()) throw new Error('This file is empty. Choose a file containing Compose YAML.');
+  return yaml;
+}
+
+function ComposeDraftSources({ disabled, onLoad }: { disabled: boolean; onLoad: (source: File | string) => void }) {
+  const { client, request } = useStorage();
+  const fileReset = useRef<() => void>(null);
+  const [selectedProject, setSelectedProject] = useState('');
+  const sources = useQuery({
+    queryKey: ['docker', 'compose-sources'],
+    queryFn: ({ signal }) => request(client.GET('/docker/compose-sources', { signal })),
+    enabled: false,
+    retry: false,
+    networkMode: 'always',
+  });
+  const items = sources.data?.items;
+  const project = items?.some(item => item.project === selectedProject) ? selectedProject : '';
+  return <Stack gap="xs">
+    <Group gap="xs">
+      <FileButton accept=".yaml,.yml" resetRef={fileReset} onChange={file => {
+        if (!file) return;
+        fileReset.current?.();
+        onLoad(file);
+      }}>
+        {props => <Button {...props} type="button" variant="default" disabled={disabled}>Choose YAML file</Button>}
+      </FileButton>
+      <Button type="button" variant="default" loading={sources.isFetching} disabled={disabled} onClick={() => void sources.refetch()}>
+        {sources.isError ? 'Retry scan' : items ? 'Refresh folders' : 'Scan folders'}
+      </Button>
+    </Group>
+    <Text size="xs" c="dimmed">Local files must be UTF-8 and no larger than 192 KiB.</Text>
+    {sources.isFetching && <Text size="sm" role="status">Scanning server folders…</Text>}
+    <ErrorNotice error={sources.error} />
+    {!sources.isFetching && !sources.isError && items?.length === 0 && <Text size="sm" role="status">No Compose files found in the configured server folders.</Text>}
+    {!sources.isError && !!items?.length && <Group gap="xs" align="end">
+      <NativeSelect label="Compose folder" value={project} onChange={event => setSelectedProject(event.currentTarget.value)}
+        disabled={disabled || sources.isFetching}
+        data={[{ value: '', label: 'Select a folder', disabled: true }, ...items.map(item => ({ value: item.project, label: `${item.project}/${item.filename}` }))]} />
+      <Button type="button" variant="default" disabled={disabled || sources.isFetching || !project} onClick={() => onLoad(project)}>Load from folder</Button>
+    </Group>}
+  </Stack>;
+}
+
 function StackEditor({ saved, summary, draft, containers = [], onChange, disabled, canDeploy, refreshing }: { saved?: StackDetail; summary?: StackSummary; draft?: Draft; containers?: Container[]; onChange: EditDraft; disabled: boolean; canDeploy?: boolean; refreshing?: boolean }) {
   const { client, request } = useStorage();
   const cache = useQueryClient();
@@ -436,10 +490,17 @@ function StackEditor({ saved, summary, draft, containers = [], onChange, disable
   const deploying = latest?.deployment_state === 'deploying';
   const conflict = !!draft && draft.revision !== baseline.revision;
   const validProject = projectPattern.test(form.project);
-  function edit(changes: Partial<Draft>) {
+  function edit(changes: Partial<Draft>, expected?: Draft | null) {
     const next = { ...form, ...changes };
-    onChange(next.project !== baseline.project || next.yaml !== baseline.yaml ? next : null);
+    onChange(next.project !== baseline.project || next.yaml !== baseline.yaml ? next : null, expected);
   }
+  const composeImport = useMutation({
+    gcTime: 0,
+    networkMode: 'always',
+    mutationFn: async (source: File | string) => typeof source === 'string'
+      ? (await request(client.GET('/docker/compose-sources/{project}', { params: { path: { project: source } } }))).yaml
+      : readLocalCompose(source),
+  });
   const save = useMutation({
     mutationFn: (value: Draft) => request(client.PUT('/docker/stacks/{project}', { params: { path: { project: value.project } }, body: { revision: value.revision, yaml: value.yaml } })),
     onSuccess: (detail, submitted) => {
@@ -452,6 +513,18 @@ function StackEditor({ saved, summary, draft, containers = [], onChange, disable
       if (saved) void cache.invalidateQueries({ queryKey: detailKey(saved.project) });
     },
   });
+  function loadCompose(source: File | string) {
+    if (disabled || saved || save.isPending || composeImport.isPending) return;
+    const project = typeof source === 'string' ? source : form.project;
+    const replacesName = !!form.project && form.project !== project;
+    if ((form.yaml || replacesName) && !window.confirm(replacesName
+      ? 'Replace the current stack name and any unsaved Compose YAML?'
+      : 'Replace the unsaved Compose YAML?')) return;
+    composeImport.mutate(source, { onSuccess: yaml => {
+      edit({ project, yaml }, draft ?? null);
+      composeImport.reset();
+    } });
+  }
   const preview = useMutation({
     mutationFn: ({ project, revision }: StackRevision) => request(client.POST('/docker/stacks/{project}/preview', { params: { path: { project } }, body: { revision } })),
     onError: (error, { project }) => {
@@ -484,7 +557,7 @@ function StackEditor({ saved, summary, draft, containers = [], onChange, disable
     },
   });
   if (!saved && save.data && !draft) return <Navigate to={`${managedPath(save.data.project)}?tab=compose`} replace />;
-  const saveDisabled = !draft || !validProject || !form.yaml.trim() || conflict || disabled || refreshing || deploying || deploy.isPending || save.isPending;
+  const saveDisabled = !draft || !validProject || !form.yaml.trim() || conflict || disabled || refreshing || deploying || deploy.isPending || save.isPending || composeImport.isPending;
   const reviewDisabled = !saved || !!draft || !canDeploy || refreshing || deploying || deploy.isPending || !latest || latest.revision !== saved.revision;
   const review = saved && preview.data?.revision === saved.revision ? preview.data : undefined;
   const staleReview = preview.variables != null && preview.variables.revision !== saved?.revision;
@@ -506,18 +579,25 @@ function StackEditor({ saved, summary, draft, containers = [], onChange, disable
   }
   return <Stack>
     {!saved && <BackToStacks />}
-    <div><Title order={saved ? 3 : 2} size="h3">{saved ? 'Edit Compose' : 'New Compose stack'}</Title><Text c="dimmed" size="sm">{saved ? 'Edit the saved Compose file for this stack.' : 'Name the stack and paste its Compose YAML to save a draft.'}</Text></div>
+    <div><Title order={saved ? 3 : 2} size="h3">{saved ? 'Edit Compose' : 'New Compose stack'}</Title><Text c="dimmed" size="sm">{saved ? 'Edit the saved Compose file for this stack.' : 'Paste Compose YAML, choose a local file, or load a Compose file from a server folder.'}</Text></div>
     <div className="compose-editor-grid">
       <form onSubmit={event => { event.preventDefault(); if (!saveDisabled) save.mutate(form); }}>
         <Stack>
-          {!saved && <TextInput required label="Stack name" description="Use up to 64 lowercase letters, digits, hyphens, and underscores. Start with a letter or digit." value={form.project} maxLength={64} onChange={event => edit({ project: event.currentTarget.value })} disabled={save.isPending} error={form.project && !validProject ? 'Enter a valid stack name.' : undefined} />}
-          <Textarea required label="Compose YAML" description="Saving this file does not change running containers." placeholder="services:" className="compose-yaml" value={form.yaml} onChange={event => edit({ yaml: event.currentTarget.value })} rows={11} spellCheck={false} autoCapitalize="off" autoComplete="off" wrap="off" readOnly={save.isPending} />
+          {!saved && <>
+            <ComposeDraftSources disabled={disabled || save.isPending || composeImport.isPending} onLoad={loadCompose} />
+            {composeImport.isPending && <Text size="sm" role="status">Reading Compose YAML…</Text>}
+            {composeImport.error && (typeof composeImport.variables === 'string'
+              ? <ErrorNotice error={composeImport.error} />
+              : <Alert color="red" role="alert" title="Local file could not be loaded">{composeImport.error.message}</Alert>)}
+            <TextInput required label="Stack name" description="Use up to 64 lowercase letters, digits, hyphens, and underscores. Start with a letter or digit." value={form.project} maxLength={64} onChange={event => edit({ project: event.currentTarget.value })} disabled={save.isPending || composeImport.isPending} error={form.project && !validProject ? 'Enter a valid stack name.' : undefined} />
+          </>}
+          <Textarea required label="Compose YAML" description="Saving this file does not change running containers." placeholder="services:" className="compose-yaml" value={form.yaml} onChange={event => edit({ yaml: event.currentTarget.value })} rows={11} spellCheck={false} autoCapitalize="off" autoComplete="off" wrap="off" readOnly={save.isPending || composeImport.isPending} />
           <ErrorNotice error={save.error} />
           {conflict && <Alert color="orange" title="A newer revision was saved">Your changes have been kept. Copy any edits you want to keep, then discard your local changes to load the latest version.</Alert>}
           <Group>
             <Button type="submit" variant={saved ? 'default' : 'filled'} loading={save.isPending} disabled={saveDisabled}>Save draft</Button>
             {saved && <Button disabled={reviewDisabled} onClick={runReview}>Review {redeploy ? 'redeploy' : 'deployment'}</Button>}
-            {draft && <Button variant="subtle" disabled={save.isPending} onClick={() => setDiscard(true)}>Discard edits</Button>}
+            {draft && <Button variant="subtle" disabled={save.isPending || composeImport.isPending} onClick={() => setDiscard(true)}>Discard edits</Button>}
           </Group>
           {saved && !canDeploy && <Text size="sm" c="dimmed">Deployment requires a reachable engine and current stack status. Use Refresh to check again.</Text>}
           {uncertainSubmission ? <Alert color="orange" title="Deployment submission outcome unknown">
@@ -545,7 +625,7 @@ function StackEditor({ saved, summary, draft, containers = [], onChange, disable
       id={acceptedDeployment.id} revision={acceptedDeployment.revision} engineProject={latest.engine_project} containers={containers} />}
     <Modal opened={discard} onClose={() => setDiscard(false)} title="Discard unsaved Compose edits?">
       <Stack><Text size="sm">The saved Compose file and running containers will not change.</Text>
-        <Group justify="end"><Button data-autofocus variant="default" onClick={() => setDiscard(false)}>Keep editing</Button><Button color="red" onClick={() => { onChange(null); save.reset(); setDiscard(false); }}>Discard edits</Button></Group>
+        <Group justify="end"><Button data-autofocus variant="default" onClick={() => setDiscard(false)}>Keep editing</Button><Button color="red" onClick={() => { onChange(null); save.reset(); composeImport.reset(); setDiscard(false); }}>Discard edits</Button></Group>
       </Stack>
     </Modal>
     <Modal centered size="lg" opened={reviewOpen} onClose={closeReview} title={`Review deployment: ${saved?.project ?? 'stack'}`}>

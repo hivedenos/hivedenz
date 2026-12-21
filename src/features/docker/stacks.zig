@@ -8,7 +8,9 @@ const entry_limit = 4096;
 const failure_limit = 1024;
 const header_limit = 12 * failure_limit + 512;
 const project_limit = types.project_name_limit;
-const suffix = ".stack";
+const legacy_suffix = ".stack";
+const record_name = ".hivedenz.stack";
+const source_names = [_][]const u8{ "compose.yaml", "compose.yml" };
 pub const engine_prefix = "hivedenz-";
 const EngineProject = [engine_prefix.len + 32]u8;
 const ProjectKey = [project_limit]u8;
@@ -25,6 +27,7 @@ pub const Summary = struct {
 };
 
 pub const Detail = struct { summary: Summary, yaml: []const u8 };
+pub const Source = struct { project: []const u8, filename: []const u8 };
 
 pub const Action = enum { deploy, teardown };
 
@@ -131,6 +134,8 @@ pub const Store = struct {
             .dir = dir,
             .owner = owner,
         };
+        errdefer allocator.free(self.root);
+        try self.migrateLegacy();
         return self;
     }
 
@@ -146,16 +151,18 @@ pub const Store = struct {
     pub fn list(self: *Store, arena: Allocator) ![]Summary {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        var iter: StackIterator = .{ .inner = self.dir.iterate() };
+        var iter: BoundedIterator = .{ .inner = self.dir.iterate() };
         var items: std.ArrayList(Summary) = .empty;
-        while (try iter.next(self.io)) |project| {
+        while (try self.nextManaged(&iter)) |item| {
+            defer item.dir.close(self.io);
             if (items.items.len == stack_limit) return error.DockerStackLimit;
-            const record = self.openRecord(arena, project) catch |err| switch (err) {
+            const record = self.openRecordIn(arena, item.dir) catch |err| switch (err) {
                 error.DockerStackNotFound => return error.DockerStackStorageUnavailable,
                 else => return err,
             };
             defer record.file.close(self.io);
-            try items.append(arena, self.summary(try arena.dupe(u8, project), record.metadata));
+            const project = try arena.dupe(u8, item.project);
+            try items.append(arena, self.summary(project, record.metadata));
         }
         std.mem.sort(Summary, items.items, {}, struct {
             fn lessThan(_: void, a: Summary, b: Summary) bool {
@@ -163,6 +170,62 @@ pub const Store = struct {
             }
         }.lessThan);
         return items.items;
+    }
+
+    pub fn listSources(self: *Store, arena: Allocator) ![]Source {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        var iter: BoundedIterator = .{ .inner = self.dir.iterate() };
+        var items: std.ArrayList(Source) = .empty;
+        while (try iter.nextProject(self.io)) |project| {
+            const dir = (try self.openProject(project, .read)) orelse continue;
+            defer dir.close(self.io);
+            if (try self.hasRecord(dir)) continue;
+            for (source_names) |filename| {
+                const stat = (try statEntry(self.io, dir, filename)) orelse continue;
+                if (stat.kind != .file) continue;
+                try items.append(arena, .{
+                    .project = try arena.dupe(u8, project),
+                    .filename = filename,
+                });
+                break;
+            }
+        }
+        std.mem.sort(Source, items.items, {}, struct {
+            fn lessThan(_: void, a: Source, b: Source) bool {
+                return std.mem.lessThan(u8, a.project, b.project);
+            }
+        }.lessThan);
+        return items.items;
+    }
+
+    pub fn readSource(self: *Store, arena: Allocator, project: []const u8) ![]const u8 {
+        try validateProject(project);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const dir = (try self.openProject(project, .read)) orelse return error.DockerStackNotFound;
+        defer dir.close(self.io);
+        if (try self.hasRecord(dir)) return error.DockerStackNotFound;
+        for (source_names) |filename| {
+            const opened = (try openRegular(self.io, dir, filename)) orelse continue;
+            defer opened.file.close(self.io);
+            if (opened.stat.size > types.yaml_limit) return error.DockerStackFileTooLarge;
+
+            var bytes = try std.ArrayList(u8).initCapacity(arena, @intCast(opened.stat.size + 1));
+            defer bytes.deinit(arena);
+            var buffer: [4096]u8 = undefined;
+            var reader = opened.file.reader(self.io, &buffer);
+            reader.interface.appendRemaining(arena, &bytes, .limited(types.yaml_limit + 1)) catch |err| return switch (err) {
+                error.StreamTooLong => error.DockerStackFileTooLarge,
+                error.ReadFailed => storageError(reader.err.?),
+                error.OutOfMemory => error.OutOfMemory,
+            };
+            try validateYaml(bytes.items);
+            return bytes.toOwnedSlice(arena);
+        }
+        return error.DockerStackNotFound;
     }
 
     pub fn get(self: *Store, arena: Allocator, project: []const u8) !Detail {
@@ -186,8 +249,7 @@ pub const Store = struct {
     ) !Detail {
         try validateProject(project);
         const key = projectKey(project);
-        if (yaml.len > types.yaml_limit) return error.DockerStackFileTooLarge;
-        if (std.mem.trim(u8, yaml, " \t\r\n").len == 0) return error.DockerStackInvalid;
+        try validateYaml(yaml);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -350,12 +412,96 @@ pub const Store = struct {
     }
 
     fn checkCapacity(self: *Store) !void {
-        var iter: StackIterator = .{ .inner = self.dir.iterate() };
+        var iter: BoundedIterator = .{ .inner = self.dir.iterate() };
         var count: usize = 0;
-        while (try iter.next(self.io)) |_| {
+        while (try self.nextManaged(&iter)) |item| {
+            item.dir.close(self.io);
             count += 1;
             if (count == stack_limit) return error.DockerStackLimit;
         }
+    }
+
+    fn openProject(self: *Store, project: []const u8, access: enum { read, write }) !?Io.Dir {
+        // On Linux an O_PATH descriptor can't be used to fsync a published record.
+        return self.dir.openDir(self.io, project, .{
+            .follow_symlinks = false,
+            .iterate = access == .write,
+        }) catch |err|
+            switch (err) {
+                error.FileNotFound, error.NotDir, error.SymLinkLoop => null,
+                else => storageError(err),
+            };
+    }
+
+    fn ensureProject(self: *Store, project: []const u8) !Io.Dir {
+        self.dir.createDir(self.io, project, .fromMode(0o700)) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return storageError(err),
+        };
+        return (try self.openProject(project, .write)) orelse error.DockerStackStorageUnavailable;
+    }
+
+    fn hasRecord(self: *Store, dir: Io.Dir) !bool {
+        const stat = (try statEntry(self.io, dir, record_name)) orelse return false;
+        if (stat.kind != .file) return error.DockerStackStorageUnavailable;
+        return true;
+    }
+
+    fn nextManaged(
+        self: *Store,
+        iter: *BoundedIterator,
+    ) !?struct { project: []const u8, dir: Io.Dir } {
+        while (try iter.nextProject(self.io)) |project| {
+            const dir = (try self.openProject(project, .read)) orelse continue;
+            errdefer dir.close(self.io);
+            if (try self.hasRecord(dir)) return .{ .project = project, .dir = dir };
+            dir.close(self.io);
+        }
+        return null;
+    }
+
+    fn migrateLegacy(self: *Store) !void {
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+
+        // Moving entries while iterating could skip legacy files on some filesystems.
+        var paths: std.ArrayList([]const u8) = .empty;
+        var iter: BoundedIterator = .{ .inner = self.dir.iterate() };
+        while (try iter.next(self.io)) |entry| {
+            if (!std.mem.endsWith(u8, entry.name, legacy_suffix)) continue;
+            const project = entry.name[0 .. entry.name.len - legacy_suffix.len];
+            types.validateProject(project) catch continue;
+            try paths.append(arena, try arena.dupe(u8, entry.name));
+        }
+        for (paths.items) |path| try self.moveLegacy(path);
+    }
+
+    fn moveLegacy(self: *Store, path: []const u8) !void {
+        const old = (try openRegular(self.io, self.dir, path)) orelse
+            return error.DockerStackStorageUnavailable;
+        defer old.file.close(self.io);
+
+        const dir = try self.ensureProject(path[0 .. path.len - legacy_suffix.len]);
+        defer dir.close(self.io);
+        self.dir.hardLink(path, dir, record_name, self.io, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.PathAlreadyExists => {
+                // A restart may find both names. Only the same inode proves this move started.
+                const target = (try openRegular(self.io, dir, record_name)) orelse
+                    return error.DockerStackStorageUnavailable;
+                defer target.file.close(self.io);
+                if (!(try sameInode(old.file, target.file))) {
+                    return error.DockerStackStorageUnavailable;
+                }
+            },
+            else => return storageError(err),
+        };
+        // Persist the new name and its parent before removing the old name.
+        old.file.sync(self.io) catch |err| return storageError(err);
+        try syncDir(self.io, dir);
+        try syncDir(self.io, self.dir);
+        self.dir.deleteFile(self.io, path) catch |err| return storageError(err);
+        try syncDir(self.io, self.dir);
     }
 
     fn openReadyRecord(self: *Store, arena: Allocator, project: []const u8, revision: u32) !Record {
@@ -367,21 +513,21 @@ pub const Store = struct {
     }
 
     fn openRecord(self: *Store, arena: Allocator, project: []const u8) !Record {
-        var path_buf: [project_limit + suffix.len]u8 = undefined;
-        const path = recordPath(project, &path_buf);
-        const stat = self.dir.statFile(self.io, path, .{ .follow_symlinks = false }) catch |err|
-            return switch (err) {
-                error.FileNotFound => error.DockerStackNotFound,
-                else => storageError(err),
-            };
-        if (stat.kind != .file or stat.size > header_limit + 2 * types.yaml_limit) {
+        const dir = (try self.openProject(project, .read)) orelse return error.DockerStackNotFound;
+        defer dir.close(self.io);
+        return self.openRecordIn(arena, dir);
+    }
+
+    fn openRecordIn(self: *Store, arena: Allocator, dir: Io.Dir) !Record {
+        const opened = (try openRegular(self.io, dir, record_name)) orelse {
+            if (try self.hasRecord(dir)) return error.DockerStackStorageUnavailable;
+            return error.DockerStackNotFound;
+        };
+        const file = opened.file;
+        errdefer file.close(self.io);
+        if (opened.stat.size > header_limit + 2 * types.yaml_limit) {
             return error.DockerStackStorageUnavailable;
         }
-        const file = self.dir.openFile(self.io, path, .{
-            .follow_symlinks = false,
-            .allow_directory = false,
-        }) catch |err| return storageError(err);
-        errdefer file.close(self.io);
 
         var header: [header_limit]u8 = undefined;
         const count = file.readPositionalAll(self.io, &header, 0) catch |err|
@@ -395,7 +541,7 @@ pub const Store = struct {
         if (!validMetadata(metadata)) return error.DockerStackStorageUnavailable;
         // Only Dockerz records can have an applied snapshot, even before the flag was added.
         if (metadata.applied_yaml_len != 0) metadata.migration_complete = true;
-        const draft_len = stat.size -| (draft_offset + metadata.applied_yaml_len);
+        const draft_len = opened.stat.size -| (draft_offset + metadata.applied_yaml_len);
         if (draft_len == 0 or draft_len > types.yaml_limit) return error.DockerStackStorageUnavailable;
         return .{
             .file = file,
@@ -415,9 +561,13 @@ pub const Store = struct {
         var header = metadata;
         header.applied_yaml_len = yaml.applied.len;
         std.debug.assert(validMetadata(header));
-        var path_buf: [project_limit + suffix.len]u8 = undefined;
-        const path = recordPath(project, &path_buf);
-        var target = self.dir.createFileAtomic(self.io, path, .{
+        const dir = if (replace)
+            (try self.openProject(project, .write)) orelse return error.DockerStackStorageUnavailable
+        else
+            try self.ensureProject(project);
+        defer dir.close(self.io);
+        if (!replace) try syncDir(self.io, self.dir);
+        var target = dir.createFileAtomic(self.io, record_name, .{
             .permissions = .fromMode(0o600),
             .replace = replace,
         }) catch |err| return storageError(err);
@@ -440,24 +590,26 @@ pub const Store = struct {
                 else => storageError(err),
             };
         }
-        // On Linux the filesystem sync uses the native descriptor for either a file or directory.
-        const directory: Io.File = .{ .handle = self.dir.handle, .flags = .{ .nonblocking = false } };
-        directory.sync(self.io) catch |err| return storageError(err);
+        try syncDir(self.io, dir);
     }
 };
 
-const StackIterator = struct {
+const BoundedIterator = struct {
     inner: Io.Dir.Iterator,
     scanned: usize = 0,
 
-    fn next(self: *StackIterator, io: Io) !?[]const u8 {
-        while (self.inner.next(io) catch |err| return storageError(err)) |entry| {
-            self.scanned += 1;
-            if (self.scanned > entry_limit) return error.DockerStackLimit;
-            if (!std.mem.endsWith(u8, entry.name, suffix)) continue;
-            const project = entry.name[0 .. entry.name.len - suffix.len];
-            types.validateProject(project) catch continue;
-            return project;
+    fn next(self: *BoundedIterator, io: Io) !?Io.Dir.Entry {
+        const entry = (self.inner.next(io) catch |err| return storageError(err)) orelse return null;
+        if (self.scanned == entry_limit) return error.DockerStackLimit;
+        self.scanned += 1;
+        return entry;
+    }
+
+    fn nextProject(self: *BoundedIterator, io: Io) !?[]const u8 {
+        while (try self.next(io)) |entry| {
+            if (entry.kind != .directory and entry.kind != .unknown) continue;
+            types.validateProject(entry.name) catch continue;
+            return entry.name;
         }
         return null;
     }
@@ -470,12 +622,68 @@ fn storageError(err: anyerror) anyerror {
     };
 }
 
-fn recordPath(project: []const u8, buffer: *[project_limit + suffix.len]u8) []const u8 {
-    return std.fmt.bufPrint(buffer, "{s}" ++ suffix, .{project}) catch unreachable;
+fn statEntry(io: Io, dir: Io.Dir, path: []const u8) !?Io.File.Stat {
+    return dir.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => storageError(err),
+    };
+}
+
+fn openRegular(io: Io, dir: Io.Dir, path: []const u8) !?struct {
+    file: Io.File,
+    stat: Io.File.Stat,
+} {
+    const entry = (try statEntry(io, dir, path)) orelse return null;
+    if (entry.kind != .file) return null;
+    // O_NONBLOCK prevents waiting on a FIFO swapped in after lstat.
+    const descriptor = std.posix.openat(dir.handle, path, .{
+        .NOFOLLOW = true,
+        .NONBLOCK = true,
+        .NOCTTY = true,
+        .CLOEXEC = true,
+    }, 0) catch |err| switch (err) {
+        error.FileNotFound, error.SymLinkLoop, error.IsDir, error.NoDevice => return null,
+        else => return storageError(err),
+    };
+    const file: Io.File = .{ .handle = descriptor, .flags = .{ .nonblocking = true } };
+    errdefer file.close(io);
+    const stat = file.stat(io) catch |err| return storageError(err);
+    if (stat.kind != .file) {
+        file.close(io);
+        return null;
+    }
+    return .{ .file = file, .stat = stat };
+}
+
+fn sameInode(old_file: Io.File, new_file: Io.File) !bool {
+    const linux = std.os.linux;
+    var old: linux.Statx = undefined;
+    var new: linux.Statx = undefined;
+    const flags = linux.AT.EMPTY_PATH;
+    const mask: linux.STATX = .{ .INO = true };
+    if (linux.errno(linux.statx(old_file.handle, "", flags, mask, &old)) != .SUCCESS or
+        linux.errno(linux.statx(new_file.handle, "", flags, mask, &new)) != .SUCCESS or
+        !old.mask.INO or !new.mask.INO)
+    {
+        return error.DockerStackStorageUnavailable;
+    }
+    return old.ino == new.ino and old.dev_major == new.dev_major and old.dev_minor == new.dev_minor;
+}
+
+fn syncDir(io: Io, dir: Io.Dir) !void {
+    // Linux fsync accepts an open directory descriptor.
+    const directory: Io.File = .{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
+    directory.sync(io) catch |err| return storageError(err);
 }
 
 fn validateProject(project: []const u8) !void {
     types.validateProject(project) catch return error.DockerStackInvalid;
+}
+
+fn validateYaml(yaml: []const u8) !void {
+    if (yaml.len > types.yaml_limit) return error.DockerStackFileTooLarge;
+    if (!std.unicode.utf8ValidateSlice(yaml)) return error.DockerStackInvalid;
+    if (std.mem.trim(u8, yaml, " \t\r\n").len == 0) return error.DockerStackInvalid;
 }
 
 fn projectKey(project: []const u8) ProjectKey {
@@ -560,7 +768,11 @@ test "Compose stack drafts persist exact bytes and reject stale edits" {
         const saved = try store.save(arena, "example", 0, original);
         try testing.expectEqual(1, saved.summary.revision);
         try testing.expect(std.mem.startsWith(u8, &saved.summary.engine_project, engine_prefix));
-        const permissions = (try store.dir.statFile(testing.io, "example.stack", .{})).permissions;
+        const permissions = (try store.dir.statFile(
+            testing.io,
+            "example/" ++ record_name,
+            .{},
+        )).permissions;
         try testing.expectEqual(0o600, permissions.toMode() & 0o777);
         try testing.expectEqual(0o700, (try store.dir.stat(testing.io)).permissions.toMode() & 0o777);
         break :engine saved.summary.engine_project;
@@ -649,9 +861,9 @@ test "Compose store ignores abandoned writes and marks interrupted claims unknow
         try store.finish("example", 1, .deploy, null, "Cleanup incomplete.");
         _ = try store.save(arena, "example", 1, "services:\n  changed: {}\n");
         _ = try store.begin(arena, "example", 2, .deploy);
-        // A crash before rename can leave a partial staging file without the record suffix.
+        // A crash before rename can leave a partial staging file alongside the record.
         try store.dir.writeFile(testing.io, .{
-            .sub_path = "eb8433cdcdd41fb9",
+            .sub_path = "example/eb8433cdcdd41fb9",
             .data = "{\"partial\"",
         });
     }
@@ -680,16 +892,16 @@ test "Compose legacy records never use their draft as an applied snapshot" {
     defer request.deinit();
     const arena = request.allocator();
     const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
-    const store = try Store.init(testing.allocator, testing.io, root);
-    defer store.deinit();
 
     const legacy_draft = "services:\n  legacy: {}\n";
-    try store.dir.writeFile(testing.io, .{
+    try tmp.dir.writeFile(testing.io, .{
         .sub_path = "legacy.stack",
         .data = "{\"engine_project\":\"hivedenz-0123456789abcdef0123456789abcdef\"," ++
             "\"revision\":3,\"deployed_revision\":3,\"deployment_state\":\"succeeded\"," ++
             "\"deployment_error\":null}\n" ++ legacy_draft,
     });
+    const store = try Store.init(testing.allocator, testing.io, root);
+    defer store.deinit();
     const old = try store.get(arena, "legacy");
     try testing.expectEqualStrings(legacy_draft, old.yaml);
     try testing.expectEqual(@as(?u32, 3), old.summary.deployed_revision);
@@ -715,19 +927,34 @@ test "Compose Dockerz records without a migration flag keep it after teardown" {
     defer request.deinit();
     const arena = request.allocator();
     const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const applied = "services: {}\n";
+    const draft = "services:\n  web: {}\n";
+    const seed = "services:\n  untouched: {}\n";
+    const engine_project = "hivedenz-0123456789abcdef0123456789abcdef";
+    const legacy = try arena.print(
+        "{{\"engine_project\":\"{s}\"," ++
+            "\"revision\":2,\"deployed_revision\":1,\"deployment_state\":\"succeeded\"," ++
+            "\"deployment_error\":null,\"applied_yaml_len\":{d}}}\n{s}{s}",
+        .{ engine_project, applied.len, draft, applied },
+    );
+    try tmp.dir.createDir(testing.io, "web", .fromMode(0o700));
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "web/compose.yaml", .data = seed });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "web.stack", .data = legacy });
+    {
+        const store = try Store.init(testing.allocator, testing.io, root);
+        defer store.deinit();
+        try testing.expectEqualStrings(legacy, try readFixture(tmp.dir, arena, "web/" ++ record_name));
+        try testing.expectEqualStrings(seed, try readFixture(tmp.dir, arena, "web/compose.yaml"));
+        try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "web.stack", .{}));
+        const items = try store.list(arena);
+        try testing.expectEqual(1, items.len);
+        try testing.expectEqualStrings(engine_project, &items[0].engine_project);
+        try testing.expectEqual(2, items[0].revision);
+        try testing.expectEqual(@as(?u32, 1), items[0].deployed_revision);
+    }
     const store = try Store.init(testing.allocator, testing.io, root);
     defer store.deinit();
-
-    const applied = "services: {}\n";
-    try store.dir.writeFile(testing.io, .{
-        .sub_path = "web.stack",
-        .data = try arena.print(
-            "{{\"engine_project\":\"hivedenz-0123456789abcdef0123456789abcdef\"," ++
-                "\"revision\":2,\"deployed_revision\":1,\"deployment_state\":\"succeeded\"," ++
-                "\"deployment_error\":null,\"applied_yaml_len\":{d}}}\n{s}{s}",
-            .{ applied.len, "services:\n  web: {}\n", applied },
-        ),
-    });
+    try testing.expectEqualStrings(draft, (try store.get(arena, "web")).yaml);
     const down = try store.begin(arena, "web", 2, .teardown);
     try testing.expect(down.deployment.migration_complete);
     try testing.expectEqualStrings(applied, down.deployment.yaml);
@@ -749,9 +976,150 @@ test "Compose deployment outcome storage failure releases the in-memory claim" {
 
     _ = try store.save(arena, "web", 0, "services: {}\n");
     _ = try store.begin(arena, "web", 1, .deploy);
-    try store.dir.rename("web.stack", store.dir, "offline", testing.io);
+    try store.dir.rename("web/" ++ record_name, store.dir, "offline", testing.io);
     try testing.expectError(error.DockerStackNotFound, store.finish("web", 1, .deploy, null, null));
-    try store.dir.rename("offline", store.dir, "web.stack", testing.io);
+    try store.dir.rename("offline", store.dir, "web/" ++ record_name, testing.io);
     const detail = try store.get(arena, "web");
     try testing.expectEqual(.unknown, detail.summary.deployment_state);
+}
+
+fn readFixture(dir: Io.Dir, arena: Allocator, path: []const u8) ![]const u8 {
+    return dir.readFileAlloc(testing.io, path, arena, .limited(4096));
+}
+
+test "Compose migration preserves independent collisions and resumes matching hard links" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var request = std.heap.ArenaAllocator.init(testing.allocator);
+    defer request.deinit();
+    const arena = request.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const legacy = "{\"engine_project\":\"hivedenz-0123456789abcdef0123456789abcdef\"," ++
+        "\"revision\":1,\"deployed_revision\":null,\"deployment_state\":\"idle\"," ++
+        "\"deployment_error\":null}\nservices: {}\n";
+    const seed = "# source untouched\n";
+    try tmp.dir.createDir(testing.io, "web", .fromMode(0o700));
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "web/compose.yml", .data = seed });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "web.stack", .data = legacy });
+    // Even identical bytes at two names do not prove a move started.
+    const target = "web/" ++ record_name;
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = target, .data = legacy });
+    try testing.expectError(
+        error.DockerStackStorageUnavailable,
+        Store.init(testing.allocator, testing.io, root),
+    );
+    try testing.expectEqualStrings(legacy, try readFixture(tmp.dir, arena, "web.stack"));
+    try testing.expectEqualStrings(legacy, try readFixture(tmp.dir, arena, target));
+    try testing.expectEqualStrings(seed, try readFixture(tmp.dir, arena, "web/compose.yml"));
+
+    try tmp.dir.rename(target, tmp.dir, "backup", testing.io);
+    try tmp.dir.hardLink("web.stack", tmp.dir, target, testing.io, .{});
+    const store = try Store.init(testing.allocator, testing.io, root);
+    defer store.deinit();
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "web.stack", .{}));
+    try testing.expectEqualStrings(legacy, try readFixture(tmp.dir, arena, target));
+    try testing.expectEqualStrings(legacy, try readFixture(tmp.dir, arena, "backup"));
+    try testing.expectEqualStrings("services: {}\n", (try store.get(arena, "web")).yaml);
+}
+
+test "Compose sources are immediate regular files and remain untouched when imported" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var request = std.heap.ArenaAllocator.init(testing.allocator);
+    defer request.deinit();
+    const arena = request.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const store = try Store.init(testing.allocator, testing.io, root);
+    defer store.deinit();
+
+    for ([_][]const u8{ "nested/web", "Invalid", "fallback", "preferred", "pipe" }) |path| {
+        try tmp.dir.createDirPath(testing.io, path);
+    }
+    const yaml = "# café\nservices: {}\n";
+    const yml = "# fallback\nservices: {}\n";
+    const yaml_paths = [_][]const u8{
+        "Invalid/compose.yaml",
+        "nested/web/compose.yaml",
+        "preferred/compose.yaml",
+    };
+    for (yaml_paths) |path| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = yaml });
+    }
+    for ([_][]const u8{ "fallback/compose.yml", "preferred/compose.yml" }) |path| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = yml });
+    }
+    try tmp.dir.symLink(testing.io, "preferred", "linked", .{ .is_directory = true });
+    try tmp.dir.symLink(testing.io, "compose.yml", "fallback/compose.yaml", .{});
+    const linux = std.os.linux;
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.mknodat(
+        tmp.dir.handle,
+        "pipe/compose.yaml",
+        linux.S.IFIFO | 0o600,
+        0,
+    )));
+
+    const sources = try store.listSources(arena);
+    try testing.expectEqual(2, sources.len);
+    try testing.expectEqualStrings("fallback", sources[0].project);
+    try testing.expectEqualStrings("compose.yml", sources[0].filename);
+    try testing.expectEqualStrings("preferred", sources[1].project);
+    try testing.expectEqualStrings("compose.yaml", sources[1].filename);
+    try testing.expectEqualStrings(yml, try store.readSource(arena, "fallback"));
+    try testing.expectEqualStrings(yaml, try store.readSource(arena, "preferred"));
+    for ([_][]const u8{ "linked", "nested", "pipe" }) |project| {
+        try testing.expectError(error.DockerStackNotFound, store.readSource(arena, project));
+    }
+    try testing.expectError(error.DockerStackInvalid, store.readSource(arena, "../preferred"));
+
+    const copied = try store.readSource(arena, "preferred");
+    _ = try store.save(arena, "preferred", 0, copied);
+    try testing.expectError(error.DockerStackNotFound, store.readSource(arena, "preferred"));
+    try testing.expectError(error.DockerStackRevisionConflict, store.save(arena, "preferred", 0, yml));
+    try testing.expectEqualStrings(yaml, (try store.get(arena, "preferred")).yaml);
+    const remaining = try store.listSources(arena);
+    try testing.expectEqual(1, remaining.len);
+    try testing.expectEqualStrings("fallback", remaining[0].project);
+    try testing.expectEqualStrings(yaml, try readFixture(tmp.dir, arena, "preferred/compose.yaml"));
+    try testing.expectEqualStrings(yml, try readFixture(tmp.dir, arena, "preferred/compose.yml"));
+}
+
+test "Compose source reads reject invalid encoding and enforce the YAML byte limit" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var request = std.heap.ArenaAllocator.init(testing.allocator);
+    defer request.deinit();
+    const arena = request.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const store = try Store.init(testing.allocator, testing.io, root);
+    defer store.deinit();
+
+    try tmp.dir.createDir(testing.io, "web", .fromMode(0o700));
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "web/compose.yml", .data = "services: {}\n" });
+    const path = "web/compose.yaml";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = "bad \xff" });
+    try testing.expectError(error.DockerStackInvalid, store.readSource(arena, "web"));
+    const bytes = try arena.alloc(u8, types.yaml_limit + 1);
+    @memset(bytes, 'x');
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = bytes[0..types.yaml_limit] });
+    try testing.expectEqualStrings(bytes[0..types.yaml_limit], try store.readSource(arena, "web"));
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = bytes });
+    try testing.expectError(error.DockerStackFileTooLarge, store.readSource(arena, "web"));
+}
+
+test "Compose source discovery bounds scanning even when entries are not projects" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var request = std.heap.ArenaAllocator.init(testing.allocator);
+    defer request.deinit();
+    const arena = request.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const store = try Store.init(testing.allocator, testing.io, root);
+    defer store.deinit();
+
+    for (0..entry_limit) |index| {
+        var buffer: [32]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buffer, "ignore-{d}.txt", .{index});
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = "" });
+    }
+    try testing.expectError(error.DockerStackLimit, store.listSources(arena));
 }

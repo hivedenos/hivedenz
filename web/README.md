@@ -72,7 +72,7 @@ Open `http://localhost:5882/` unless the config changes the port. The daemon bin
 
 ## Docker Manager
 
-The packaged `config.json` enables Docker Manager using `/var/run/docker.sock`. In an existing config without a `docker` object, add one and restart Hivedenz. Set `"docker": null` to disable Docker Manager. This example also enables saved Compose stacks via the optional `compose_root`:
+The packaged `config.json` enables Docker Manager using `/var/run/docker.sock` and stores Compose stacks under `/var/lib/hivedenz/compose`. If your existing `/etc/hivedenz/config.json` lacks `docker.compose_root`, add it to the `docker` object and restart Hivedenz. Add the entire object if it is missing, or set `"docker": null` to disable Docker Manager.
 
 ```json
 {
@@ -102,6 +102,14 @@ On **Stacks**, runtime status is separate from the last deployment result. Use *
 On **Disk usage**, **No references found** describes the current inventory, not whether the data is safe to remove. Cleanup is disabled when the required inventory cannot be verified, including when Docker returns volume inventory warnings. Bulk cleanup shows candidates by name and requires a new review if that list changes. **Prune all unused local volumes** queues a background job for both named and anonymous volumes. The page shows its status and refreshes the volume list when it finishes. Volumes referenced by any container, even a stopped one, are kept. Docker applies its prune rules to the live host, so the final deletion list can differ. Check detached volumes for application data and backups before removing them. API clients should follow the `Location` header from the `202 Accepted` response to get the prune result.
 
 Use **Pin web app** on a stack’s service or a container to add a shortcut to the desktop. Docker’s published TCP bindings are hints. Enter the full HTTP or HTTPS URL your browser can reach, including any reverse proxy path. The shortcut is saved only in the current browser for this Hivedenz address. You can also add shortcuts directly from **Pinned apps** on the desktop.
+
+### Creating and importing stacks
+
+In **Docker Manager → Stacks → New stack**, name the stack and paste its YAML, choose a local YAML file, or load a Compose file from a folder on the Hivedenz server. For folder import, put a `compose.yaml` or `compose.yml` in a direct child folder of `docker.compose_root` (for example, `/var/lib/hivedenz/compose/immich/compose.yaml`). Use a valid stack name for the folder. If both files are present, Hivedenz prefers `compose.yaml`.
+
+Loading an import fills the editor without saving or changing Docker. **Save draft** creates the managed copy and leaves the original file untouched. Edit the managed copy in Hivedenz; changes to the original file do not sync. Review the saved draft before deploying it.
+
+Hivedenz keeps saved revisions and deployment state together in a private record inside each stack’s folder. Existing root-level stack records move into their named folders when Hivedenz opens the store. Back up the Compose root before upgrading; an older release will not find the relocated records at their new paths.
 
 ### Supported stack YAML
 

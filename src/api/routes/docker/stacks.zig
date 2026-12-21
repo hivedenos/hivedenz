@@ -28,6 +28,21 @@ pub fn save(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     try http.writeJson(res, 200, StackJson{ .summary = detail.summary, .yaml = detail.yaml });
 }
 
+pub fn listSources(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    const store = app.docker.stacks orelse return error.DockerStackStoreDisabled;
+    try http.writeJson(res, 200, .{ .items = try store.listSources(req.arena) });
+}
+
+pub fn readSource(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    const store = app.docker.stacks orelse return error.DockerStackStoreDisabled;
+    const project = try http.pathParam(req, "project");
+    const yaml = store.readSource(req.arena, project) catch |err| switch (err) {
+        error.DockerStackNotFound => return error.DockerComposeSourceNotFound,
+        else => return err,
+    };
+    try http.writeJson(res, 200, .{ .yaml = yaml });
+}
+
 pub fn preview(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     return previewService(&app.docker, req, res);
 }

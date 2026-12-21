@@ -361,6 +361,7 @@ pub fn from(res: *httpz.Response, err: anyerror) void {
         error.DockerStackStoreDisabled => send(res, 503, "docker_stack_store_disabled", "Configure docker.compose_root to save and deploy Compose stacks."),
         error.DockerStackStorageUnavailable => send(res, 503, "docker_stack_storage_unavailable", "Cannot access saved stacks. Check the configured Compose directory."),
         error.DockerStackNotFound => send(res, 404, "docker_stack_not_found", "Saved Compose stack not found."),
+        error.DockerComposeSourceNotFound => send(res, 404, "docker_compose_source_not_found", "The Compose source is no longer available to import. Refresh the folder list."),
         error.DockerStackRevisionConflict => send(res, 409, "docker_stack_revision_conflict", "This stack changed since it was opened. Compare your edits with the current saved revision."),
         error.DockerStackDeploying => send(res, 409, "docker_stack_deploying", "A stack operation is already in progress."),
         error.DockerStackLimit => send(res, 409, "docker_stack_limit", "The saved Compose stack or revision limit has been reached."),
