@@ -31,7 +31,12 @@ fn loadDeployment(
 
 pub const Issue = struct { code: []const u8, message: []const u8, path: ?[]const u8 = null };
 
-const VariableFinding = struct { name: []const u8, required: bool, missing: bool };
+const VariableFinding = struct {
+    name: []const u8,
+    required: bool,
+    missing: bool,
+    default_value: ?[]const u8 = null,
+};
 const Inspection = struct {
     variables: []const VariableFinding,
     issues: []const Issue,
@@ -81,16 +86,26 @@ const VariableScan = struct {
     arena: Allocator,
     items: std.StringArrayHashMapUnmanaged(VariableFinding) = .empty,
 
-    fn visit(context: *anyopaque, name: []const u8, required: bool, missing: bool) !void {
+    fn visit(context: *anyopaque, name: []const u8, required: bool, missing: bool, fallback: ?[]const u8) !void {
         const self: *VariableScan = @ptrCast(@alignCast(context));
         const entry = try self.items.getOrPut(self.arena, name);
         if (!entry.found_existing) {
             const stable_name = try self.arena.dupe(u8, name);
             entry.key_ptr.* = stable_name;
-            entry.value_ptr.* = .{ .name = stable_name, .required = required, .missing = missing };
+            entry.value_ptr.* = .{
+                .name = stable_name,
+                .required = required,
+                .missing = missing,
+                .default_value = if (fallback) |value| try self.arena.dupe(u8, value) else null,
+            };
         } else {
             entry.value_ptr.required = entry.value_ptr.required or required;
             entry.value_ptr.missing = entry.value_ptr.missing or missing;
+            if (entry.value_ptr.default_value) |previous| {
+                if (fallback == null or !std.mem.eql(u8, previous, fallback.?)) {
+                    entry.value_ptr.default_value = null;
+                }
+            }
         }
     }
 };
@@ -148,6 +163,7 @@ test "Compose variable inspection follows active branches and agrees with deploy
         \\services:
         \\  web:
         \\    image: "nginx:${TAG:-${FALLBACK:?set a tag}}"
+        \\    container_name: "${CONTAINER_NAME:-my-nginx}"
         \\    x-unused: $EXTENSION
         \\    environment:
         \\      $KEY: "${TZ}"
@@ -155,20 +171,25 @@ test "Compose variable inspection follows active branches and agrees with deploy
         \\      SECOND: "${ANOTHER}${THIRD}"
         \\      LITERAL: "$$ESCAPED"
         \\      CONDITIONAL: "${ENABLE:+$NESTED}"
+        \\      DEFAULTS: "${MODE-default}:${MODE:-default}:${DIFFERENT:-one}:${DIFFERENT:-two}"
     ;
     const empty = try inspectDefinition(arena, yaml, &.{});
     try testing.expectEqualDeep(@as([]const VariableFinding, &.{
-        .{ .name = "TAG", .required = false, .missing = false },
+        .{ .name = "TAG", .required = false, .missing = false, .default_value = "${FALLBACK:?set a tag}" },
         .{ .name = "FALLBACK", .required = true, .missing = true },
+        .{ .name = "CONTAINER_NAME", .required = false, .missing = false, .default_value = "my-nginx" },
         .{ .name = "TZ", .required = true, .missing = true },
         .{ .name = "ANOTHER", .required = true, .missing = true },
         .{ .name = "THIRD", .required = true, .missing = true },
         .{ .name = "ENABLE", .required = false, .missing = false },
+        .{ .name = "MODE", .required = false, .missing = false, .default_value = "default" },
+        .{ .name = "DIFFERENT", .required = false, .missing = false },
     }), empty.variables);
     try testing.expectEqual(0, empty.issues.len);
 
     const bindings: []const compose.Variable = &.{
         .{ .name = "TAG", .value = "stable" },
+        .{ .name = "MODE", .value = "private-binding" },
         .{ .name = "TZ", .value = "Etc/UTC" },
         .{ .name = "ANOTHER", .value = "" },
         .{ .name = "THIRD", .value = "$LITERAL" },
@@ -180,6 +201,9 @@ test "Compose variable inspection follows active branches and agrees with deploy
     for (filled.variables) |finding| {
         try testing.expect(!finding.missing);
         try testing.expect(!std.mem.eql(u8, finding.name, "FALLBACK"));
+        if (std.mem.eql(u8, finding.name, "MODE")) {
+            try testing.expectEqualStrings("default", finding.default_value.?);
+        }
     }
 
     var deployed = try load(testing.allocator, .{
@@ -193,9 +217,16 @@ test "Compose variable inspection follows active branches and agrees with deploy
     defer deployed.deinit();
     const web = deployed.value.services[0];
     try testing.expectEqualStrings("nginx:stable", web.image);
+    try testing.expectEqualStrings("my-nginx", web.container_name.?);
     try testing.expectEqualStrings("$LITERAL", web.environment[2].value.?);
     try testing.expectEqualStrings("$ESCAPED", web.environment[3].value.?);
     try testing.expectEqualStrings("a: #b", web.environment[4].value.?);
+
+    const duplicate = "services:\n  web:\n    image: nginx\n    container_name: shared-name\n" ++
+        "  other:\n    image: nginx\n    container_name: shared-name\n";
+    const invalid = try inspectDefinition(arena, duplicate, &.{});
+    try testing.expectEqualStrings("DuplicateContainerNames", invalid.issues[0].message);
+    try testing.expectEqual(0, invalid.removals.len);
 }
 
 test "Compose inspection reports unsupported fields across scopes even with missing variables" {
@@ -209,7 +240,7 @@ test "Compose inspection reports unsupported fields across scopes even with miss
         \\    file: /ignored
         \\services:
         \\  a:
-        \\    container_name: a
+        \\    pull_policy: always
         \\    healthcheck:
         \\      test: [CMD, true]
         \\    environment:
@@ -250,7 +281,7 @@ test "Compose inspection reports unsupported fields across scopes even with miss
     ;
     const expected_paths: []const []const u8 = &.{
         "secrets",
-        "services.a.container_name",
+        "services.a.pull_policy",
         "services.a.healthcheck",
         "services.a.networks.default.priority",
         "services.a.depends_on.b.custom",
@@ -295,13 +326,14 @@ test "Compose removal ranges preserve supported YAML and shared list prefixes" {
         "# Café — supported content\r\n" ++
         "services:\r\n" ++
         "  web:\r\n" ++
-        "    container_name: demo # removed with the field\r\n" ++
+        "    pull_policy: always # removed with the field\r\n" ++
         "    build:\r\n" ++
         "      context: .\r\n" ++
         "      # Nested comment\r\n" ++
         "      dockerfile: Dockerfile\r\n" ++
         "    # Keep this image comment\r\n" ++
         "    image: 'nginx:stable'\r\n" ++
+        "    container_name: custom-web\r\n" ++
         "    ports:\r\n" ++
         "      - mode: ingress\r\n" ++
         "        target: 80\r\n" ++
@@ -317,6 +349,7 @@ test "Compose removal ranges preserve supported YAML and shared list prefixes" {
         "  web:\r\n" ++
         "    # Keep this image comment\r\n" ++
         "    image: 'nginx:stable'\r\n" ++
+        "    container_name: custom-web\r\n" ++
         "    ports:\r\n" ++
         "      - \r\n" ++
         "        target: 80\r\n" ++
@@ -413,9 +446,30 @@ fn externalVolume(project: ?compose.Project, name: []const u8) bool {
     return false;
 }
 
-fn hasService(project: compose.Project, name: []const u8) bool {
-    for (project.services) |service| if (std.mem.eql(u8, service.name, name)) return true;
-    return false;
+fn findService(project: ?compose.Project, name: []const u8) ?compose.Service {
+    const model = project orelse return null;
+    for (model.services) |service| if (std.mem.eql(u8, service.name, name)) return service;
+    return null;
+}
+
+fn isReplacementBackup(name: []const u8, service: ?compose.Service) bool {
+    const normalized = std.mem.trimStart(u8, name, "/");
+    if (!std.mem.endsWith(u8, normalized, "-dockerz-rollback")) return false;
+    // A configured live container can use the suffix itself; its backup appends it again.
+    const expected = if (service) |item| item.container_name else null;
+    return !std.mem.eql(u8, expected orelse "", normalized);
+}
+
+test "Compose replacement backups distinguish custom names using the recovery suffix" {
+    const service: compose.Service = .{
+        .name = "web",
+        .image = "nginx",
+        .container_name = "web-dockerz-rollback",
+        .networks = &.{},
+    };
+    try std.testing.expect(!isReplacementBackup("/web-dockerz-rollback", service));
+    try std.testing.expect(isReplacementBackup("/web-dockerz-rollback-dockerz-rollback", service));
+    try std.testing.expect(isReplacementBackup("/project-web-1-dockerz-rollback", null));
 }
 
 fn addName(a: Allocator, names: *std.StringHashMapUnmanaged(void), name: []const u8) !void {
@@ -423,7 +477,14 @@ fn addName(a: Allocator, names: *std.StringHashMapUnmanaged(void), name: []const
 }
 
 // The caller uses an arena: copied identifiers outlive parsed Engine responses.
-fn inventory(a: Allocator, client: *Client, deployment: Deployment, model: ?compose.Project, reviewing: bool) !Inventory {
+fn inventory(
+    a: Allocator,
+    client: *Client,
+    deployment: Deployment,
+    model: ?compose.Project,
+    applied: ?compose.Project,
+    reviewing: bool,
+) !Inventory {
     const project = deployment.engine_project;
     const filter = try projectFilter(a, project);
     defer a.free(filter);
@@ -441,13 +502,13 @@ fn inventory(a: Allocator, client: *Client, deployment: Deployment, model: ?comp
         const id = container.Id orelse return error.InvalidDaemonResponse;
         if (owned(container.Labels, project, labels.service)) {
             const service = label(container.Labels, labels.service);
-            const base = try a.print("/{s}-{s}-1-dockerz-rollback", .{ project, service });
-            defer a.free(base);
+            const desired_service = findService(model, service);
+            const named_service = desired_service orelse findService(applied, service);
             for (container.Names orelse &.{}) |name| {
-                if (std.mem.eql(u8, name, base)) replacement_backup = true;
+                if (isReplacementBackup(name, named_service)) replacement_backup = true;
             }
-            if (model) |desired| {
-                if (!hasService(desired, service)) {
+            if (model != null) {
+                if (desired_service == null) {
                     const state = container.State orelse return error.InvalidDaemonResponse;
                     try orphans.append(a, .{
                         .id = try a.dupe(u8, id),
@@ -532,8 +593,14 @@ fn inventory(a: Allocator, client: *Client, deployment: Deployment, model: ?comp
     };
 }
 
-pub fn authorize(a: Allocator, client: *Client, deployment: Deployment, desired: ?compose.Project) ![]const Orphan {
-    const observed = try inventory(a, client, deployment, desired, false);
+pub fn authorize(
+    a: Allocator,
+    client: *Client,
+    deployment: Deployment,
+    desired: ?compose.Project,
+    applied: ?compose.Project,
+) ![]const Orphan {
+    const observed = try inventory(a, client, deployment, desired, applied, false);
     if (observed.replacement_backup) return error.ContainerBackupNameCollision;
     if (observed.legacy.containers.len != 0 or observed.legacy.networks.len != 0 or
         (desired != null and observed.unmapped_volumes)) return error.DockerStackMigrationRequired;
@@ -557,7 +624,7 @@ pub fn review(a: Allocator, client: *Client, deployment: Deployment) !Preview {
     };
     defer if (loaded) |*value| value.deinit();
     const desired = if (loaded) |value| value.value else null;
-    const observed = try inventory(a, client, deployment, desired, true);
+    const observed = try inventory(a, client, deployment, desired, null, true);
     result.legacy = observed.legacy;
     if (observed.replacement_backup) {
         result.can_deploy = false;
@@ -589,6 +656,7 @@ pub fn review(a: Allocator, client: *Client, deployment: Deployment) !Preview {
                     error.DockerStackVolumeMappingRequired => "A replacement would detach a volume. Inspect the container and mount the exact Docker volume at the same destination.",
                     error.ContainerNotReadyForReplacement => "A container is busy. Inspect the current state before replacing or removing it.",
                     error.ContainerBackupNameCollision => "A replacement backup remains. Inspect the containers before retrying.",
+                    error.ContainerNameChanged => "A service’s container name changed. Restore the previous name or tear down the stack before deploying with the new name.",
                     error.ConfigurationChanged => "A Docker resource differs from the configuration that deployment requires. Inspect its current configuration.",
                     error.UnsupportedVolumeDriver => "The external volume uses an unsupported driver or cluster configuration.",
                     else => return err,
@@ -649,12 +717,19 @@ fn resourceFindings(
     issues: *std.ArrayList(Issue),
 ) !void {
     for (project.services) |service| {
-        const path = try a.print("services.{s}", .{service.name});
-        const name = try a.print("{s}-{s}-1", .{ project.name, service.name });
+        const path = try a.print("services.{s}{s}", .{
+            service.name,
+            if (service.container_name != null) ".container_name" else "",
+        });
+        const name = try compose.effectiveContainerName(a, project.name, service);
         if (client.containers().get(name)) |container| {
             defer container.deinit();
             const config = if (container.value.Config) |config| config.Labels else null;
-            if (!owned(config, project.name, labels.service) or !matches(config, labels.service, service.name)) {
+            const actual_name = std.mem.trimStart(u8, container.value.Name orelse "", "/");
+            if ((service.container_name != null and !std.mem.eql(u8, actual_name, name)) or
+                !owned(config, project.name, labels.service) or
+                !matches(config, labels.service, service.name))
+            {
                 try issue(a, issues, "container_name_collision", path, name);
             }
         } else |err| if (err != error.NotFound) return err;

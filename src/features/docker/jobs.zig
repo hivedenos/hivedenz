@@ -372,6 +372,7 @@ pub const Worker = struct {
                 error.DockerStackMigrationRequired => "Legacy Docker resources still require migration. Review the saved revision before retrying.",
                 error.DockerStackVolumeMappingRequired => "Replacement would detach a volume. Declare the existing volume by its exact Docker name and mount it at the same destination before retrying.",
                 error.ContainerBackupNameCollision, error.ContainerNotReadyForReplacement => "A container needs inspection before it can be replaced.",
+                error.ContainerNameChanged => "A service’s container name changed. Restore the previous name or tear down the stack before deploying with the new name.",
                 error.Timeout, error.DockerTimeout => "Docker timed out. Inspect the project before retrying.",
                 else => "Dockerz did not complete the stack operation. Inspect the job and Docker resources before retrying.",
             };
@@ -393,7 +394,13 @@ pub const Worker = struct {
             null;
         defer if (applied) |*project| project.deinit();
         const desired = if (work.project) |project| project.value else null;
-        const orphans = stack_engine.authorize(scratch.allocator(), lease.client, deployment, desired) catch |err| switch (err) {
+        const orphans = stack_engine.authorize(
+            scratch.allocator(),
+            lease.client,
+            deployment,
+            desired,
+            if (applied) |project| project.value else null,
+        ) catch |err| switch (err) {
             error.DockerStackMigrationRequired, error.ContainerBackupNameCollision, error.OutOfMemory => return err,
             else => return lease.captureError(err, null),
         };

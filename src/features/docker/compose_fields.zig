@@ -21,7 +21,7 @@ pub const Scope = enum {
             .project => &.{ "name", "services", "networks", "volumes", "version" },
             .service => &.{
                 "image",   "command", "network", "environment", "networks",
-                "restart", "ports",   "volumes", "depends_on",
+                "restart", "ports",   "volumes", "depends_on",  "container_name",
             },
             .network => &.{ "name", "driver", "internal", "external" },
             .volume => &.{ "external", "name", "driver" },

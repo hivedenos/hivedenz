@@ -1,4 +1,4 @@
-import { Alert, Badge, Button, Code, FileButton, Group, Modal, NativeSelect, Paper, PasswordInput, SegmentedControl, Skeleton, Stack, Table, Tabs, Text, Textarea, TextInput, Title } from '@mantine/core';
+import { Alert, Badge, Button, Code, FileButton, Group, Modal, NativeSelect, Paper, SegmentedControl, Skeleton, Stack, Table, Tabs, Text, Textarea, TextInput, Title } from '@mantine/core';
 import { skipToken, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, Pin, Plus, Search } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
@@ -543,15 +543,17 @@ function ComposeDraftInspection({ yaml, variables, disabled, onVariablesChange, 
       ? variables.map(variable => variable.name === name ? { name, value } : variable)
       : [...variables, { name, value }]);
   }
-  function field(name: string, description: string, missing: boolean) {
+  function field(name: string, description: string, missing: boolean, defaultValue?: string) {
     const value = values.get(name);
     return <Group key={name} align="flex-end" wrap="nowrap">
-      <PasswordInput
+      <TextInput
         label={<Code>{name}</Code>}
         description={value === '' ? `${description} Set to an empty value.` : description}
         error={missing ? 'Enter a value for this variable.' : undefined}
         value={value ?? ''}
+        placeholder={value === undefined ? defaultValue : undefined}
         autoComplete="off"
+        autoCapitalize="off"
         spellCheck={false}
         disabled={disabled}
         style={{ minWidth: 0, flex: 1 }}
@@ -577,8 +579,8 @@ function ComposeDraftInspection({ yaml, variables, disabled, onVariablesChange, 
         <Text size="sm" c="dimmed">
           Values are saved with this stack revision. Unset a value to use its Compose fallback, if it has one.
         </Text>
-        {[...names.values()].map(({ name, required, missing }) =>
-          field(name, required ? 'Required for this configuration.' : 'Optional override.', current && missing))}
+        {[...names.values()].map(({ name, required, missing, default_value }) =>
+          field(name, required ? 'Required for this configuration.' : 'Optional override.', current && missing, default_value))}
         {unused.map(({ name }) => field(name, current ? 'Not used by the current configuration.' : 'Saved value.', false))}
       </Stack>
     </Paper>}

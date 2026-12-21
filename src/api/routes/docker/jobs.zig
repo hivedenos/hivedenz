@@ -118,7 +118,7 @@ const Reply = struct {
     method: std.http.Method = .GET,
     target: []const u8,
     query_prefix: bool = false,
-    managed_filter: bool = true,
+    managed_filter: ?[]const u8 = "io.dockerz.managed",
     status: std.http.Status = .ok,
     body: []const u8 = "",
 };
@@ -137,8 +137,8 @@ fn mockEngine(io: std.Io, listener: *std.Io.net.Server, replies: []const Reply) 
         if (reply.query_prefix) {
             try std.testing.expect(std.mem.startsWith(u8, request.head.target, reply.target));
             try std.testing.expect(std.mem.find(u8, request.head.target, "com.docker.compose.project") != null);
-            if (reply.managed_filter) {
-                try std.testing.expect(std.mem.find(u8, request.head.target, "io.dockerz.managed") != null);
+            if (reply.managed_filter) |label| {
+                try std.testing.expect(std.mem.find(u8, request.head.target, label) != null);
             }
         } else {
             try std.testing.expectEqualStrings(reply.target, request.head.target);
@@ -147,7 +147,7 @@ fn mockEngine(io: std.Io, listener: *std.Io.net.Server, replies: []const Reply) 
     }
 }
 
-test "deployment review classifies live changes without pulling or mutating Docker" {
+test "Compose deployment review classifies live changes without pulling or mutating Docker" {
     const stack_engine = @import("../../../features/docker/stack_engine.zig");
     const io = std.testing.io;
     const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
@@ -159,22 +159,23 @@ test "deployment review classifies live changes without pulling or mutating Dock
         \\[{"Id":"old-id","State":"exited","Labels":{"io.hivedenz.stack.managed":"true","com.docker.compose.project":"demo","com.docker.compose.service":"old"}}]
     ;
     const web =
-        \\{"Id":"web-id","Image":"sha256:old","State":{"Running":true},"Config":{"Labels":{"io.hivedenz.stack.managed":"true","com.docker.compose.project":"demo","com.docker.compose.service":"web"}}}
+        \\{"Id":"web-id","Name":"/explicit-web","Image":"sha256:old","State":{"Running":true},"Config":{"Labels":{"io.hivedenz.stack.managed":"true","com.docker.compose.project":"demo","com.docker.compose.service":"web"}}}
     ;
     const replies = [_]Reply{
         .{ .target = "/version", .body = "{\"ApiVersion\":\"1.55\",\"MinAPIVersion\":\"1.44\"}" },
-        .{ .target = "/v1.55/containers/json?all=true&filters=", .query_prefix = true, .managed_filter = false, .body = orphan },
-        .{ .target = "/v1.55/networks?filters=", .query_prefix = true, .managed_filter = false, .body = "[]" },
-        .{ .target = "/v1.55/volumes?filters=", .query_prefix = true, .managed_filter = false, .body = "{\"Volumes\":[]}" },
+        .{ .target = "/v1.55/containers/json?all=true&filters=", .query_prefix = true, .managed_filter = null, .body = orphan },
+        .{ .target = "/v1.55/networks?filters=", .query_prefix = true, .managed_filter = null, .body = "[]" },
+        .{ .target = "/v1.55/volumes?filters=", .query_prefix = true, .managed_filter = null, .body = "{\"Volumes\":[]}" },
         .{ .target = "/v1.55/networks/demo_default", .status = .not_found, .body = missing },
         .{ .target = "/v1.55/images/alpine/json", .status = .not_found, .body = missing },
         .{ .target = "/v1.55/containers/demo-new-1-dockerz-rollback/json", .status = .not_found, .body = missing },
         .{ .target = "/v1.55/containers/demo-new-1/json", .status = .not_found, .body = missing },
-        .{ .target = "/v1.55/containers/demo-web-1-dockerz-rollback/json", .status = .not_found, .body = missing },
-        .{ .target = "/v1.55/containers/demo-web-1/json", .body = web },
+        .{ .target = "/v1.55/containers/explicit-web-dockerz-rollback/json", .status = .not_found, .body = missing },
+        .{ .target = "/v1.55/containers/explicit-web/json", .body = web },
         .{ .target = "/v1.55/images/busybox/json", .body = image },
         .{ .target = "/v1.55/containers/demo-worker-1-dockerz-rollback/json", .status = .not_found, .body = missing },
         .{ .target = "/v1.55/containers/demo-worker-1/json", .body = "{\"Id\":\"worker-id\",\"State\":{\"Running\":true},\"Config\":{\"Labels\":{\"io.hivedenz.stack.managed\":\"true\",\"com.docker.compose.project\":\"demo\",\"com.docker.compose.service\":\"worker\"}}}" },
+        .{ .target = "/v1.55/containers/json?all=true&filters=", .query_prefix = true, .managed_filter = "io.hivedenz.stack.managed", .body = orphan },
     };
     var mock = try io.concurrent(mockEngine, .{ io, &listener, &replies });
     defer mock.cancel(io) catch {};
@@ -196,6 +197,7 @@ test "deployment review classifies live changes without pulling or mutating Dock
         \\    image: alpine
         \\  web:
         \\    image: alpine
+        \\    container_name: explicit-web
         \\  worker:
         \\    image: busybox
         ,
@@ -420,9 +422,10 @@ test "Docker Compose job consumes a validated definition after the request is re
         .{ .target = "/version", .body = "{\"ApiVersion\":\"1.55\",\"MinAPIVersion\":\"1.44\"}" },
         .{ .target = "/v1.55/networks/demo_default", .status = .not_found, .body = "{\"message\":\"missing\"}" },
         .{ .target = "/v1.55/images/alpine/json", .body = "{\"Id\":\"sha256:abc\"}" },
-        .{ .target = "/v1.55/containers/demo-web-1/json", .status = .not_found, .body = "{\"message\":\"missing\"}" },
+        .{ .target = "/v1.55/containers/explicit-web/json", .status = .not_found, .body = "{\"message\":\"missing\"}" },
+        .{ .target = "/v1.55/containers/json?all=true&filters=", .query_prefix = true, .body = "[]" },
         .{ .method = .POST, .target = "/v1.55/networks/create", .status = .created, .body = "{\"Id\":\"network\",\"Warning\":\"\"}" },
-        .{ .method = .POST, .target = "/v1.55/containers/create?name=demo-web-1", .status = .created, .body = "{\"Id\":\"container\",\"Warnings\":[]}" },
+        .{ .method = .POST, .target = "/v1.55/containers/create?name=explicit-web", .status = .created, .body = "{\"Id\":\"container\",\"Warnings\":[]}" },
         .{ .method = .POST, .target = "/v1.55/containers/container/start", .status = .no_content },
         .{
             .target = "/v1.55/containers/json?all=true&filters=",
@@ -453,7 +456,9 @@ test "Docker Compose job consumes a validated definition after the request is re
         wt.json(.{ .yaml = "services:\n  web:\n    image: alpine\n    privileged: true\n" });
         try std.testing.expectError(error.DockerComposeInvalid, serve(.up, &service, wt.req, wt.res));
     }
-    const id = try submitTest(.up, &service, .{ .yaml = "services:\n  web:\n    image: alpine\n" }, "demo");
+    const id = try submitTest(.up, &service, .{
+        .yaml = "services:\n  web:\n    image: alpine\n    container_name: explicit-web\n",
+    }, "demo");
     try expectFinished(&service, id, .{
         .id = @as([]const u8, &id),
         .kind = "compose_up",

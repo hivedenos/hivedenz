@@ -283,6 +283,12 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             \\    return backup_name;
             \\}
             \\
+            \\fn checkLookupName(expected: []const u8, actual: ?[]const u8) !void {
+            \\    const name = actual orelse return error.InvalidDaemonResponse;
+            \\    if (!eq(std.mem.trimStart(u8, name, "/"), expected))
+            \\        return error.ContainerNameCollision;
+            \\}
+            \\
             \\fn checkServiceOwner(
             \\    options: Options,
             \\    project: []const u8,
@@ -323,17 +329,22 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             \\        }
             \\        const image = entry.value_ptr.* orelse {
             \\            if (!reviewing) unreachable;
-            \\            const name = try a.print("{s}-{s}-1", .{ project.name, service.name });
+            \\            const name = try composeModel.effectiveContainerName(a, project.name, service);
             \\            if (options.container_replacement == .on_config_change) {
             \\                _ = try checkBackup(client, report, name);
             \\            }
             \\            if (client.containers().get(name)) |inspected| {
             \\                defer inspected.deinit();
+            \\                if (service.container_name != null) {
+            \\                    try checkLookupName(name, inspected.value.Name);
+            \\                }
             \\                const config = inspected.value.Config orelse return error.ContainerNameCollision;
             \\                try checkServiceOwner(options, project.name, service.name, config.Labels);
+            \\                plan.action = .{ .reuse = try a.dupe(u8, inspected.value.Id orelse return error.InvalidDaemonResponse) };
             \\                impacts[index] = .{ .action = .resolve_image, .image_cached = false };
             \\            } else |err| {
             \\                if (err != error.NotFound) return err;
+            \\                plan.action = .create;
             \\                impacts[index] = .{ .action = .create, .image_cached = false };
             \\            }
             \\            continue;
@@ -377,6 +388,18 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             ,
             "        try checkServiceOwner(options, project.name, service.name, config.Labels);",
         },
+        .{
+            \\        if (service.container_name != null) {
+            \\            const actual_name = value.Name orelse return error.InvalidDaemonResponse;
+            \\            const normalized = if (std.mem.startsWith(u8, actual_name, "/")) actual_name[1..] else actual_name;
+            \\            if (!eq(normalized, plan.name)) return error.ContainerNameCollision;
+            \\        }
+            ,
+            \\        if (service.container_name != null) try checkLookupName(plan.name, value.Name);
+            ,
+        },
+        .{ "    for (services) |plan| {\n        if (plan.action == .create)", "    for (services) |*plan| {\n        if (plan.action == .create)" },
+        .{ "for (project.services, services) |service, candidate|", "for (project.services, services) |service, *candidate|" },
         .{ "            replacement_count += 1;", "            replacement_count += 1;\n            if (reviewing) impacts[index] = .{ .action = .replace };" },
         .{
             "    const pending = try a.alloc(PendingReplacement, replacement_count);",
@@ -435,6 +458,7 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             \\pub const InterpolationObserver = @import("loading/interpolation.zig").Observer;
             \\pub const FieldReporter = @import("loading/fields.zig").Reporter;
             \\pub const FieldRemoval = @import("loading/fields.zig").Removal;
+            \\pub const effectiveContainerName = model.effectiveContainerName;
             ,
         },
     });
@@ -547,6 +571,7 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             \\        map,
             \\        &.{
             \\            "image",
+            \\            "container_name",
             \\            "command",
             \\            "network",
             \\            "environment",
@@ -649,12 +674,12 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             "pub fn expand(",
             \\pub const Observer = struct {
             \\    context: *anyopaque,
-            \\    visit: *const fn (*anyopaque, []const u8, bool, bool) anyerror!void,
+            \\    visit: *const fn (*anyopaque, []const u8, bool, bool, ?[]const u8) anyerror!void,
             \\    missing: bool = false,
             \\
-            \\    fn record(self: *Observer, name: []const u8, required: bool, missing: bool) !void {
+            \\    fn record(self: *Observer, name: []const u8, required: bool, missing: bool, fallback: ?[]const u8) !void {
             \\        self.missing = self.missing or missing;
-            \\        try self.visit(self.context, name, required, missing);
+            \\        try self.visit(self.context, name, required, missing, fallback);
             \\    }
             \\};
             \\
@@ -682,7 +707,7 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
         .{
             "            const resolved = value orelse {",
             \\            if (observer) |scan| {
-            \\                try scan.record(name, true, value == null);
+            \\                try scan.record(name, true, value == null, null);
             \\                if (value == null) {
             \\                    if (braced) i += 1;
             \\                    continue;
@@ -694,7 +719,7 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
         .{
             "        switch (operator) {",
             \\        if (observer) |scan| {
-            \\            try scan.record(name, operator == '?', operator == '?' and !present);
+            \\            try scan.record(name, operator == '?', operator == '?' and !present, if (operator == '-') word else null);
             \\            if (operator == '?' and !present) continue;
             \\        }
             \\        switch (operator) {

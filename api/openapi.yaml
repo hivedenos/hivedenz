@@ -723,6 +723,9 @@ paths:
                         name: { type: string }
                         required: { type: boolean }
                         missing: { type: boolean }
+                        default_value:
+                          type: string
+                          description: A consistent fallback from the YAML, with nested expressions left unresolved. Omitted if the variable’s uses do not share a default.
                   issues:
                     type: array
                     items: { $ref: "#/components/schemas/DockerComposeIssue" }
