@@ -865,7 +865,10 @@ function StackDeploymentJob({ id, revision, engineProject, containers = [] }: {
         {job.data?.failure === 'DockerStackMigrationRequired'
           ? 'Review the current saved revision to see which resources need migration.'
           : <>Docker may have changed resources before the job failed. Inspect the containers before trying again.
-            {job.data?.failure && <> Error: <Code>{job.data.failure}</Code>.</>}</>}
+            {job.data?.failure_message
+              ? <> Docker reported: <Code>{job.data.failure_message}</Code>
+                {job.data.failure && <> (<Code>{job.data.failure}</Code>)</>}.</>
+              : job.data?.failure && <> Error: <Code>{job.data.failure}</Code>.</>}</>}
       </Alert>}
       {result?.ensured_volumes && result.ensured_volumes.length > 0 && <Group gap={5}>
         <Text size="sm">Volumes verified or created:</Text>
@@ -1338,7 +1341,7 @@ function ContainerWaitSection({ id, onComplete }: { id: string; onComplete: () =
       </Group>
       {waiting && <Text size="sm" role="status">Waiting for container to exit…</Text>}
       <ErrorNotice error={submit.error || job.error} />
-      {state === 'failed' && <Alert color="red" title="Could not capture exit result">{waitFailureMessage(job.data?.failure)}</Alert>}
+      {state === 'failed' && <Alert color="red" title="Could not capture exit result">{job.data?.failure_message ?? waitFailureMessage(job.data?.failure)}</Alert>}
       {result && <Stack gap="xs">
         <Group gap="xs">
           <Badge variant="light" color={result.exit_code === 0 ? 'teal' : 'red'}>Exit code {result.exit_code}</Badge>

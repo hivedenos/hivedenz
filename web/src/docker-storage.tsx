@@ -342,7 +342,7 @@ export default function DockerDiskUsage({ containers, inventoryReady, refreshing
     {volumePruneState === 'failed' && <Alert color="red" title="Volume prune failed">
       {volumePruneJob.data?.failure === 'DockerTimeout'
         ? 'Docker did not respond before the job’s timeout.'
-        : `Docker could not complete volume prune (${volumePruneJob.data?.failure ?? 'unknown error'}).`}
+        : `Docker could not complete volume prune (${volumePruneJob.data?.failure_message ?? volumePruneJob.data?.failure ?? 'unknown error'}).`}
       {' '}Some volumes may already have been deleted. Check the volume list before retrying.
     </Alert>}
     {volumePruneMissing && <Alert color="orange" title="Volume prune result unavailable">
@@ -366,7 +366,7 @@ export default function DockerDiskUsage({ containers, inventoryReady, refreshing
         </Group>
         {measuring && <Text size="sm" role="status">Measuring Docker disk usage…</Text>}
         <ErrorNotice error={measure.error || usageJob.error} />
-        {usageState === 'failed' && <Alert color="red" title="Disk usage failed">Docker could not measure disk usage ({usageJob.data?.failure ?? 'unknown error'}).</Alert>}
+        {usageState === 'failed' && <Alert color="red" title="Disk usage failed">Docker could not measure disk usage ({usageJob.data?.failure_message ?? usageJob.data?.failure ?? 'unknown error'}).</Alert>}
         {usageRows.length > 0 && <Table>
           <Table.Thead>
             <Table.Tr>

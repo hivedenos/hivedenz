@@ -68,6 +68,7 @@ pub const Status = struct {
     state: enum { queued, running, succeeded, failed } = .queued,
     progress_events: u64 = 0,
     failure: ?[]const u8 = null,
+    failure_message: ?[]const u8 = null,
     result_json: ?[]const u8 = null,
 
     pub fn jsonStringify(self: Status, json: *std.json.Stringify) !void {
@@ -83,6 +84,10 @@ pub const Status = struct {
         if (self.failure) |failure| {
             try json.objectField("failure");
             try json.write(failure);
+        }
+        if (self.failure_message) |message| {
+            try json.objectField("failure_message");
+            try json.write(message);
         }
         if (self.result_json) |result| {
             try json.objectField("result");
@@ -187,6 +192,8 @@ pub const Worker = struct {
         for (self.history) |entry| {
             var status = entry orelse continue;
             if (!matches(status, id)) continue;
+            if (status.failure_message) |message| status.failure_message = try allocator.dupe(u8, message);
+            errdefer if (status.failure_message) |message| allocator.free(message);
             if (status.result_json) |result| status.result_json = try allocator.dupe(u8, result);
             return status;
         }
@@ -198,7 +205,35 @@ pub const Worker = struct {
     }
 
     fn freeResult(self: *Worker, status: Status) void {
+        if (status.failure_message) |message| self.allocator.free(message);
         if (status.result_json) |result| self.allocator.free(result);
+    }
+
+    fn setFailureMessage(self: *Worker, status: *Status, raw_message: []const u8) void {
+        const diag = types.Diagnostic.init(0, "", raw_message);
+        const message = diag.message();
+        if (message.len == 0) return;
+        const copy = self.allocator.dupe(u8, message) catch return;
+        if (status.failure_message) |previous| self.allocator.free(previous);
+        status.failure_message = copy;
+    }
+
+    fn captureLeaseError(self: *Worker, lease: *Pool.Lease, err: anyerror, status: *Status) types.Error {
+        const mapped = lease.captureError(err, null);
+        if (lease.client.last_error) |last| {
+            if (last.message) |message| self.setFailureMessage(status, message);
+        }
+        return mapped;
+    }
+
+    fn captureComposeError(self: *Worker, client: *dockerz.engine.Client, err: anyerror, status: *Status) void {
+        switch (err) {
+            error.UnexpectedHttpStatus, error.NotFound, error.Conflict => {},
+            else => return,
+        }
+        const last = client.last_error orelse return;
+        const message = last.message orelse return;
+        self.setFailureMessage(status, message);
     }
 
     fn run(self: *Worker) void {
@@ -266,12 +301,12 @@ pub const Worker = struct {
                     .timeout = pull_timeout,
                 }, Progress{ .worker = self }) catch |err| switch (err) {
                     error.RegistryOperationFailed, error.Canceled => return err,
-                    else => return lease.captureError(err, null),
+                    else => return self.captureLeaseError(&lease, err, status),
                 };
             },
             .disk_usage => {
                 const parsed = lease.client.system().diskUsage(.{ .timeout = disk_timeout }) catch |err| {
-                    return lease.captureError(err, null);
+                    return self.captureLeaseError(&lease, err, status);
                 };
                 defer parsed.deinit();
                 // Disk inventories can exceed the job buffer even within dockerz's response limit.
@@ -285,7 +320,7 @@ pub const Worker = struct {
                 const parsed = lease.client.volumes().prune(.{
                     .filters = filters,
                     .timeout = volume_prune_timeout,
-                }) catch |err| return lease.captureError(err, null);
+                }) catch |err| return self.captureLeaseError(&lease, err, status);
                 defer parsed.deinit();
                 status.result_json = try std.json.Stringify.valueAlloc(
                     self.allocator,
@@ -307,7 +342,10 @@ pub const Worker = struct {
                 };
                 defer report.deinit();
                 if (report.failure) |err| {
-                    // Cleanup requests may have replaced last_error; report the original error tag.
+                    // Cleanup requests may have replaced last_error; only capture when no cleanup error occurred.
+                    if (report.cleanup_errors.items.len == 0) {
+                        self.captureComposeError(lease.client, err, status);
+                    }
                     lease.invalidate();
                     status.failure = @errorName(err);
                 }
@@ -318,7 +356,7 @@ pub const Worker = struct {
                     .condition = wait.condition,
                     .timeout = deadline(@intCast(wait.timeout_seconds)),
                 }) catch |err| {
-                    return lease.captureError(err, null);
+                    return self.captureLeaseError(&lease, err, status);
                 };
                 defer waited.deinit();
 
@@ -376,7 +414,7 @@ pub const Worker = struct {
                 error.ExternalContainerNotFound => "An external container referenced by network_mode was not found. Start it or update network_mode before retrying.",
                 error.ExternalContainerNotRunning => "An external container referenced by network_mode is not running. Start it before retrying.",
                 error.Timeout, error.DockerTimeout => "Docker timed out. Inspect the project before retrying.",
-                else => "Dockerz did not complete the stack operation. Inspect the job and Docker resources before retrying.",
+                else => status.failure_message orelse "Dockerz did not complete the stack operation. Inspect the job and Docker resources before retrying.",
             };
         };
         try self.stack_store.?.finish(deployment.project, deployment.revision, action, failure, warning);
@@ -404,7 +442,7 @@ pub const Worker = struct {
             if (applied) |project| project.value else null,
         ) catch |err| switch (err) {
             error.DockerStackMigrationRequired, error.ContainerBackupNameCollision, error.OutOfMemory => return err,
-            else => return lease.captureError(err, null),
+            else => return self.captureLeaseError(&lease, err, status),
         };
         var retiring: stack_engine.RetiringServices = .{
             .client = lease.client,
@@ -427,6 +465,10 @@ pub const Worker = struct {
                 executor.down(deployment.engine_project, options),
         };
         defer report.deinit();
+
+        if (!report.services_started and report.cleanup_errors.items.len == 0) {
+            if (report.failure) |err| self.captureComposeError(lease.client, err, status);
+        }
 
         const cleanup_count = report.cleanup_errors.items.len;
         retiring.finish(&report);

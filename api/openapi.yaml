@@ -2655,6 +2655,9 @@ components:
         failure:
           type: string
           description: Error code present when state is failed.
+        failure_message:
+          type: string
+          description: Sanitized Docker Engine error message when available.
         result:
           type: object
           description: >

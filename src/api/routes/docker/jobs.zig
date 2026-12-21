@@ -807,6 +807,56 @@ test "Compose network_mode replacement orders stop, create, rollback, and inline
     try mock.await(io);
 }
 
+test "Docker compose job surfaces daemon error message on HTTP 400 failure" {
+    const io = std.testing.io;
+    const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+
+    const daemon_error = "invalid mount config for type \"bind\": bind source path does not exist: /tmp/docker/jellyfin";
+    const replies = [_]Reply{
+        .{ .target = "/version", .body = "{\"ApiVersion\":\"1.55\",\"MinAPIVersion\":\"1.44\"}" },
+        .{ .target = "/v1.55/images/alpine/json", .body = "{\"Id\":\"sha256:abc\"}" },
+        .{ .target = "/v1.55/containers/jellyfin/json", .status = .not_found, .body = "{\"message\":\"missing\"}" },
+        .{ .target = "/v1.55/containers/json?all=true&filters=", .query_prefix = true, .body = "[]" },
+        .{
+            .method = .POST,
+            .target = "/v1.55/containers/create?name=jellyfin",
+            .status = .bad_request,
+            .body = "{\"message\":\"invalid mount config for type \\\"bind\\\": bind source path does not exist: /tmp/docker/jellyfin\\n\"}",
+        },
+    };
+    var mock = try io.concurrent(mockEngine, .{ io, &listener, &replies });
+    defer mock.cancel(io) catch {};
+
+    var service = try Service.init(std.testing.allocator, io, .{
+        .tcp = .{ .host = "127.0.0.1", .port = listener.socket.address.getPort() },
+    });
+    defer service.deinit();
+
+    const id = try submitTest(.up, &service, .{
+        .yaml =
+        \\services:
+        \\  jellyfin:
+        \\    image: alpine
+        \\    container_name: jellyfin
+        \\    network_mode: host
+        \\    volumes:
+        \\      - /tmp/docker/jellyfin:/config
+        ,
+    }, "demo");
+    try expectFinished(&service, id, .{
+        .id = @as([]const u8, &id),
+        .kind = "compose_up",
+        .state = "failed",
+        .progress_events = @as(u64, 0),
+        .failure = "UnexpectedHttpStatus",
+        .failure_message = daemon_error,
+        .result = .{ .created_containers = 0, .created_networks = 0, .cleanup_errors = [0][]const u8{} },
+    });
+    try mock.await(io);
+}
+
 test "Docker job status rejects unknown IDs; disabled routes never submit work" {
     var wt = httpz.testing.init(.{});
     defer wt.deinit();
