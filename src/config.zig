@@ -21,6 +21,7 @@ pub const Config = struct {
     state_root: [:0]const u8 = "/run/hivedenz",
     loop_image_root: ?[:0]const u8 = null,
     enable_ext4_format: bool = false,
+    enable_loop_format: bool = false,
     format_disk_ids: []const []const u8 = &.{},
     enable_partition_edits: bool = false,
     partition_disk_ids: []const []const u8 = &.{},
@@ -93,6 +94,10 @@ pub fn parseSlice(
         }
     }
 
+    if (config.enable_loop_format and (!config.enable_ext4_format or config.loop_image_root == null)) {
+        return error.InvalidConfiguration;
+    }
+
     if (config.enable_ext4_format or config.enable_partition_edits) {
         if (!std.fs.path.isAbsolute(config.state_root) or
             std.mem.indexOfScalar(u8, config.state_root, 0) != null)
@@ -100,7 +105,7 @@ pub fn parseSlice(
             return error.InvalidConfiguration;
         }
     }
-    try validateDiskIds(config.format_disk_ids, config.enable_ext4_format);
+    try validateDiskIds(config.format_disk_ids, config.enable_ext4_format and !config.enable_loop_format);
     try validateDiskIds(config.partition_disk_ids, config.enable_partition_edits);
     if (config.mergerfs_executable) |executable| try types.validateMergerfsPath(executable);
     if (config.mergerfs_branches.len > 64) return error.InvalidConfiguration;
@@ -198,6 +203,36 @@ test "parseSlice rejects invalid ip or zero port" {
         parseSlice(
             std.testing.allocator,
             \\{"ip":"127.0.0.1","port":0,"token_file":"/etc/hivedenz/token"}
+            ,
+            "/etc/hivedenz/config.json",
+        ),
+    );
+}
+
+test "parseSlice validates enable_loop_format prerequisites" {
+    const valid = try parseSlice(
+        std.testing.allocator,
+        \\{"token_file":"/etc/hivedenz/token","loop_image_root":"/var/lib/hivedenz/loops","enable_ext4_format":true,"enable_loop_format":true}
+        ,
+        "/etc/hivedenz/config.json",
+    );
+    defer valid.deinit();
+    try std.testing.expect(valid.value.enable_loop_format);
+
+    try std.testing.expectError(
+        error.InvalidConfiguration,
+        parseSlice(
+            std.testing.allocator,
+            \\{"token_file":"/etc/hivedenz/token","enable_ext4_format":true,"enable_loop_format":true}
+            ,
+            "/etc/hivedenz/config.json",
+        ),
+    );
+    try std.testing.expectError(
+        error.InvalidConfiguration,
+        parseSlice(
+            std.testing.allocator,
+            \\{"token_file":"/etc/hivedenz/token","loop_image_root":"/var/lib/hivedenz/loops","enable_loop_format":true}
             ,
             "/etc/hivedenz/config.json",
         ),

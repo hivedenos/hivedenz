@@ -363,14 +363,45 @@ pub const Service = struct {
 
     pub fn startFormatting(self: *Service, config: Config, config_path: []const u8) !void {
         if (!config.enable_ext4_format) return;
+        const loop_source: ?format_jobs.LoopSource = if (config.enable_loop_format)
+            .{ .context = self, .snapshot = snapshotManagedLoops }
+        else
+            null;
         self.formatter = try format_jobs.State.start(
             self.allocator,
             self.io,
             config.format_disk_ids,
+            loop_source,
             config_path,
             .{ config.token_file, config.state_root, self.root },
             self.guard(),
         );
+    }
+
+    fn snapshotManagedLoops(context: *anyopaque, allocator: std.mem.Allocator) ![]const block.ManagedLoop {
+        const self: *Service = @ptrCast(@alignCast(context));
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const result = try allocator.alloc(block.ManagedLoop, self.loops.count());
+        var count: usize = 0;
+        errdefer {
+            for (result[0..count]) |entry| allocator.free(entry.image);
+            allocator.free(result);
+        }
+        var entries = self.loops.valueIterator();
+        while (entries.next()) |record| {
+            var name_buf: [loop.name_max]u8 = undefined;
+            const dev_name = loop.name(record.attachment.index, &name_buf);
+            var kernel_name: block.KernelName = @splat(0);
+            @memcpy(kernel_name[0..dev_name.len], dev_name);
+            result[count] = .{
+                .name = kernel_name,
+                .image = try allocator.dupe(u8, record.image),
+            };
+            count += 1;
+        }
+        return result;
     }
 
     pub fn startPartitionEdits(self: *Service, config: Config, config_path: []const u8) !void {
@@ -499,6 +530,9 @@ pub const Service = struct {
         var name: [loop.name_max]u8 = undefined;
         const device = try blockIdentity(record.attachment.fd);
         const loop_name = loop.name(record.attachment.index, &name);
+        if (self.formatter) |formatter| {
+            if (formatter.overlapsMount(loop_name, null)) return error.LoopConflict;
+        }
         var owned = self.owned.valueIterator();
         while (owned.next()) |entry| {
             const pool = entry.pool orelse continue;

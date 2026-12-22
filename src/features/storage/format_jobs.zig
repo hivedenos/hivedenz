@@ -67,10 +67,16 @@ const Work = struct {
     recovery: ?Recovery,
 };
 
+pub const LoopSource = struct {
+    context: *anyopaque,
+    snapshot: *const fn (*anyopaque, std.mem.Allocator) anyerror![]const block.ManagedLoop,
+};
+
 pub const State = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     disk_ids: []const []const u8,
+    loop_source: ?LoopSource = null,
     guard: Guard = .{},
     protected_paths: [4][:0]const u8,
     key: [Blake3.key_length]u8,
@@ -87,6 +93,7 @@ pub const State = struct {
         allocator: std.mem.Allocator,
         io: std.Io,
         disk_ids: []const []const u8,
+        loop_source: ?LoopSource,
         config_path: []const u8,
         other_paths: [3][:0]const u8,
         guard: Guard,
@@ -101,6 +108,7 @@ pub const State = struct {
             .allocator = allocator,
             .io = io,
             .disk_ids = disk_ids,
+            .loop_source = loop_source,
             .guard = guard,
             .protected_paths = .{ path, other_paths[0], other_paths[1], other_paths[2] },
             .key = key,
@@ -133,7 +141,14 @@ pub const State = struct {
     }
 
     fn listCandidates(self: *const State, scratch: std.mem.Allocator, rules: block.Policy) ![]block.Candidate {
-        const items = try block.list(self.io, scratch, rules);
+        var effective = rules;
+        const managed_loops = if (self.loop_source) |src|
+            try src.snapshot(src.context, scratch)
+        else
+            &.{};
+        defer freeManagedLoops(scratch, managed_loops);
+        effective.managed_loops = managed_loops;
+        const items = try block.list(self.io, scratch, effective);
         for (items) |*item| {
             if (item.reason != null) continue;
             ext4.validateGeometry(item.target.size_bytes, item.target.sector_bytes) catch {
@@ -141,6 +156,12 @@ pub const State = struct {
             };
         }
         return items;
+    }
+
+    fn freeManagedLoops(allocator: std.mem.Allocator, loops: []const block.ManagedLoop) void {
+        if (loops.len == 0) return;
+        for (loops) |entry| allocator.free(entry.image);
+        allocator.free(loops);
     }
 
     pub fn targetId(self: *const State, target: *const block.Target) Id {
@@ -362,7 +383,14 @@ pub const State = struct {
             try journal.save(a);
             return metadata;
         }
-        const claim = try block.claim(self.io, self.allocator, work.target, self.policy());
+        var rules = self.policy();
+        const managed_loops = if (self.loop_source) |src|
+            try src.snapshot(src.context, self.allocator)
+        else
+            &.{};
+        defer freeManagedLoops(self.allocator, managed_loops);
+        rules.managed_loops = managed_loops;
+        const claim = try block.claim(self.io, self.allocator, work.target, rules);
         defer claim.deinit();
         try rejectPersistent(&work.target);
         try self.io.randomSecure(&uuid);

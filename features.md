@@ -551,7 +551,9 @@ or unsupported signatures are rejected. It can replace recognized standalone
 ext2/ext3/ext4, XFS, FAT, exFAT, NTFS and F2FS signatures. The formatter supports
 8 MiB through 32 TiB with 512-byte through 4 KiB logical sectors; the resulting
 filesystem may use slightly less than the full device. Selecting a partition
-does not erase the partition table or its siblings. No loop attachment is involved.
+does not erase the partition table or its siblings. To opt in to formatting
+daemon-managed loop devices as ext4, also set `enable_loop_format: true` with
+`loop_image_root` configured (in which case `format_disk_ids` may be empty).
 
 Check `GET /api/v1/storage/filesystem-types` for enabled formatter targets.
 Preview the device with `POST /api/v1/storage/format-previews`; verify its

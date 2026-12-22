@@ -135,10 +135,16 @@ pub const Reservations = struct {
     }
 };
 
+pub const ManagedLoop = struct {
+    name: KernelName,
+    image: []const u8,
+};
+
 pub const Policy = struct {
     disk_ids: []const []const u8,
     protected_paths: []const [:0]const u8,
     reservations: Reservations = .{},
+    managed_loops: []const ManagedLoop = &.{},
 };
 
 pub const Claim = struct {
@@ -179,13 +185,13 @@ fn discover(
             complete_ids = false;
             continue;
         };
-        try discoverDisk(io, allocator, root, name, items, &complete_ids);
+        try discoverDisk(io, allocator, root, name, policy.managed_loops, items, &complete_ids);
     }
     for (items.items) |*candidate| {
         candidate.reason = if (policy.reservations.protects(&candidate.target))
             .protected_device
         else
-            authorize(candidate, items.items, complete_ids, policy.disk_ids);
+            authorizeWithLoops(candidate, items.items, complete_ids, policy.disk_ids, policy.managed_loops);
     }
 }
 
@@ -516,6 +522,7 @@ fn discoverDisk(
     allocator: Allocator,
     root: Dir,
     name: KernelName,
+    managed_loops: []const ManagedLoop,
     items: *std.ArrayList(Candidate),
     complete_ids: *bool,
 ) !void {
@@ -525,13 +532,17 @@ fn discoverDisk(
         else => return err,
     };
     defer dir.close(io);
+    const managed_loop = findManagedLoop(managed_loops, kernel_name);
     var disk: Candidate = .{ .target = .{ .name = name, .parent_name = name } };
     readDiskId(io, dir, &disk.target) catch |err| {
         try checkMetadataError(err);
         complete_ids.* = false;
         disk.reason = .metadata_unavailable;
     };
-    readDisk(io, root, dir, &disk) catch |err| {
+    if (managed_loop) |entry| {
+        if (disk.target.disk_id[0] == 0) setLoopDiskId(&disk.target.disk_id, entry.image);
+    }
+    readDisk(io, root, dir, managed_loop != null, &disk) catch |err| {
         try checkMetadataError(err);
         disk.reason = .metadata_unavailable;
     };
@@ -652,7 +663,7 @@ pub fn reservedDisk(io: std.Io, name: []const u8, reservations: Reservations) !b
     return reservations.protects(&disk);
 }
 
-fn readDisk(io: std.Io, root: Dir, dir: Dir, disk: *Candidate) !void {
+fn readDisk(io: std.Io, root: Dir, dir: Dir, is_managed_loop: bool, disk: *Candidate) !void {
     const target = &disk.target;
     var text: [linux.PATH_MAX]u8 = undefined;
     const link_len = try root.readLink(io, std.mem.sliceTo(&target.name, 0), &text);
@@ -670,7 +681,7 @@ fn readDisk(io: std.Io, root: Dir, dir: Dir, disk: *Candidate) !void {
     target.diskseq = try decimal(u64, try readValue(dir, io, "diskseq", &text));
     if (target.diskseq == 0) return error.TargetMetadataUnavailable;
     try diskAttributes(io, dir, disk);
-    if (!physical or stacked or target.size_bytes == 0 or target.sector_bytes == 0) {
+    if ((!physical and !is_managed_loop) or stacked or target.size_bytes == 0 or target.sector_bytes == 0) {
         disk.reason = .unsupported_target;
     }
 }
@@ -717,6 +728,40 @@ fn diskAttributes(io: std.Io, dir: Dir, candidate: *Candidate) !void {
     if (candidate.reason == null) {
         if (same(ro, "1")) candidate.reason = .read_only else if (busy) candidate.reason = .busy;
     }
+}
+
+fn findManagedLoop(managed_loops: []const ManagedLoop, name: []const u8) ?ManagedLoop {
+    for (managed_loops) |entry| {
+        if (same(std.mem.sliceTo(&entry.name, 0), name)) return entry;
+    }
+    return null;
+}
+
+fn setLoopDiskId(dest: *Text, image: []const u8) void {
+    const prefix = "loop:";
+    @memcpy(dest[0..prefix.len], prefix);
+    const max_image = dest.len - 1 - prefix.len;
+    const copy_len = @min(image.len, max_image);
+    @memcpy(dest[prefix.len .. prefix.len + copy_len], image[0..copy_len]);
+    dest[prefix.len + copy_len] = 0;
+}
+
+fn authorizeWithLoops(
+    candidate: *const Candidate,
+    items: []const Candidate,
+    complete_ids: bool,
+    ids: []const []const u8,
+    managed_loops: []const ManagedLoop,
+) ?Reason {
+    if (candidate.reason == .metadata_unavailable or candidate.reason == .unsupported_target) {
+        return candidate.reason;
+    }
+    const target = &candidate.target;
+    if (findManagedLoop(managed_loops, std.mem.sliceTo(&target.parent_name, 0)) != null) {
+        if (!complete_ids) return .metadata_unavailable;
+        return candidate.reason;
+    }
+    return authorize(candidate, items, complete_ids, ids);
 }
 
 fn authorize(
@@ -1513,6 +1558,26 @@ test "authorization rejects an ID shared with a different disk's serial" {
     try std.testing.expectEqual(null, authorize(&items[2], &.{ items[0], items[2] }, true, allowed));
     try std.testing.expectEqual(.ambiguous_disk_id, authorize(&items[2], &items, true, allowed));
     try std.testing.expectEqual(.metadata_unavailable, authorize(&items[2], &items, false, allowed));
+}
+
+test "authorizeWithLoops admits managed loops without format_disk_ids and rejects unmanaged loops" {
+    const loop_name = try kernelName("loop0");
+    const other_loop = try kernelName("loop1");
+    const managed = [_]ManagedLoop{.{ .name = loop_name, .image = "disk1.img" }};
+    var managed_candidate: Candidate = .{ .target = .{
+        .name = loop_name,
+        .parent_name = loop_name,
+    } };
+    setLoopDiskId(&managed_candidate.target.disk_id, "disk1.img");
+    try std.testing.expectEqualStrings("loop:disk1.img", std.mem.sliceTo(&managed_candidate.target.disk_id, 0));
+    try std.testing.expectEqual(null, authorizeWithLoops(&managed_candidate, &.{managed_candidate}, true, &.{}, &managed));
+    try std.testing.expectEqual(.metadata_unavailable, authorizeWithLoops(&managed_candidate, &.{managed_candidate}, false, &.{}, &managed));
+
+    const unmanaged_candidate: Candidate = .{
+        .target = .{ .name = other_loop, .parent_name = other_loop },
+        .reason = .unsupported_target,
+    };
+    try std.testing.expectEqual(.unsupported_target, authorizeWithLoops(&unmanaged_candidate, &.{unmanaged_candidate}, true, &.{}, &managed));
 }
 
 test "edit guard admits partitioned disks only when every member passes policy" {
