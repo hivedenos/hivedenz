@@ -362,6 +362,8 @@ pub fn from(res: *httpz.Response, err: anyerror) void {
         error.DockerFilesystemInvalidName => send(res, 422, "docker_filesystem_invalid_name", "The directory contains a name that cannot be represented as UTF-8."),
         error.DockerFilesystemInvalidArchive => send(res, 502, "docker_filesystem_invalid_archive", "Docker returned an invalid or incomplete archive."),
         error.DockerFilesystemStagingFailed => send(res, 500, "docker_filesystem_staging_failed", "The server could not prepare the container download."),
+        error.DockerFilesystemPermissionDenied => send(res, 403, "docker_filesystem_permission_denied", "Permission denied while listing the container directory."),
+        error.DockerFilesystemListingFailed => send(res, 502, "docker_filesystem_listing_failed", "The container could not list the requested directory."),
         error.DockerTerminalBusy => send(res, 429, "docker_terminal_busy", "Another container terminal is active."),
         error.DockerTerminalQueueFull => send(res, 429, "docker_terminal_queue_full", "The terminal has too much pending input."),
         error.DockerTerminalNotFound => send(res, 404, "docker_terminal_not_found", "The terminal session is unknown or has ended."),

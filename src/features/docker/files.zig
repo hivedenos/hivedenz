@@ -4,13 +4,29 @@ const ClientPool = @import("client_pool.zig").ClientPool;
 const Diagnostic = @import("types.zig").Diagnostic;
 
 const containers = dockerz.engine.containers;
-const Directory = containers.DirectoryListing;
-const Entry = containers.DirectoryEntry;
 const directory_entries_max = 512;
 const archive_bytes_max = 32 * 1024 * 1024;
 const file_bytes_max = 8 * 1024 * 1024;
 const buffer_bytes = 16 * 1024;
 const tar_block_bytes = 512;
+
+pub const Entry = struct {
+    pub const Kind = enum { file, directory, symlink, hardlink, special, unknown };
+
+    name: []const u8,
+    kind: Kind,
+    size_bytes: ?u64 = null,
+};
+
+pub const Directory = struct {
+    entries: []const Entry,
+    arena: std.heap.ArenaAllocator,
+
+    pub fn deinit(self: *Directory) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
 
 pub const DownloadKind = enum { file, archive };
 
@@ -21,9 +37,29 @@ pub fn list(
     timeout: std.Io.Timeout,
     diag: *Diagnostic,
 ) !Directory {
+    return listWithLimits(pool, id, path, archive_bytes_max, directory_entries_max, timeout, diag);
+}
+
+fn listWithLimits(
+    pool: *ClientPool,
+    id: []const u8,
+    path: []const u8,
+    max_archive_bytes: usize,
+    max_entries: usize,
+    timeout: std.Io.Timeout,
+    diag: *Diagnostic,
+) !Directory {
     var result: ?Directory = null;
     errdefer if (result) |*listing| listing.deinit();
-    try beforeDeadline(pool.io, timeout, .list, .{ pool, id, path, diag, &result });
+    try beforeDeadline(pool.io, timeout, .list, .{
+        pool,
+        id,
+        path,
+        max_archive_bytes,
+        max_entries,
+        diag,
+        &result,
+    });
     return result.?;
 }
 
@@ -31,23 +67,83 @@ fn listFromEngine(
     pool: *ClientPool,
     id: []const u8,
     path: []const u8,
+    max_archive_bytes: usize,
+    max_entries: usize,
     diag: *Diagnostic,
     result: *?Directory,
 ) !void {
     var lease = try pool.acquire(diag);
     defer lease.release();
-    var listing = lease.client.containers().listDirectory(id, path, .{
-        .max_archive_bytes = archive_bytes_max,
-        .max_entries = directory_entries_max,
-    }) catch |err| return engineError(&lease, diag, err);
-    errdefer listing.deinit();
-
-    for (listing.entries) |entry| {
-        if (!std.unicode.utf8ValidateSlice(entry.name)) return error.DockerFilesystemInvalidName;
+    const api = lease.client.containers();
+    if (api.listDirectory(id, path, .{
+        .max_archive_bytes = max_archive_bytes,
+        .max_entries = max_entries,
+    })) |raw_listing| {
+        var listing = raw_listing;
+        defer listing.deinit();
+        result.* = try buildArchiveDirectory(pool.allocator, listing.entries);
+    } else |err| switch (err) {
+        error.ResponseTooLarge => {
+            var walk_listing = api.walkDirectory(id, path, .{
+                .max_entries = max_entries,
+            }) catch |walk_err| return walkFallbackError(&lease, diag, walk_err);
+            defer walk_listing.deinit();
+            result.* = try buildWalkDirectory(pool.allocator, walk_listing.paths);
+        },
+        else => return engineError(&lease, diag, err),
     }
-    // Dockerz owns mutable storage for these entries; its public view is read-only.
-    std.mem.sort(Entry, @constCast(listing.entries), {}, entryLessThan);
-    result.* = listing;
+}
+
+fn buildArchiveDirectory(
+    gpa: std.mem.Allocator,
+    raw_entries: []const containers.DirectoryEntry,
+) !Directory {
+    var directory: Directory = .{ .entries = &.{}, .arena = .init(gpa) };
+    errdefer directory.deinit();
+    const arena = directory.arena.allocator();
+    const entries = try arena.alloc(Entry, raw_entries.len);
+    for (raw_entries, entries) |raw, *dest| {
+        if (!std.unicode.utf8ValidateSlice(raw.name)) return error.DockerFilesystemInvalidName;
+        dest.* = .{
+            .name = try arena.dupe(u8, raw.name),
+            .kind = switch (raw.kind) {
+                .file => .file,
+                .directory => .directory,
+                .symlink => .symlink,
+                .hardlink => .hardlink,
+                .special => .special,
+            },
+            .size_bytes = raw.size_bytes,
+        };
+    }
+    std.mem.sort(Entry, entries, {}, entryLessThan);
+    directory.entries = entries;
+    return directory;
+}
+
+fn buildWalkDirectory(
+    gpa: std.mem.Allocator,
+    paths: []const []const u8,
+) !Directory {
+    var directory: Directory = .{ .entries = &.{}, .arena = .init(gpa) };
+    errdefer directory.deinit();
+    const arena = directory.arena.allocator();
+    const entries = try arena.alloc(Entry, paths.len);
+    for (paths, entries) |full_path, *dest| {
+        const trimmed = std.mem.trimEnd(u8, full_path, "/");
+        const name = std.fs.path.basename(trimmed);
+        if (name.len == 0 or !std.unicode.utf8ValidateSlice(name)) {
+            return error.DockerFilesystemInvalidName;
+        }
+        dest.* = .{
+            .name = try arena.dupe(u8, name),
+            .kind = .unknown,
+            .size_bytes = null,
+        };
+    }
+    std.mem.sort(Entry, entries, {}, entryLessThan);
+    directory.entries = entries;
+    return directory;
 }
 
 fn entryLessThan(_: void, a: Entry, b: Entry) bool {
@@ -212,6 +308,33 @@ fn engineError(lease: *ClientPool.Lease, diag: *Diagnostic, err: anyerror) anyer
     };
 }
 
+fn walkFallbackError(lease: *ClientPool.Lease, diag: *Diagnostic, err: anyerror) anyerror {
+    if (lease.client.last_error != null) {
+        const captured = lease.captureError(err, diag);
+        if (captured == error.DockerConflict) {
+            diag.* = .{ .status = 0, .code = "" };
+            return error.DockerFilesystemTooLarge;
+        }
+        return captured;
+    }
+    return switch (err) {
+        error.OutOfMemory => err,
+        error.Canceled => canceled: {
+            lease.invalidate();
+            break :canceled err;
+        },
+        error.FindNotInstalled,
+        error.TooManyDirectoryEntries,
+        error.PathTooLong,
+        => error.DockerFilesystemTooLarge,
+        error.NotDirectory => error.DockerFilesystemNotDirectory,
+        error.PathNotFound => error.DockerNotFound,
+        error.PermissionDenied => error.DockerFilesystemPermissionDenied,
+        error.DirectoryListingFailed => error.DockerFilesystemListingFailed,
+        else => lease.captureError(err, diag),
+    };
+}
+
 const Operation = enum { list, stage };
 
 fn beforeDeadline(
@@ -239,6 +362,7 @@ fn beforeDeadline(
 }
 
 const FakeResponse = struct {
+    method: std.http.Method = .GET,
     target: []const u8,
     body: []const u8,
     status: std.http.Status = .ok,
@@ -267,7 +391,7 @@ fn fakeEngine(
         var writer = stream.writer(io, &output);
         var server = std.http.Server.init(&reader.interface, &writer.interface);
         var request = try server.receiveHead();
-        try std.testing.expectEqual(.GET, request.head.method);
+        try std.testing.expectEqual(expected.method, request.head.method);
         try std.testing.expectEqualStrings(expected.target, request.head.target);
         if (expected.stall) {
             var chunk: [64]u8 = undefined;
@@ -385,6 +509,74 @@ test "directory entry limit refuses the whole listing" {
         error.DockerFilesystemTooLarge,
         list(&pool, test_id, "/data", test_timeout, &diag),
     );
+    try engine.await(io);
+}
+
+fn muxFrame(comptime stream: u8, comptime payload: []const u8) [8 + payload.len]u8 {
+    var frame: [8 + payload.len]u8 = @splat(0);
+    frame[0] = stream;
+    std.mem.writeInt(u32, frame[4..8], payload.len, .big);
+    @memcpy(frame[8..], payload);
+    return frame;
+}
+
+test "oversized archive falls back to exec directory walk with unknown kinds" {
+    const io = std.testing.io;
+    var listener = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+    defer listener.deinit(io);
+    var pool = try testPool(io, &listener);
+    defer pool.deinit();
+
+    const oversized_archive = comptime testHeader("data/", '5', 0) ++ testHeader("data/big", '0', 1024) ++ tar_end;
+    const walk_stdout = comptime muxFrame(1, "/data/zeta\x00/data/alpha\x00");
+    const responses = [_]FakeResponse{
+        version_response,
+        .{ .target = test_target ++ "%2Fdata", .body = &oversized_archive },
+        .{ .method = .POST, .target = "/v1.55/containers/job/exec", .status = .created, .body = "{\"Id\":\"exec-1\"}" },
+        .{ .method = .POST, .target = "/v1.55/exec/exec-1/start", .body = &walk_stdout },
+        .{ .target = "/v1.55/exec/exec-1/json", .body = "{\"Running\":false,\"ExitCode\":0}" },
+    };
+    var engine = try io.concurrent(fakeEngine, .{ io, &listener, &responses });
+    defer _ = engine.cancel(io) catch {};
+
+    var diag: Diagnostic = .{ .status = 0, .code = "" };
+    var listing = try listWithLimits(&pool, test_id, "/data", tar_block_bytes, 16, test_timeout, &diag);
+    defer listing.deinit();
+    const expected: []const Entry = &.{
+        .{ .name = "alpha", .kind = .unknown },
+        .{ .name = "zeta", .kind = .unknown },
+    };
+    try std.testing.expectEqualDeep(expected, listing.entries);
+    try engine.await(io);
+}
+
+test "oversized archive on a stopped container still reports DockerFilesystemTooLarge" {
+    const io = std.testing.io;
+    var listener = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+    defer listener.deinit(io);
+    var pool = try testPool(io, &listener);
+    defer pool.deinit();
+
+    const oversized_archive = comptime testHeader("data/", '5', 0) ++ testHeader("data/big", '0', 1024) ++ tar_end;
+    const responses = [_]FakeResponse{
+        version_response,
+        .{ .target = test_target ++ "%2Fdata", .body = &oversized_archive },
+        .{
+            .method = .POST,
+            .target = "/v1.55/containers/job/exec",
+            .status = .conflict,
+            .body = "{\"message\":\"Container job is not running\"}",
+        },
+    };
+    var engine = try io.concurrent(fakeEngine, .{ io, &listener, &responses });
+    defer _ = engine.cancel(io) catch {};
+
+    var diag: Diagnostic = .{ .status = 0, .code = "" };
+    try std.testing.expectError(
+        error.DockerFilesystemTooLarge,
+        listWithLimits(&pool, test_id, "/data", tar_block_bytes, 16, test_timeout, &diag),
+    );
+    try std.testing.expectEqual(@as(u16, 0), diag.status);
     try engine.await(io);
 }
 

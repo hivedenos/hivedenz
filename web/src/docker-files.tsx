@@ -5,7 +5,7 @@ import { useStorage } from './api';
 import { bytes, ErrorNotice } from './ui';
 
 const files = '/docker/containers/{id}/files';
-const kinds = { file: 'File', directory: 'Directory', symlink: 'Symbolic link', hardlink: 'Hard link', special: 'Special file' };
+const kinds = { file: 'File', directory: 'Directory', symlink: 'Symbolic link', hardlink: 'Hard link', special: 'Special file', unknown: 'Unknown' };
 
 export default function ContainerFiles({ id }: { id: string }) {
   const { client, request } = useStorage();
@@ -86,12 +86,12 @@ export default function ContainerFiles({ id }: { id: string }) {
       <Table aria-label="Container directory contents">
         <Table.Thead><Table.Tr><Table.Th>Name</Table.Th><Table.Th>Kind</Table.Th><Table.Th>Size</Table.Th><Table.Th><VisuallyHidden>Actions</VisuallyHidden></Table.Th></Table.Tr></Table.Thead>
         <Table.Tbody>{listing.data.items.map((entry, index) => <Table.Tr key={index}>
-          <Table.Td style={{ overflowWrap: 'anywhere' }}>{entry.kind === 'directory'
+          <Table.Td style={{ overflowWrap: 'anywhere' }}>{entry.kind === 'directory' || entry.kind === 'unknown'
             ? <Anchor component="button" type="button" ta="left" onClick={() => navigate([...parts, entry.name])}>{entry.name}</Anchor>
             : entry.name}</Table.Td>
           <Table.Td>{kinds[entry.kind]}</Table.Td>
           <Table.Td>{entry.size_bytes == null ? '—' : bytes(entry.size_bytes)}</Table.Td>
-          <Table.Td>{entry.kind === 'file' && <Button variant="subtle" size="compact-sm" disabled={downloading}
+          <Table.Td>{(entry.kind === 'file' || entry.kind === 'unknown') && <Button variant="subtle" size="compact-sm" disabled={downloading}
             aria-label={`Download ${entry.name}`} onClick={() => void download(entry.name)}>Download</Button>}</Table.Td>
         </Table.Tr>)}</Table.Tbody>
       </Table>

@@ -243,8 +243,10 @@ paths:
       operationId: listDockerContainerFiles
       description: >
         Lists immediate children of an absolute path, including in stopped
-        containers. Docker sends a recursive archive; paths exceeding 32 MiB
-        of archive data or 512 immediate entries fail without a partial listing.
+        containers. Docker sends a recursive archive; when archive data exceeds
+        32 MiB on a running container, listing falls back to `find` via exec
+        and returns `unknown` entry kinds without sizes. Paths exceeding 512
+        immediate entries fail without a partial listing.
       parameters:
         - name: path
           in: query
@@ -265,7 +267,7 @@ paths:
                       required: [name, kind]
                       properties:
                         name: { type: string }
-                        kind: { type: string, enum: [file, directory, symlink, hardlink, special] }
+                        kind: { type: string, enum: [file, directory, symlink, hardlink, special, unknown] }
                         size_bytes: { type: integer, format: int64, minimum: 0 }
         default: { $ref: "#/components/responses/Error" }
 

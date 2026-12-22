@@ -75,10 +75,13 @@ Dockerz is the only stack executor. The Hivedenz runtime does not need the
 Docker CLI or the Compose plugin.
 
 The **Files** tab browses running and stopped containers without modifying
-them. Docker sends a recursive archive for a listing; directories that exceed
-32 MiB of archive data or 512 immediate entries cannot be listed. File
-downloads are limited to 8 MiB and tar downloads to 32 MiB. File contents may
-include secrets or sensitive data from container mounts.
+them. Docker sends a recursive archive for a listing; when archive data exceeds
+32 MiB on a running container, listing falls back to `find` via exec and
+returns `unknown` entry kinds without sizes. Directories exceeding 512
+immediate entries, or exceeding 32 MiB on stopped containers or images without
+`find`, cannot be listed. File downloads are limited to 8 MiB and tar downloads
+to 32 MiB. File contents may include secrets or sensitive data from container
+mounts.
 
 The **Terminal** tab opens one interactive session at a time in a running
 container, using `/bin/sh` by default and the container’s configured user.
