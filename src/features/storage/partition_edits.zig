@@ -48,12 +48,16 @@ pub const State = struct {
         config_path: []const u8,
         other_paths: [3][:0]const u8,
     ) !State {
+        const resolved_config = std.Io.Dir.cwd().realPathFileAlloc(io, config_path, allocator) catch |err| switch (err) {
+            error.FileNotFound => try allocator.dupeZ(u8, config_path),
+            else => return err,
+        };
         return .{
             .allocator = allocator,
             .io = io,
             .disk_ids = disk_ids,
             .protected_paths = .{
-                try std.Io.Dir.cwd().realPathFileAlloc(io, config_path, allocator),
+                resolved_config,
                 other_paths[0],
                 other_paths[1],
                 other_paths[2],

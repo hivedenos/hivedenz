@@ -9,21 +9,27 @@ pub fn main(init: std.process.Init) !void {
     const command = args.next() orelse "filesystems";
 
     if (std.mem.eql(u8, command, "serve")) {
-        const config_path = args.next() orelse "/etc/hivedenz/config.json";
+        const config_mod = @import("config.zig");
+        const explicit_config = args.next();
+        const config_path = explicit_config orelse config_mod.default_config_path;
         if (args.next() != null) return error.InvalidArgument;
 
-        const config = try @import("config.zig").load(
+        const parsed = try config_mod.loadOrDefault(
             init.io,
             init.gpa,
-            config_path,
+            explicit_config,
         );
-        defer config.deinit();
+        defer parsed.deinit();
 
-        var app = try @import("app.zig").App.init(init.gpa, init.io, config.value);
+        var discovered = try @import("discovery.zig").discover(init.gpa, init.io, parsed.value);
+        defer discovered.deinit();
+        const cfg = discovered.config;
+
+        var app = try @import("app.zig").App.init(init.gpa, init.io, cfg);
         defer app.deinit();
-        try @import("features/storage/snapraid/state.zig").startup(init.gpa, init.io, config.value);
-        try app.storage.startFormatting(config.value, config_path);
-        try app.storage.startPartitionEdits(config.value, config_path);
+        try @import("features/storage/snapraid/state.zig").startup(init.gpa, init.io, cfg);
+        try app.storage.startFormatting(cfg, config_path);
+        try app.storage.startPartitionEdits(cfg, config_path);
 
         return @import("api/server.zig").run(init.gpa, &app);
     }
@@ -67,6 +73,8 @@ pub fn main(init: std.process.Init) !void {
 
 test {
     _ = @import("config.zig");
+    _ = @import("discovery.zig");
+    _ = @import("features/auth/service.zig");
     _ = @import("features/storage/snapraid/state.zig");
     _ = @import("features/storage/snapraid/migrations.zig");
     _ = @import("features/storage/snapraid/changes.zig");

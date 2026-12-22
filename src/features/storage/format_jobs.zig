@@ -98,7 +98,10 @@ pub const State = struct {
         other_paths: [3][:0]const u8,
         guard: Guard,
     ) !*State {
-        const path = try std.Io.Dir.cwd().realPathFileAlloc(io, config_path, allocator);
+        const path = std.Io.Dir.cwd().realPathFileAlloc(io, config_path, allocator) catch |err| switch (err) {
+            error.FileNotFound => try allocator.dupeZ(u8, config_path),
+            else => return err,
+        };
         errdefer allocator.free(path);
         var key: [Blake3.key_length]u8 = undefined;
         try io.randomSecure(&key);

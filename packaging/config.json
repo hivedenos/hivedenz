@@ -1,18 +1,4 @@
 {
   "ip": "127.0.0.1",
-  "port": 5882,
-  "token_file": "/etc/hivedenz/token",
-  "mount_root": "/mnt/hivedenz",
-  "state_root": "/run/hivedenz",
-  "snapraid_root": "/var/lib/hivedenz/snapraid",
-  "loop_image_root": "/var/lib/hivedenz/loops",
-  "enable_ext4_format": false,
-  "enable_loop_format": false,
-  "allowed_filesystems": [
-    "ext4"
-  ],
-  "docker": {
-    "socket_path": "/var/run/docker.sock",
-    "compose_root": "/var/lib/hivedenz/compose"
-  }
+  "port": 5882
 }

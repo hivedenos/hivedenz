@@ -776,7 +776,7 @@ fn authorize(
     const target = &candidate.target;
     const id = std.mem.sliceTo(&target.disk_id, 0);
     if (id.len == 0) return .missing_disk_id;
-    if (!oneOf(id, ids)) return .disk_not_allowed;
+    if (ids.len > 0 and !oneOf(id, ids)) return .disk_not_allowed;
     if (!complete_ids) return .metadata_unavailable;
     for (items) |*other| {
         if (other.target.kind != .disk or sameZ(&other.target.name, &target.parent_name)) continue;

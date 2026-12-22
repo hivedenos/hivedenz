@@ -10,26 +10,26 @@ pub const MergerfsBranch = struct {
     boot_stable: bool = false,
 };
 
+pub const default_config_path = "/etc/hivedenz/config.json";
+
 pub const Config = struct {
     ip: []const u8 = "127.0.0.1",
     port: u16 = 5882,
     snapraid_slots: []const snapraid.Slot = &.{},
     snapraid_targets: []const snapraid.Target = &.{},
     snapraid_root: [:0]const u8 = "/var/lib/hivedenz/snapraid",
-    token_file: [:0]const u8,
+    token_file: [:0]const u8 = "/etc/hivedenz/token",
     mount_root: [:0]const u8 = "/mnt/hivedenz",
     state_root: [:0]const u8 = "/run/hivedenz",
-    loop_image_root: ?[:0]const u8 = null,
-    enable_ext4_format: bool = false,
-    enable_loop_format: bool = false,
+    loop_image_root: ?[:0]const u8 = "/var/lib/hivedenz/loops",
+    enable_ext4_format: bool = true,
+    enable_loop_format: bool = true,
     format_disk_ids: []const []const u8 = &.{},
-    enable_partition_edits: bool = false,
+    enable_partition_edits: bool = true,
     partition_disk_ids: []const []const u8 = &.{},
     mergerfs_executable: ?[:0]const u8 = null,
     mergerfs_branches: []const MergerfsBranch = &.{},
-    allowed_filesystems: []const []const u8 = &.{
-        "ext4",
-    },
+    allowed_filesystems: []const []const u8 = &.{},
     docker: ?docker.Config = null,
 };
 
@@ -52,6 +52,23 @@ pub fn load(
     defer allocator.free(bytes);
 
     return parseSlice(allocator, bytes, path);
+}
+
+pub fn loadOrDefault(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    explicit_path: ?[]const u8,
+) !std.json.Parsed(Config) {
+    if (explicit_path) |path| {
+        return load(io, allocator, path);
+    }
+    return load(io, allocator, default_config_path) catch |err| switch (err) {
+        error.FileNotFound => {
+            std.log.info("No config file at {s}; using auto-discovered defaults", .{default_config_path});
+            return parseSlice(allocator, "{}", default_config_path);
+        },
+        else => return err,
+    };
 }
 
 pub fn parseSlice(
@@ -80,8 +97,7 @@ pub fn parseSlice(
     if (!std.fs.path.isAbsolute(config.token_file) or
         !std.fs.path.isAbsolute(config.mount_root) or std.mem.eql(u8, config.mount_root, "/") or
         std.mem.indexOfScalar(u8, config.token_file, 0) != null or
-        std.mem.indexOfScalar(u8, config.mount_root, 0) != null or
-        config.allowed_filesystems.len == 0)
+        std.mem.indexOfScalar(u8, config.mount_root, 0) != null)
     {
         return error.InvalidConfiguration;
     }
@@ -105,8 +121,8 @@ pub fn parseSlice(
             return error.InvalidConfiguration;
         }
     }
-    try validateDiskIds(config.format_disk_ids, config.enable_ext4_format and !config.enable_loop_format);
-    try validateDiskIds(config.partition_disk_ids, config.enable_partition_edits);
+    try validateDiskIds(config.format_disk_ids);
+    try validateDiskIds(config.partition_disk_ids);
     if (config.mergerfs_executable) |executable| try types.validateMergerfsPath(executable);
     if (config.mergerfs_branches.len > 64) return error.InvalidConfiguration;
     for (config.mergerfs_branches, 0..) |branch, index| {
@@ -129,8 +145,8 @@ pub fn parseSlice(
     return parsed;
 }
 
-fn validateDiskIds(ids: []const []const u8, enabled: bool) !void {
-    if (ids.len > 64 or (enabled and ids.len == 0)) return error.InvalidConfiguration;
+fn validateDiskIds(ids: []const []const u8) !void {
+    if (ids.len > 64) return error.InvalidConfiguration;
     for (ids, 0..) |id, index| {
         if (id.len == 0 or id.len > 255) return error.InvalidConfiguration;
         if (!std.mem.eql(u8, id, std.mem.trim(u8, id, " "))) return error.InvalidConfiguration;
@@ -209,6 +225,22 @@ test "parseSlice rejects invalid ip or zero port" {
     );
 }
 
+test "parseSlice accepts empty JSON object with smart defaults" {
+    const parsed = try parseSlice(
+        std.testing.allocator,
+        "{}",
+        "/etc/hivedenz/config.json",
+    );
+    defer parsed.deinit();
+
+    try std.testing.expectEqualStrings("127.0.0.1", parsed.value.ip);
+    try std.testing.expectEqual(@as(u16, 5882), parsed.value.port);
+    try std.testing.expectEqualStrings("/etc/hivedenz/token", parsed.value.token_file);
+    try std.testing.expect(parsed.value.enable_ext4_format);
+    try std.testing.expect(parsed.value.enable_loop_format);
+    try std.testing.expect(parsed.value.enable_partition_edits);
+}
+
 test "parseSlice validates enable_loop_format prerequisites" {
     const valid = try parseSlice(
         std.testing.allocator,
@@ -223,7 +255,7 @@ test "parseSlice validates enable_loop_format prerequisites" {
         error.InvalidConfiguration,
         parseSlice(
             std.testing.allocator,
-            \\{"token_file":"/etc/hivedenz/token","enable_ext4_format":true,"enable_loop_format":true}
+            \\{"token_file":"/etc/hivedenz/token","loop_image_root":null,"enable_ext4_format":true,"enable_loop_format":true}
             ,
             "/etc/hivedenz/config.json",
         ),
@@ -232,7 +264,7 @@ test "parseSlice validates enable_loop_format prerequisites" {
         error.InvalidConfiguration,
         parseSlice(
             std.testing.allocator,
-            \\{"token_file":"/etc/hivedenz/token","loop_image_root":"/var/lib/hivedenz/loops","enable_loop_format":true}
+            \\{"token_file":"/etc/hivedenz/token","loop_image_root":"/var/lib/hivedenz/loops","enable_ext4_format":false,"enable_loop_format":true}
             ,
             "/etc/hivedenz/config.json",
         ),
