@@ -105,7 +105,7 @@ function Memberships({ source }: { source: { snapraid_info?: Schemas['SnapraidMe
   return (
     <Stack gap="xs">
       <Text fw={600} size="sm">SnapRAID membership</Text>
-      {source.snapraid_info_error && <Text size="sm" c="orange.9">Resolution failed: {source.snapraid_info_error}</Text>}
+      {source.snapraid_info_error && <Text size="sm" c="var(--desktop-warning-text)">Resolution failed: {source.snapraid_info_error}</Text>}
       {source.snapraid_info?.length ? (
         <Stack component="ul" gap="xs" my={0} pl="lg">
           {source.snapraid_info.map((item, index) => (

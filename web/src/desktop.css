@@ -1,14 +1,26 @@
 :root {
-  color-scheme: light;
+  color-scheme: light dark;
   --desktop-ink: oklch(25% .04 247);
   --desktop-edge: oklch(87% .015 242);
   --desktop-surface: oklch(97% .007 240);
   --desktop-deep: oklch(20% .043 246);
+  --desktop-accent-text: var(--mantine-color-blue-8);
+  --desktop-warning-text: var(--mantine-color-orange-9);
+}
+:root[data-mantine-color-scheme="dark"] {
+  --desktop-ink: var(--mantine-color-text);
+  --desktop-edge: oklch(33% .018 245);
+  --desktop-surface: oklch(21% .014 246);
+  --desktop-deep: oklch(17% .035 246);
+  --desktop-accent-text: var(--mantine-color-blue-4);
+  --desktop-warning-text: var(--mantine-color-orange-4);
 }
 
-body { font-kerning: normal; --mantine-color-dimmed: var(--mantine-color-gray-7); }
+body { font-kerning: normal; }
+:root[data-mantine-color-scheme="light"] body { --mantine-color-dimmed: var(--mantine-color-gray-7); }
 button, summary, a { touch-action: manipulation; }
 :focus-visible { outline: 2px solid var(--mantine-color-blue-7); outline-offset: 3px; }
+:root[data-mantine-color-scheme="dark"] :focus-visible { outline-color: var(--mantine-color-blue-4); }
 summary { cursor: pointer; }
 [hidden] { display: none !important; }
 .desktop {
@@ -78,9 +90,10 @@ summary { cursor: pointer; }
   overflow: hidden;
   border: 1px solid oklch(71% .026 238);
   border-radius: 12px;
-  background: var(--mantine-color-white);
+  background: var(--mantine-color-body);
   box-shadow: 0 22px 72px oklch(11% .052 243 / .35);
 }
+:root[data-mantine-color-scheme="dark"] .storage-window { border-color: oklch(36% .024 242); }
 .storage-window.maximized { position: fixed; inset: 48px 0 74px; width: auto; height: auto; min-height: 0; border-radius: 0; z-index: 2; }
 .titlebar {
   display: flex;
@@ -109,7 +122,7 @@ summary { cursor: pointer; }
 .page-content table { font-variant-numeric: tabular-nums; }
 .page-content dt { font-weight: 600; }
 .page-content code { overflow-wrap: anywhere; }
-.window-status { display: flex; justify-content: space-between; gap: 12px; padding: 7px 14px; background: var(--desktop-surface); border-top: 1px solid var(--desktop-edge); font-size: .75rem; color: var(--mantine-color-gray-7); }
+.window-status { display: flex; justify-content: space-between; gap: 12px; padding: 7px 14px; background: var(--desktop-surface); border-top: 1px solid var(--desktop-edge); font-size: .75rem; color: var(--mantine-color-dimmed); }
 .dock { position: fixed; bottom: 17px; left: 50%; translate: -50% 0; display: flex; gap: 10px; padding: 7px 10px; z-index: 3; background: var(--desktop-deep); border: 1px solid oklch(54% .032 234); border-radius: 13px; }
 .desktop-home .desktop-home-title { cursor: default; touch-action: auto; }
 .pinned-app { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px; padding: 8px; align-items: center; }
@@ -127,7 +140,9 @@ summary { cursor: pointer; }
 .compose-revisions { background: var(--desktop-surface); }
 .compose-yaml textarea { font-family: var(--mantine-font-family-monospace); line-height: 1.5; tab-size: 2; resize: vertical; }
 .protection-highlight { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 16px; background: var(--mantine-color-blue-0); border-color: var(--mantine-color-blue-2); }
+:root[data-mantine-color-scheme="dark"] .protection-highlight { background: oklch(29% .045 248); border-color: oklch(40% .07 248); }
 .shortcut-icon { display: inline-grid; place-items: center; min-width: 42px; min-height: 42px; background: var(--mantine-color-white); color: var(--mantine-color-blue-8); border: 1px solid var(--desktop-edge); border-radius: 8px; }
+:root[data-mantine-color-scheme="dark"] .shortcut-icon { background: var(--mantine-color-dark-6); color: var(--mantine-color-blue-4); }
 .task-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 18px; }
 .task-link { display: grid; grid-template-columns: 42px minmax(0, 1fr) auto; align-items: center; gap: 12px; color: inherit; text-decoration: none; border-bottom: 1px solid var(--desktop-edge); padding: 12px 4px; }
 .task-link:hover { background: var(--desktop-surface); }

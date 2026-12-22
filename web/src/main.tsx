@@ -54,7 +54,7 @@ function Overview() {
     <Paper className="protection-highlight" p="lg" withBorder>
       <Box className="shortcut-icon"><ShieldCheck size={26} /></Box>
       <Stack gap="xs" align="start">
-        <Text fw={650} size="sm" c="blue.8">Storage protection</Text>
+        <Text fw={650} size="sm" c="var(--desktop-accent-text)">Storage protection</Text>
         <Title order={2} size="h3">Check before updating parity</Title>
         <Text c="dimmed" size="sm">Compare changed files, review array health, and inspect SnapRAID activity. Parity does not replace a backup.</Text>
         <Button component={Link} to="/protection">Open Protection</Button>
@@ -300,7 +300,7 @@ function App() {
     setQuery(createSessionCache());
     setStorage(null);
   }
-  return <MantineProvider theme={theme} forceColorScheme="light"><HashRouter>
+  return <MantineProvider theme={theme} defaultColorScheme="auto"><HashRouter>
     <div className={`desktop${storage ? '' : ' disconnected'}`}>
       <header className="desktop-bar"><Group gap="md"><Group gap="xs" className="wordmark"><Boxes size={21} />hivedenz</Group><Text className="desktop-caption" size="xs">Desktop</Text></Group>
         {storage ? <Group gap="sm"><Badge variant="light" color="teal">Connected</Badge><Button color="gray.2" variant="subtle" size="compact-sm" leftSection={<LogOut size={14} />} onClick={disconnect}>Disconnect</Button></Group> : <Text size="xs">Server administration</Text>}
