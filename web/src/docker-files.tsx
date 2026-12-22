@@ -1,11 +1,24 @@
 import { Anchor, Button, Code, Group, ScrollArea, Stack, Table, Text, VisuallyHidden } from '@mantine/core';
 import { useQuery } from '@tanstack/react-query';
+import { File, FileQuestion, Folder, Link2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { useStorage } from './api';
 import { bytes, ErrorNotice } from './ui';
 
 const files = '/docker/containers/{id}/files';
 const kinds = { file: 'File', directory: 'Directory', symlink: 'Symbolic link', hardlink: 'Hard link', special: 'Special file', unknown: 'Unknown' };
+
+function EntryIcon({ kind }: { kind: keyof typeof kinds }) {
+  const props = { size: 16, strokeWidth: 1.75, 'aria-hidden': true as const, style: { flexShrink: 0 } };
+  switch (kind) {
+    case 'directory': return <Folder {...props} />;
+    case 'file': return <File {...props} />;
+    case 'symlink':
+    case 'hardlink': return <Link2 {...props} />;
+    case 'special':
+    case 'unknown': return <FileQuestion {...props} />;
+  }
+}
 
 export default function ContainerFiles({ id }: { id: string }) {
   const { client, request } = useStorage();
@@ -86,9 +99,14 @@ export default function ContainerFiles({ id }: { id: string }) {
       <Table aria-label="Container directory contents">
         <Table.Thead><Table.Tr><Table.Th>Name</Table.Th><Table.Th>Kind</Table.Th><Table.Th>Size</Table.Th><Table.Th><VisuallyHidden>Actions</VisuallyHidden></Table.Th></Table.Tr></Table.Thead>
         <Table.Tbody>{listing.data.items.map((entry, index) => <Table.Tr key={index}>
-          <Table.Td style={{ overflowWrap: 'anywhere' }}>{entry.kind === 'directory' || entry.kind === 'unknown'
-            ? <Anchor component="button" type="button" ta="left" onClick={() => navigate([...parts, entry.name])}>{entry.name}</Anchor>
-            : entry.name}</Table.Td>
+          <Table.Td style={{ overflowWrap: 'anywhere' }}>
+            <Group gap="xs" wrap="nowrap">
+              <EntryIcon kind={entry.kind} />
+              {entry.kind === 'directory' || entry.kind === 'unknown'
+                ? <Anchor component="button" type="button" ta="left" onClick={() => navigate([...parts, entry.name])}>{entry.name}</Anchor>
+                : entry.name}
+            </Group>
+          </Table.Td>
           <Table.Td>{kinds[entry.kind]}</Table.Td>
           <Table.Td>{entry.size_bytes == null ? '—' : bytes(entry.size_bytes)}</Table.Td>
           <Table.Td>{(entry.kind === 'file' || entry.kind === 'unknown') && <Button variant="subtle" size="compact-sm" disabled={downloading}
