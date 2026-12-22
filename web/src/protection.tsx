@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Alert, Badge, Button, Checkbox, Code, Group, Modal, MultiSelect, NativeSelect,
-  NumberInput, Paper, Progress, SimpleGrid, Stack, Table, Text, Textarea, TextInput, Title,
+  NumberInput, Paper, Progress, SimpleGrid, Stack, Stepper, Table, Tabs, Text, Textarea, TextInput, Title,
 } from '@mantine/core';
 import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useSearchParams } from 'react-router-dom';
@@ -75,9 +75,9 @@ const actionHint: Partial<Record<Proposal['action'], string>> = {
   rollback: 'Restore an exact saved configuration revision. This does not restore data or prior parity.',
 };
 const jobLabel: Record<JobName | 'settings', string> = {
-  diff: 'Compare changes', check: 'Check array', refresh: 'Refresh report', sync: 'Synchronize parity',
-  scrub: 'Scrub array', maintenance: 'Run maintenance', undelete: 'Restore deleted files',
-  heal: 'Repair silent corruption', settings: 'Change maintenance settings',
+  diff: 'Check changes (diff)', check: 'Verify files (check)', refresh: 'Refresh report', sync: 'Update parity (sync)',
+  scrub: 'Scrub array (scrub)', maintenance: 'Run maintenance', undelete: 'Restore deleted files (undelete)',
+  heal: 'Repair silent corruption (heal)', settings: 'Change maintenance settings',
 };
 const jobHint: Record<JobName, string> = {
   diff: 'Compare against the last parity baseline without updating it.',
@@ -555,19 +555,29 @@ function TopologyEditor({ slot, config, targets, recovery, busy, onPreview }: {
   </Stack></form>;
 }
 
+const recoverySteps: Stage[] = ['needs_replacement', 'needs_mount', 'needs_check', 'needs_fix', 'needs_acceptance'];
+
 function Lifecycle({ change, busy, onPreview }: { change: Change; busy: boolean; onPreview: (body: Proposal) => void }) {
   const [quiescent, setQuiescent] = useState(false);
   const [verified, setVerified] = useState(false);
   const { stage, id, action, change_id } = change;
   const recovery = action === 'recover' || stage === 'needs_fix' || stage === 'needs_acceptance';
   const canAdvance = stage === 'needs_mount' || stage === 'needs_diff' || stage === 'needs_check' || stage === 'needs_fix' || stage === 'needs_sync' || stage === 'needs_acceptance' || stage === 'verifying';
+  const recoveryStepIndex = recoverySteps.indexOf(stage);
   return <>
-    <Group><Badge variant="light" color={stage === 'reconciliation_required' ? 'red' : stable(stage) ? 'gray' : 'yellow'}>{stageLabel[stage]}</Badge></Group>
-    <Facts rows={[
-      ['Change ID', <Code>{change_id}</Code>], ['Action', actionLabel[action]], ['Revision', <Code>{change.revision}</Code>],
-      ['Member', change.member], ['Replacement target', change.replacement_target_id], ['Recorded daemon task', change.task],
-      ['Next journal stage', change.next && stageLabel[change.next]],
-    ]} />
+    <Group>
+      <Badge variant="light" color={stage === 'reconciliation_required' ? 'red' : stable(stage) ? 'gray' : 'yellow'}>{stageLabel[stage]}</Badge>
+      <Text size="sm" c="dimmed">{actionLabel[action]}</Text>
+    </Group>
+    {recovery && recoveryStepIndex >= 0 && (
+      <Stepper active={recoveryStepIndex} size="xs" allowNextStepsSelect={false}>
+        <Stepper.Step label="Format" description="Reserved target" />
+        <Stepper.Step label="Mount" description="Original path" />
+        <Stepper.Step label="Check" description="Verify array" />
+        <Stepper.Step label="Fix" description="Scoped repair" />
+        <Stepper.Step label="Accept" description="Finish recovery" />
+      </Stepper>
+    )}
     {change.warning && <Text size="sm">{change.warning}</Text>}
     {stageInstructions[stage] && <Alert color={stage === 'reconciliation_required' ? 'red' : 'yellow'}>{stageInstructions[stage]}</Alert>}
     {stage === 'needs_replacement' && change.replacement_target_id && <Group>{busy
@@ -582,6 +592,16 @@ function Lifecycle({ change, busy, onPreview }: { change: Change; busy: boolean;
         ...(quiescent ? { writers_quiescent: true } : {}),
       })}>{stage === 'needs_acceptance' ? 'Preview recovery acceptance' : 'Preview next stage'}</Button></Group>
     </>}
+    <details>
+      <summary style={{ fontSize: '0.85rem' }}>Change journal metadata</summary>
+      <Stack mt="xs">
+        <Facts rows={[
+          ['Change ID', <Code>{change_id}</Code>], ['Action', actionLabel[action]], ['Revision', <Code>{change.revision}</Code>],
+          ['Member', change.member], ['Replacement target', change.replacement_target_id], ['Recorded daemon task', change.task],
+          ['Next journal stage', change.next && stageLabel[change.next]],
+        ]} />
+      </Stack>
+    </details>
   </>;
 }
 
@@ -789,61 +809,85 @@ function ArrayProtection({ slot, instance, targets, configuration, globalRefresh
           }}>I inspected the current state</Button></Group>
       </Stack>
     </Alert>}
-    {configuration ? <>
-      <Panel title="Desired configuration">
-        <Text size="sm" c="dimmed">The local file is independent of the daemon report. Its revision does not prove that parity is current.</Text>
-        <QueryState pending={config.isPending} error={config.error} retry={() => void config.refetch()} />
-        {config.data === null && <Text size="sm">This provisioned slot has no active definition.</Text>}
-        {config.data && <>
-          {configDrift && <Alert color="red" title="Configuration drift">The current file differs from the recorded revision. Reconcile this change before advancing.</Alert>}
-          {!config.data.compatible && config.data.definition && <Alert color="yellow">The definition contains directives the API cannot validate. Inspect it locally before editing or adopting it.</Alert>}
-          <Facts rows={[
-            ['Stage', stageLabel[config.data.stage]], ['Ownership', config.data.managed ? 'Managed' : 'Not managed'],
-            ['Revision', <Code>{config.data.revision}</Code>], ['Previous revision', <Code>{config.data.previous_revision || '—'}</Code>], ['Change ID', config.data.change_id || '—'],
-          ]} />
-          <DefinitionView value={config.data.definition} />
-        </>}
-      </Panel>
-      {changeId && <Panel title="Configuration change journal">
-        <Group><Button variant="default" onClick={() => { void config.refetch(); void change.refetch(); }} loading={change.isFetching}>Refresh change</Button></Group>
-        <QueryState pending={change.isPending} error={change.error} retry={() => void change.refetch()} />
-        {!freshChange && change.data && <Alert color="yellow">The configuration and the recorded change no longer agree. Refresh both and inspect the state before proceeding.</Alert>}
-        {change.data?.id === id && <Lifecycle key={`${change.data.change_id}:${change.data.stage}`} change={change.data} busy={blocked || configDrift || !freshChange} onPreview={previewTopology} />}
-      </Panel>}
-      {!config.isError && config.data !== undefined && <Panel title="Propose a topology change">
-        {!instance?.compatible && slot.configured && <Text size="sm" c="dimmed">The daemon is unavailable or unverified. The configuration remains readable; the server will recheck daemon and target preconditions before issuing a preview.</Text>}
-        <TopologyEditor key={`${config.data?.revision}:${config.data?.stage}`} slot={slot} config={config.data} targets={targets}
-          recovery={instance?.recovery_enabled ?? false} busy={blocked} onPreview={previewTopology} />
-      </Panel>}
-      {taskPanel}
-    </> : <>
-      <Panel title="Before you update parity">
-        <Text size="sm" c="dimmed">Compare file changes first. Checking verifies files without repairing them; refreshing rereads the report and may wake disks.</Text>
-        <Group>{readOnlyOps.map((op) => <Button key={op} variant={op === 'diff' ? 'filled' : 'default'} disabled={blocked || !canUse(op)}
-          onClick={() => execute({ run: { operation: op } })}>{jobLabel[op]}</Button>)}</Group>
-        {!opsAvailable && <Text size="sm" c="dimmed">Operations require a current compatible daemon observation and server permission.</Text>}
-      </Panel>
-      {reachableSlot ? <>
-        <Observation instance={instance} detail={detail.data} pending={detail.isPending} error={detail.error} retry={() => void detail.refetch()} />
-        <Group><NativeSelect label="Difference and fix entry limit" data={['10', '20', '50', '100']} value={reportLimit} onChange={(event) => setReportLimit(Number(event.currentTarget.value))} /></Group>
-        <Panel title="Maintenance and recovery jobs">
-          {config.data && !stable(config.data.stage) && <Alert color="yellow">A configuration change is pending. Inspect its journal in Configuration and recovery before running other work.</Alert>}
-          <JobEditor can={canUse} disks={detail.data?.disks.data_disks?.map((disk) => disk.name) ?? []}
-            busy={blocked || config.isError || (config.data != null && !stable(config.data.stage))} settings={settings.isError ? undefined : settings.data?.settings}
-            onPreview={(body) => execute({ preview: { kind: 'operation', body } })} />
-        </Panel>
-        {taskPanel}
-        <Panel title="Maintenance settings">
-          <Text size="sm" c="dimmed">Effective daemon settings. The scrub percentage and age apply to maintenance, not a direct scrub job.</Text>
-          <QueryState pending={settings.isPending} error={settings.error} retry={() => void settings.refetch()} />
-          {settings.data && <SettingsView settings={settings.data.settings} />}
-          {settingsAllowed && !settings.isError && settings.data && <SettingsEditor key={settingsVersion} current={settings.data.settings}
-            busy={blocked || !opsAvailable || (config.data != null && !stable(config.data.stage))}
-            onPreview={(patch) => execute({ preview: { kind: 'operation', body: { operation: 'settings', settings: patch } } })} />}
-          {!settingsAllowed && <Text size="sm" c="dimmed">Settings changes are not currently authorized.</Text>}
-        </Panel>
-      </> : <Panel title="No active array in this slot"><Text size="sm">Open Configuration and recovery to inspect the provisioned slot.</Text></Panel>}
-    </>}
+    {configuration ? (
+      <Stack gap="md">
+        {changeId && <Panel title="Configuration change journal">
+          <Group><Button variant="default" onClick={() => { void config.refetch(); void change.refetch(); }} loading={change.isFetching}>Refresh change</Button></Group>
+          <QueryState pending={change.isPending} error={change.error} retry={() => void change.refetch()} />
+          {!freshChange && change.data && <Alert color="yellow">The configuration and the recorded change no longer agree. Refresh both and inspect the state before proceeding.</Alert>}
+          {change.data?.id === id && <Lifecycle key={`${change.data.change_id}:${change.data.stage}`} change={change.data} busy={blocked || configDrift || !freshChange} onPreview={previewTopology} />}
+        </Panel>}
+        <Tabs defaultValue="topology">
+          <Tabs.List mb="md">
+            <Tabs.Tab value="topology">Topology changes</Tabs.Tab>
+            <Tabs.Tab value="definition">Current definition</Tabs.Tab>
+            <Tabs.Tab value="tasks">Task history</Tabs.Tab>
+          </Tabs.List>
+          <Tabs.Panel value="topology">
+            {!config.isError && config.data !== undefined ? <Panel title="Propose a topology change">
+              {!instance?.compatible && slot.configured && <Text size="sm" c="dimmed">The daemon is unavailable or unverified. The configuration remains readable; the server will recheck daemon and target preconditions before issuing a preview.</Text>}
+              <TopologyEditor key={`${config.data?.revision}:${config.data?.stage}`} slot={slot} config={config.data} targets={targets}
+                recovery={instance?.recovery_enabled ?? false} busy={blocked} onPreview={previewTopology} />
+            </Panel> : <QueryState pending={config.isPending} error={config.error} retry={() => void config.refetch()} />}
+          </Tabs.Panel>
+          <Tabs.Panel value="definition">
+            <Panel title="Desired configuration">
+              <Text size="sm" c="dimmed">The local file is independent of the daemon report. Its revision does not prove that parity is current.</Text>
+              <QueryState pending={config.isPending} error={config.error} retry={() => void config.refetch()} />
+              {config.data === null && <Text size="sm">This provisioned slot has no active definition.</Text>}
+              {config.data && <>
+                {configDrift && <Alert color="red" title="Configuration drift">The current file differs from the recorded revision. Reconcile this change before advancing.</Alert>}
+                {!config.data.compatible && config.data.definition && <Alert color="yellow">The definition contains directives the API cannot validate. Inspect it locally before editing or adopting it.</Alert>}
+                <Facts rows={[
+                  ['Stage', stageLabel[config.data.stage]], ['Ownership', config.data.managed ? 'Managed' : 'Not managed'],
+                  ['Revision', <Code>{config.data.revision}</Code>], ['Previous revision', <Code>{config.data.previous_revision || '—'}</Code>], ['Change ID', config.data.change_id || '—'],
+                ]} />
+                <DefinitionView value={config.data.definition} />
+              </>}
+            </Panel>
+          </Tabs.Panel>
+          <Tabs.Panel value="tasks">{taskPanel}</Tabs.Panel>
+        </Tabs>
+      </Stack>
+    ) : reachableSlot ? (
+      <Tabs defaultValue="status">
+        <Tabs.List mb="md">
+          <Tabs.Tab value="status">Status &amp; Parity</Tabs.Tab>
+          <Tabs.Tab value="tasks" rightSection={taskBusy(tasks.data) ? <Badge size="xs" color="blue" variant="light">Active</Badge> : undefined}>Tasks &amp; History</Tabs.Tab>
+          <Tabs.Tab value="settings">Settings</Tabs.Tab>
+        </Tabs.List>
+        <Tabs.Panel value="status">
+          <Stack gap="md">
+            <Panel title="Before you update parity">
+              <Text size="sm" c="dimmed">Compare file changes first. Checking verifies files without repairing them; refreshing rereads the report and may wake disks.</Text>
+              <Group>{readOnlyOps.map((op) => <Button key={op} variant={op === 'diff' ? 'filled' : 'default'} disabled={blocked || !canUse(op)}
+                onClick={() => execute({ run: { operation: op } })}>{jobLabel[op]}</Button>)}</Group>
+              {!opsAvailable && <Text size="sm" c="dimmed">Operations require a current compatible daemon observation and server permission.</Text>}
+            </Panel>
+            <Observation instance={instance} detail={detail.data} pending={detail.isPending} error={detail.error} retry={() => void detail.refetch()} />
+            <Group><NativeSelect label="Difference and fix entry limit" data={['10', '20', '50', '100']} value={reportLimit} onChange={(event) => setReportLimit(Number(event.currentTarget.value))} /></Group>
+            <Panel title="Maintenance and recovery jobs">
+              {config.data && !stable(config.data.stage) && <Alert color="yellow">A configuration change is pending. Inspect its journal in Configuration and recovery before running other work.</Alert>}
+              <JobEditor can={canUse} disks={detail.data?.disks.data_disks?.map((disk) => disk.name) ?? []}
+                busy={blocked || config.isError || (config.data != null && !stable(config.data.stage))} settings={settings.isError ? undefined : settings.data?.settings}
+                onPreview={(body) => execute({ preview: { kind: 'operation', body } })} />
+            </Panel>
+          </Stack>
+        </Tabs.Panel>
+        <Tabs.Panel value="tasks">{taskPanel}</Tabs.Panel>
+        <Tabs.Panel value="settings">
+          <Panel title="Maintenance settings">
+            <Text size="sm" c="dimmed">Effective daemon settings. The scrub percentage and age apply to maintenance, not a direct scrub job.</Text>
+            <QueryState pending={settings.isPending} error={settings.error} retry={() => void settings.refetch()} />
+            {settings.data && <SettingsView settings={settings.data.settings} />}
+            {settingsAllowed && !settings.isError && settings.data && <SettingsEditor key={settingsVersion} current={settings.data.settings}
+              busy={blocked || !opsAvailable || (config.data != null && !stable(config.data.stage))}
+              onPreview={(patch) => execute({ preview: { kind: 'operation', body: { operation: 'settings', settings: patch } } })} />}
+            {!settingsAllowed && <Text size="sm" c="dimmed">Settings changes are not currently authorized.</Text>}
+          </Panel>
+        </Tabs.Panel>
+      </Tabs>
+    ) : <Panel title="No active array in this slot"><Text size="sm">Open Configuration and recovery to inspect the provisioned slot.</Text></Panel>}
     {review && <ReviewModal review={review} onClose={() => setReview(null)} onApprove={() => {
       setReview(null); execute({ apply: review });
     }} />}

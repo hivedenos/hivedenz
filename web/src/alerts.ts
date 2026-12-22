@@ -34,7 +34,7 @@ export interface HostAlertSources {
 
 const lowSpaceWarningPercent = 15;
 const lowSpaceCriticalPercent = 5;
-const pseudoFilesystems: Record<string, true> = {
+export const pseudoFilesystems: Record<string, true> = {
   autofs: true, bpf: true, cgroup: true, cgroup2: true, configfs: true, debugfs: true,
   devpts: true, devtmpfs: true, efivarfs: true, fusectl: true, hugetlbfs: true, mqueue: true,
   nsfs: true, proc: true, pstore: true, ramfs: true, rpc_pipefs: true, securityfs: true,

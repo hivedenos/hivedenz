@@ -1,20 +1,24 @@
 import {
-  Alert, Badge, Button, Checkbox, Code, Group, Modal, NavLink, Paper, Radio,
-  ScrollArea, Select, SimpleGrid, Stack, Table, Text, TextInput, Title,
+  Alert, Badge, Button, Checkbox, Code, Divider, Group, Modal, NavLink, Paper, Radio,
+  ScrollArea, SegmentedControl, Select, SimpleGrid, Stack, Table, Text, TextInput, Title,
 } from '@mantine/core';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { HardDrive, Search } from 'lucide-react';
+import { useMutation, useQuery } from '@tanstack/react-query';
 import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
+import { HardDrive, Search } from 'lucide-react';
+import { pseudoFilesystems } from './alerts';
 import { ApiError, useStorage } from './api';
 import type { components, operations } from './schema';
+import {
+  useDrives, useFilesystemTypes, useMounted, usePartitions, useStorageWrite,
+  type MountQuery, type ObservedMount,
+} from './storage-queries';
 import { bytes, ErrorNotice, namePattern, QueryState } from './ui';
+import { PrepareDriveWizard } from './wizard';
 
 type Schemas = components['schemas'];
 type PartitionRequest = operations['previewPartitionEdit']['requestBody']['content']['application/json'];
 type PartitionPreview = operations['previewPartitionEdit']['responses'][200]['content']['application/json'];
-type MountQuery = NonNullable<operations['listMountedFilesystems']['parameters']['query']>;
-type ObservedMount = operations['listMountedFilesystems']['responses'][200]['content']['application/json']['items'][number];
 type MountRequest = Schemas['BlockMountRequest'];
 type PoolRequest = Schemas['MergerfsMountRequest'];
 type PoolPatch = operations['updateMergerfsMount']['requestBody']['content']['application/json'];
@@ -41,52 +45,6 @@ function positiveInteger(value: string) {
   return Number.isSafeInteger(number) && number > 0 ? number : null;
 }
 
-function useDrives(snapraid = false, enabled = true) {
-  const { client, request } = useStorage();
-  return useQuery({
-    queryKey: ['storage', 'drives', snapraid], enabled,
-    queryFn: ({ signal }) => request(client.GET('/storage/drives', {
-      signal, params: { query: snapraid ? { include_snapraid_info: true } : {} },
-    })),
-  });
-}
-
-function usePartitions(snapraid = false) {
-  const { client, request } = useStorage();
-  return useQuery({
-    queryKey: ['storage', 'partitions', snapraid],
-    queryFn: ({ signal }) => request(client.GET('/storage/partitions', {
-      signal, params: { query: snapraid ? { include_snapraid_info: true } : {} },
-    })),
-  });
-}
-
-function useMounted(query: MountQuery = {}, enabled = true) {
-  const { client, request } = useStorage();
-  return useQuery({
-    queryKey: ['storage', 'mounts', query], enabled,
-    queryFn: ({ signal }) => request(client.GET('/storage/mounts', { signal, params: { query } })),
-  });
-}
-
-function useFilesystemTypes() {
-  const { client, request } = useStorage();
-  return useQuery({
-    queryKey: ['storage', 'filesystem-types'],
-    queryFn: ({ signal }) => request(client.GET('/storage/filesystem-types', { signal })),
-  });
-}
-
-function useStorageWrite<T, V>(mutationFn: (value: V) => Promise<T>) {
-  const cache = useQueryClient();
-  return useMutation({
-    mutationFn,
-    retry: false,
-    networkMode: 'always',
-    gcTime: 0,
-    onSettled: () => { void cache.invalidateQueries({ queryKey: ['storage'] }); },
-  });
-}
 
 function Details({ rows }: { rows: readonly (readonly [string, ReactNode])[] }) {
   return (
@@ -150,57 +108,215 @@ function ReviewActions({ back, confirm, label, busy, disabled, danger }: {
   );
 }
 
+type DiskSegment =
+  | { kind: 'partition'; key: string; partition: Schemas['Partition']; start: number; size: number }
+  | { kind: 'free'; key: string; start: number; size: number };
+
+const minFreeGapBytes = 1024 * 1024;
+
+function buildDiskSegments(driveSize: number, drivePartitions: Schemas['Partition'][]): DiskSegment[] {
+  const sorted = drivePartitions.slice().sort((a, b) => a.start_bytes - b.start_bytes);
+  const segments: DiskSegment[] = [];
+  let cursor = minFreeGapBytes;
+  for (const partition of sorted) {
+    if (partition.start_bytes - cursor >= minFreeGapBytes) {
+      segments.push({ kind: 'free', key: `free:${cursor}`, start: cursor, size: partition.start_bytes - cursor });
+    }
+    segments.push({ kind: 'partition', key: `part:${partition.name}`, partition, start: partition.start_bytes, size: partition.size_bytes });
+    cursor = Math.max(cursor, partition.start_bytes + partition.size_bytes);
+  }
+  if (driveSize - cursor >= minFreeGapBytes) {
+    segments.push({ kind: 'free', key: `free:${cursor}`, start: cursor, size: driveSize - cursor });
+  }
+  return segments;
+}
+
+function driveBadges(drive: Schemas['Drive'], drivePartitions: Schemas['Partition'][], mounts: ObservedMount[]) {
+  const badges: { label: string; color: string }[] = [];
+  const mounted = mounts.some(m => m.device === drive.device_path || drivePartitions.some(p => p.device_path === m.device));
+  if (mounted) badges.push({ label: 'Mounted', color: 'teal' });
+  const roles = new Set<string>();
+  for (const info of drive.snapraid_info ?? []) if (info.role) roles.add(info.role);
+  for (const part of drivePartitions) for (const info of part.snapraid_info ?? []) if (info.role) roles.add(info.role);
+  if (roles.has('parity')) badges.push({ label: 'Parity', color: 'blue' });
+  if (roles.has('data')) badges.push({ label: 'Data', color: 'indigo' });
+  if (roles.has('content')) badges.push({ label: 'Content', color: 'cyan' });
+  if (roles.has('reserved')) badges.push({ label: 'Reserved', color: 'orange' });
+  if (!mounted && roles.size === 0 && !drive.read_only) badges.push({ label: 'Unassigned', color: 'gray' });
+  return badges;
+}
+
 export function Drives() {
+  const [params, setParams] = useSearchParams();
   const [search, setSearch] = useState('');
-  const [selected, setSelected] = useState<string>();
-  const [snapraid, setSnapraid] = useState(false);
-  const drives = useDrives(snapraid);
+  const [selected, setSelected] = useState<string | undefined>(() => params.get('disk') ?? undefined);
+  const [selectedSegmentKey, setSelectedSegmentKey] = useState<string>();
+  const [draft, setDraft] = useState<PartitionDraft>();
+  const [wizardDisk, setWizardDisk] = useState<string | null>(null);
+  const drives = useDrives(true);
+  const partitions = usePartitions(true);
+  const mounts = useMounted();
+
   const term = search.trim().toLowerCase();
   const visible = drives.data?.items.filter((drive) => (
     drive.device_path.toLowerCase().includes(term) || drive.name.toLowerCase().includes(term)
   ));
   const drive = visible?.find((item) => item.name === selected) ?? visible?.[0];
+  const allPartitions = partitions.data?.items ?? [];
+  const allMounts = mounts.data?.items ?? [];
+  const drivePartitions = drive ? allPartitions.filter(item => item.parent_name === drive.name) : [];
+  const segments = drive ? buildDiskSegments(drive.size_bytes, drivePartitions) : [];
+  const activeSegment = segments.find(seg => seg.key === selectedSegmentKey) ?? segments[0];
+  const activeMounts = activeSegment?.kind === 'partition'
+    ? allMounts.filter(m => m.device === activeSegment.partition.device_path)
+    : [];
 
   return (
     <Stack>
       <Group justify="space-between" align="end">
         <TextInput type="search" label="Find a drive" placeholder="Search by name or device path" value={search}
           onChange={(event) => setSearch(event.currentTarget.value)} leftSection={<Search size={16} aria-hidden="true" />} />
-        <Checkbox label="Include SnapRAID membership" checked={snapraid} onChange={(event) => setSnapraid(event.currentTarget.checked)} />
+        <Button onClick={() => setWizardDisk(drive?.name ?? '')}>Prepare drive…</Button>
       </Group>
       <QueryState pending={drives.isPending} error={drives.error} retry={() => void drives.refetch()} />
       {visible && <SimpleGrid cols={{ base: 1, md: 2 }}>
         <Paper withBorder>
           <Text size="sm" fw={600} px="md" py="sm" role="status">{visible.length} {visible.length === 1 ? 'drive' : 'drives'} shown</Text>
-          {visible.map((item) => (
-            <NavLink key={item.name} component="button" type="button" active={item.name === drive?.name}
-              aria-pressed={item.name === drive?.name} onClick={() => setSelected(item.name)}
-              leftSection={<HardDrive size={19} aria-hidden="true" />} label={item.name} description={item.device_path}
-              rightSection={<Text size="sm" style={tableStyle}>{bytes(item.size_bytes)}</Text>} />
-          ))}
+          {visible.map((item) => {
+            const itemPartitions = allPartitions.filter(part => part.parent_name === item.name);
+            const badges = driveBadges(item, itemPartitions, allMounts);
+            return (
+              <NavLink key={item.name} component="button" type="button" active={item.name === drive?.name}
+                aria-pressed={item.name === drive?.name} onClick={() => {
+                  setSelected(item.name);
+                  setSelectedSegmentKey(undefined);
+                  if (params.has('disk')) setParams({ disk: item.name }, { replace: true });
+                }}
+                leftSection={<HardDrive size={19} aria-hidden="true" />}
+                label={<Group gap={6} wrap="wrap">
+                  <Text span size="sm" fw={600}>{item.name}</Text>
+                  {badges.map(b => <Badge key={b.label} size="xs" variant="light" color={b.color}>{b.label}</Badge>)}
+                </Group>}
+                description={item.device_path}
+                rightSection={<Text size="sm" style={tableStyle}>{bytes(item.size_bytes)}</Text>} />
+            );
+          })}
           {visible.length === 0 && <Text c="dimmed" size="sm" p="md">{term ? 'No drives match your search.' : 'The server reported no drives.'}</Text>}
         </Paper>
         {drive && <Paper withBorder p="md" component="aside" aria-label="Selected drive details">
           <Stack gap="md">
-            <Group gap="sm"><HardDrive size={30} aria-hidden="true" /><Title order={2} size="h3">{drive.name}</Title></Group>
+            <Group justify="space-between" wrap="wrap">
+              <Group gap="sm"><HardDrive size={30} aria-hidden="true" /><Title order={2} size="h3">{drive.name}</Title></Group>
+              <Group gap={6}>
+                {driveBadges(drive, drivePartitions, allMounts).map(b => (
+                  <Badge key={b.label} size="sm" variant="light" color={b.color}>{b.label}</Badge>
+                ))}
+              </Group>
+            </Group>
             <Details rows={[
               ['Device', <Code>{drive.device_path}</Code>], ['Size', bytes(drive.size_bytes)],
               ['Device access', drive.read_only ? 'Read-only' : 'Writable'], ['Removable', drive.removable ? 'Yes' : 'No'],
             ]} />
-            {snapraid && <Memberships source={drive} />}
-            <Text size="sm" c="dimmed">A listed drive may still be in use. Check mounts and reservations before changing it.</Text>
-            <Group>
-              <Button variant="default" component={Link} to={`/partitions?disk=${encodeURIComponent(drive.name)}`}>Partitions</Button>
-              <Button component={Link} to={`/mounts?device=${encodeURIComponent(drive.name)}`}>Mount drive…</Button>
-            </Group>
+
+            <Stack gap="xs">
+              <Group justify="space-between">
+                <Text size="sm" fw={600}>Disk layout</Text>
+                <Text size="xs" c="dimmed">{drivePartitions.length} {drivePartitions.length === 1 ? 'partition' : 'partitions'}</Text>
+              </Group>
+              {segments.length > 0 ? (
+                <div className="disk-bar" role="group" aria-label={`Partition layout for ${drive.name}`}>
+                  {segments.map(seg => {
+                    const ratio = drive.size_bytes > 0 ? (seg.size / drive.size_bytes) * 100 : 0;
+                    const isMounted = seg.kind === 'partition' && allMounts.some(m => m.device === seg.partition.device_path);
+                    const label = seg.kind === 'partition' ? seg.partition.name : 'Free';
+                    return (
+                      <button key={seg.key} type="button"
+                        className={`disk-segment${seg.kind === 'free' ? ' free' : isMounted ? ' mounted' : ''}`}
+                        style={{ flexGrow: Math.max(1, Math.round(ratio * 10)) }}
+                        aria-pressed={activeSegment?.key === seg.key}
+                        onClick={() => setSelectedSegmentKey(seg.key)}
+                        title={`${label} · ${bytes(seg.size)}`}>
+                        <span style={{ fontWeight: 600 }}>{label}</span>
+                        <span>{bytes(seg.size)}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : <Text size="sm" c="dimmed">No partitions or allocatable space reported.</Text>}
+
+              {activeSegment?.kind === 'partition' && (
+                <Paper withBorder p="sm" radius="md" bg="var(--desktop-surface)">
+                  <Stack gap="xs">
+                    <Group justify="space-between">
+                      <Text size="sm" fw={600}>Partition {activeSegment.partition.name}</Text>
+                      <Badge size="xs" variant="light" color={activeMounts.length > 0 ? 'teal' : 'gray'}>
+                        {activeMounts.length > 0 ? `Mounted (${activeMounts[0].fs_type})` : 'Not mounted'}
+                      </Badge>
+                    </Group>
+                    <Details rows={[
+                      ['Device', <Code>{activeSegment.partition.device_path}</Code>],
+                      ['Size', bytes(activeSegment.partition.size_bytes)],
+                      ...(activeMounts.length > 0 ? [['Mount path', <Code>{activeMounts.map(m => m.mount_path).join(', ')}</Code>] as const] : []),
+                      ['Access', activeSegment.partition.read_only ? 'Read-only' : 'Writable'],
+                    ]} />
+                    <Group gap="xs">
+                      <Button size="xs" component={Link} to={`/mounts?device=${encodeURIComponent(activeSegment.partition.name)}`}>Mount…</Button>
+                      <Button size="xs" variant="default" component={Link} to="/format">Format…</Button>
+                      <Button size="xs" variant="subtle" color="red" onClick={() => setDraft({ operation: 'delete', partition: activeSegment.partition })}>Delete…</Button>
+                    </Group>
+                    <details>
+                      <summary style={{ fontSize: '0.8rem' }}>Technical details</summary>
+                      <Stack gap="xs" mt="xs">
+                        <Details rows={[
+                          ['Partition #', exactInteger(activeSegment.partition.partition_number)],
+                          ['Start (bytes)', exactInteger(activeSegment.partition.start_bytes)],
+                          ['Exact size', `${exactInteger(activeSegment.partition.size_bytes)} bytes`],
+                        ]} />
+                        <Memberships source={activeSegment.partition} />
+                      </Stack>
+                    </details>
+                  </Stack>
+                </Paper>
+              )}
+
+              {activeSegment?.kind === 'free' && (
+                <Paper withBorder p="sm" radius="md" bg="var(--desktop-surface)">
+                  <Stack gap="xs">
+                    <Text size="sm" fw={600}>Unallocated space</Text>
+                    <Text size="sm" c="dimmed">{bytes(activeSegment.size)} available starting at {exactInteger(activeSegment.start)} bytes.</Text>
+                    <Group gap="xs">
+                      <Button size="xs" disabled={drive.read_only}
+                        onClick={() => setDraft({ operation: 'create', disk: drive.name, start: String(activeSegment.start), size: String(activeSegment.size) })}>
+                        Create partition…
+                      </Button>
+                    </Group>
+                  </Stack>
+                </Paper>
+              )}
+            </Stack>
+
+            <details>
+              <summary style={{ fontSize: '0.85rem' }}>Drive SnapRAID &amp; whole-disk actions</summary>
+              <Stack gap="sm" mt="xs">
+                <Memberships source={drive} />
+                <Group>
+                  <Button size="xs" variant="default" component={Link} to={`/partitions?disk=${encodeURIComponent(drive.name)}`}>Partition table view</Button>
+                  <Button size="xs" variant="default" component={Link} to={`/mounts?device=${encodeURIComponent(drive.name)}`}>Mount whole drive…</Button>
+                </Group>
+              </Stack>
+            </details>
           </Stack>
         </Paper>}
       </SimpleGrid>}
+      {draft && <PartitionDialog draft={draft} close={() => setDraft(undefined)} />}
+      {wizardDisk !== null && <PrepareDriveWizard initialDisk={wizardDisk || undefined} close={() => setWizardDisk(null)} />}
     </Stack>
   );
 }
 
-type PartitionDraft = { operation: 'create'; disk: string } | { operation: 'delete'; partition: Schemas['Partition'] };
+type PartitionDraft =
+  | { operation: 'create'; disk: string; start?: string; size?: string }
+  | { operation: 'delete'; partition: Schemas['Partition'] };
 
 export function Partitions() {
   const [params, setParams] = useSearchParams();
@@ -261,8 +377,8 @@ function PartitionDialog({ draft, close }: { draft: PartitionDraft; close: () =>
   const creating = draft.operation === 'create';
   const drives = useDrives(false, creating);
   const [disk, setDisk] = useState<string | null>(creating ? draft.disk || null : null);
-  const [start, setStart] = useState('');
-  const [size, setSize] = useState('');
+  const [start, setStart] = useState(creating && draft.start ? draft.start : '');
+  const [size, setSize] = useState(creating && draft.size ? draft.size : '');
   const preview = useMutation({
     retry: false,
     networkMode: 'always',
@@ -557,22 +673,36 @@ function MountDialog({ initialDevice, close }: { initialDevice: string | null; c
               <Select label="Filesystem type" description="Only types allowed by the server are listed. The device must already have this filesystem."
                 data={allowlist ?? []} value={fs} onChange={setFs} />
               {types.data && !allowlist?.length && <Alert color="yellow">The daemon does not allow any block filesystems to be mounted.</Alert>}
-              {fs === 'btrfs' && <TextInput label="Btrfs subvolume ID" inputMode="numeric" value={subvolume}
-                description={`Leave empty for the on-disk default, or enter 5 for the top level. This browser accepts exact IDs up to ${maxIntegerText}.`}
-                error={subvolumeId === null ? 'Enter a positive whole number in range.' : undefined} onChange={(event) => setSubvolume(event.currentTarget.value)} />}
-              <Checkbox label="Mount read-only" checked={readOnly || mustReadOnly} disabled={mustReadOnly}
-                onChange={(event) => setReadOnly(event.currentTarget.checked)} />
+              <Stack gap={6}>
+                <Text size="sm" fw={600}>Access mode</Text>
+                <SegmentedControl value={readOnly || mustReadOnly ? 'ro' : 'rw'}
+                  onChange={(value) => { if (!mustReadOnly) setReadOnly(value === 'ro'); }}
+                  data={[
+                    { value: 'ro', label: 'Read-only' },
+                    { value: 'rw', label: 'Read & write', disabled: mustReadOnly },
+                  ]} />
+              </Stack>
+              <Checkbox label="Mount automatically after restart" checked={persistent && canPersist} disabled={!canPersist}
+                onChange={(event) => setPersistent(event.currentTarget.checked)} />
               {fs === 'xfs' && (readOnly || mustReadOnly) && <Text size="sm" c="dimmed">Read-only XFS can still replay its journal.</Text>}
-              {fs === 'btrfs' && <Text size="sm" c="dimmed">Only verified standalone Btrfs filesystems can be mounted. Read-only mounts skip log replay, so pending changes may not be visible.</Text>}
+              {fs === 'btrfs' && <Text size="sm" c="dimmed">Only verified standalone Btrfs filesystems can be mounted. Read-only mounts skip log replay.</Text>}
               {loop && <Text size="sm">Managed loop image: <Code>{loop.image}</Code>. Managed loops and their partitions cannot be persisted.</Text>}
               {isLoop && !loop && loops.isPending && <Text size="sm" c="dimmed">Checking whether the loop is managed…</Text>}
               {isLoop && !loopDisabled && loops.isError && <>
                 <ErrorNotice error={loops.error} />
                 <Text size="sm">Persistence is unavailable while the loop attachment cannot be verified.</Text>
               </>}
-              <Checkbox label="Mount automatically after restart" checked={persistent && canPersist} disabled={!canPersist}
-                description="A saved fstab entry uses the current device name, which can change after reboot."
-                onChange={(event) => setPersistent(event.currentTarget.checked)} />
+              {(fs === 'btrfs' || canPersist) && (
+                <details>
+                  <summary style={{ fontSize: '0.85rem' }}>Advanced options</summary>
+                  <Stack gap="xs" mt="xs">
+                    {fs === 'btrfs' && <TextInput label="Btrfs subvolume ID" inputMode="numeric" value={subvolume}
+                      description={`Leave empty for the on-disk default, or enter 5 for the top level. Exact IDs up to ${maxIntegerText}.`}
+                      error={subvolumeId === null ? 'Enter a positive whole number in range.' : undefined} onChange={(event) => setSubvolume(event.currentTarget.value)} />}
+                    {canPersist && <Text size="xs" c="dimmed">A saved fstab entry uses the current device name, which can change after reboot.</Text>}
+                  </Stack>
+                </details>
+              )}
               <Group justify="flex-end"><Button variant="default" onClick={close}>Cancel</Button>
                 <Button disabled={!body} onClick={() => {
                   if (body && source) setReview({ body, path: source.device_path, image: loop?.image });
@@ -715,35 +845,62 @@ function PoolDetails({ info }: { info: Schemas['MergerfsInfo'] }) {
 
 export function Pools() {
   const [dialog, setDialog] = useState<'create' | 'change'>();
+  const [mountDialog, setMountDialog] = useState<'mount' | 'unmount'>();
+  const [showSystem, setShowSystem] = useState(false);
   const [inspection, setInspection] = useState<ObservedMount>();
   const types = useFilesystemTypes();
   const mounts = useMounted();
   const mergerfs = types.data?.mergerfs;
   const canCreate = Boolean(mergerfs?.allowed && mergerfs.configured && mergerfs.helper_available && mergerfs.fuse_available);
+  const allMounts = mounts.data?.items ?? [];
+  const poolMounts = allMounts.filter((item) => item.fs_type === 'fuse.mergerfs');
+  const otherMounts = allMounts.filter((item) => item.fs_type !== 'fuse.mergerfs' && (showSystem || !Object.hasOwn(pseudoFilesystems, item.fs_type)));
+
   return (
-    <Stack>
-      <Group justify="space-between">
-        <Title order={2} size="h3">Pool inspection</Title>
-        <Group gap="xs">
-          <Button variant="default" onClick={() => setDialog('change')}>Change live setting…</Button>
-          <Button onClick={() => setDialog('create')} disabled={!canCreate}>Create pool…</Button>
+    <Stack gap="lg">
+      <Stack gap="sm">
+        <Group justify="space-between">
+          <Title order={2} size="h3">Directory pools</Title>
+          <Group gap="xs">
+            <Button variant="default" onClick={() => setDialog('change')}>Change live setting…</Button>
+            <Button onClick={() => setDialog('create')} disabled={!canCreate}>Create pool…</Button>
+          </Group>
         </Group>
-      </Group>
-      <Text size="sm" c="dimmed">mergerfs combines configured folders. Pooling does not provide redundancy or backups.</Text>
-      <QueryState pending={types.isPending} error={types.error} retry={() => void types.refetch()} />
-      {mergerfs && !canCreate && <Alert color="yellow" title="Pool creation is unavailable">
-        <ul style={{ margin: 0, paddingInlineStart: '1.25rem' }}>
-          {!mergerfs.allowed && <li>The daemon’s mount allowlist does not include mergerfs.</li>}
-          {!mergerfs.configured && <li>An administrator must configure a helper and branch IDs.</li>}
-          {!mergerfs.helper_available && <li>The configured helper is unavailable.</li>}
-          {!mergerfs.fuse_available && <li>FUSE is unavailable.</li>}
-        </ul>
-      </Alert>}
-      <QueryState pending={mounts.isPending} error={mounts.error} retry={() => void mounts.refetch()} />
-      {mounts.data && <MountTable pools items={mounts.data.items.filter((item) => item.fs_type === 'fuse.mergerfs')} inspect={setInspection} />}
-      <Text size="sm" c="dimmed">The kernel source is informational, not a list of branches. Only the daemon can verify ownership or whether a pool can be edited.</Text>
+        <Text size="sm" c="dimmed">mergerfs combines configured folders. Pooling does not provide redundancy or backups.</Text>
+        <QueryState pending={types.isPending} error={types.error} retry={() => void types.refetch()} />
+        {mergerfs && !canCreate && <Alert color="yellow" title="Pool creation is unavailable">
+          <ul style={{ margin: 0, paddingInlineStart: '1.25rem' }}>
+            {!mergerfs.allowed && <li>The daemon’s mount allowlist does not include mergerfs.</li>}
+            {!mergerfs.configured && <li>An administrator must configure a helper and branch IDs.</li>}
+            {!mergerfs.helper_available && <li>The configured helper is unavailable.</li>}
+            {!mergerfs.fuse_available && <li>FUSE is unavailable.</li>}
+          </ul>
+        </Alert>}
+        <QueryState pending={mounts.isPending} error={mounts.error} retry={() => void mounts.refetch()} />
+        {mounts.data && <MountTable pools items={poolMounts} inspect={setInspection} />}
+      </Stack>
+
+      <Divider />
+
+      <Stack gap="sm">
+        <Group justify="space-between" wrap="wrap">
+          <Group gap="md">
+            <Title order={2} size="h3">Mounted filesystems</Title>
+            <Checkbox label="Show system filesystems" checked={showSystem} onChange={(event) => setShowSystem(event.currentTarget.checked)} />
+          </Group>
+          <Group gap="xs">
+            <Button variant="default" onClick={() => setMountDialog('unmount')}>Unmount by name…</Button>
+            <Button onClick={() => setMountDialog('mount')}>Mount filesystem…</Button>
+          </Group>
+        </Group>
+        {mounts.data && <MountTable items={otherMounts} inspect={setInspection} />}
+        <Text size="sm" c="dimmed">Rows are observations, not ownership records. Only the daemon can verify ownership or whether a pool can be edited.</Text>
+      </Stack>
+
       {inspection && <MountInspection mount={inspection} close={() => setInspection(undefined)} />}
       {dialog && <PoolDialog mode={dialog} close={() => setDialog(undefined)} />}
+      {mountDialog === 'mount' && <MountDialog initialDevice={null} close={() => setMountDialog(undefined)} />}
+      {mountDialog === 'unmount' && <UnmountDialog close={() => setMountDialog(undefined)} />}
     </Stack>
   );
 }

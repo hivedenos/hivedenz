@@ -11,7 +11,8 @@ import { createStorage, StorageContext } from './api';
 import type { StorageSession } from './api';
 import { ErrorNotice, QueryState } from './ui';
 import { PinnedApps, usePinnedApps } from './docker-apps';
-import { AlertsPage, DesktopAlertsBanner, HostAlertsPanel, useHostAlerts } from './alerts-ui';
+import { AlertsPage, DesktopAlertsBanner, useHostAlerts } from './alerts-ui';
+import { Overview } from './overview';
 
 const Drives = lazy(() => import('./devices').then(m => ({ default: m.Drives })));
 const Partitions = lazy(() => import('./devices').then(m => ({ default: m.Partitions })));
@@ -28,49 +29,22 @@ const theme = createTheme({
   fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
   headings: { fontWeight: '650' },
 });
-const pages = [
+const primaryPages = [
   { path: '/', name: 'Overview', icon: Grid2X2, component: Overview },
-  { path: '/alerts', name: 'Alerts', icon: Bell, component: AlertsPage },
   { path: '/drives', name: 'Drives', icon: HardDrive, component: Drives },
+  { path: '/pools', name: 'Pools & Mounts', icon: Boxes, component: Pools },
+  { path: '/protection', name: 'Protection', icon: ShieldCheck, component: Protection },
+  { path: '/alerts', name: 'Alerts', icon: Bell, component: AlertsPage },
+];
+const toolPages = [
   { path: '/partitions', name: 'Partitions', icon: Database, component: Partitions },
   { path: '/mounts', name: 'Mounts', icon: FolderOpen, component: Mounts },
-  { path: '/pools', name: 'Directory pools', icon: Boxes, component: Pools },
-  { path: '/protection', name: 'Protection', icon: ShieldCheck, component: Protection },
-  { path: '/images', name: 'Disk images', icon: Disc3, component: DiskImages },
   { path: '/format', name: 'Format storage', icon: Database, component: FormatStorage },
+  { path: '/images', name: 'Disk images', icon: Disc3, component: DiskImages },
   { path: '/capabilities', name: 'Capabilities', icon: Info, component: Capabilities },
-  { path: '/guide', name: 'Quick guide', icon: CircleHelp, component: Guide },
 ];
-const tasks = [
-  { path: '/drives', title: 'Find a drive', detail: 'Identify devices, capacity, and storage reservations.', icon: HardDrive },
-  { path: '/mounts', title: 'Access files', detail: 'See mounted folders or mount an existing filesystem.', icon: FolderOpen },
-  { path: '/partitions', title: 'Manage partitions', detail: 'Inspect the disk layout or preview a change.', icon: Database },
-  { path: '/pools', title: 'Combine folders', detail: 'Inspect or configure a mergerfs directory pool.', icon: Boxes },
-];
-
-function Overview() {
-  return <Stack gap="xl">
-    <HostAlertsPanel compact />
-    <Paper className="protection-highlight" p="lg" withBorder>
-      <Box className="shortcut-icon"><ShieldCheck size={26} /></Box>
-      <Stack gap="xs" align="start">
-        <Text fw={650} size="sm" c="var(--desktop-accent-text)">Storage protection</Text>
-        <Title order={2} size="h3">Check before updating parity</Title>
-        <Text c="dimmed" size="sm">Compare changed files, review array health, and inspect SnapRAID activity. Parity does not replace a backup.</Text>
-        <Button component={Link} to="/protection">Open Protection</Button>
-      </Stack>
-    </Paper>
-    <section aria-labelledby="common-tasks">
-      <Title id="common-tasks" order={2} size="h3" mb="xs">Common tasks</Title>
-      <div className="task-list">{tasks.map(task => <Link className="task-link" key={task.path} to={task.path}>
-        <span className="shortcut-icon"><task.icon size={21} /></span>
-        <span><Text component="span" fw={650}>{task.title}</Text><Text component="span" size="sm" c="dimmed" display="block">{task.detail}</Text></span>
-        <span aria-hidden="true">→</span>
-      </Link>)}</div>
-    </section>
-    <details><summary>More storage tools</summary><Group mt="sm" gap="xs">{pages.slice(7, 10).map(page => <Button key={page.path} component={Link} to={page.path} variant="default">{page.name}</Button>)}</Group></details>
-  </Stack>;
-}
+const guidePage = { path: '/guide', name: 'Quick guide', icon: CircleHelp, component: Guide };
+const pages = [...primaryPages, ...toolPages, guidePage];
 
 function Guide() {
   return <Stack gap="lg">
@@ -211,7 +185,7 @@ function DesktopWorkspace({ dirtyRef }: { dirtyRef: RefObject<boolean> }) {
   }, [location, onDocker, onHome, onStorage, pathname]);
   const storageRoute = onStorage ? location : storageLocation.current;
   const storageTitle = pages.find(page => page.path === storageRoute?.pathname)?.name ?? 'Page not found';
-  const toolsOpen = pages.slice(7, 10).some(page => page.path === storageRoute?.pathname);
+  const toolsOpen = toolPages.some(page => page.path === storageRoute?.pathname);
   const hostAlerts = useHostAlerts();
   const storageUrl = storageRoute ? `${storageRoute.pathname}${storageRoute.search}` : '/';
   const dockerUrl = onDocker ? `${pathname}${location.search}` : dockerLocation.current ?? '/docker/stacks';
@@ -244,9 +218,9 @@ function DesktopWorkspace({ dirtyRef }: { dirtyRef: RefObject<boolean> }) {
         <footer className="window-status"><span>Hivedenz Desktop</span><span>API session</span></footer>
       </main>}
       {storageRoute && <ManagerWindow name="Storage Manager" icon={HardDrive} section="storage" pathname={storageRoute.pathname} title={storageTitle} visible={onStorage} onDesktop={toDesktop} nav={<>
-        {pages.slice(0, 7).map(renderNav)}
-        <details key={toolsOpen ? 'tools open' : 'tools closed'} open={toolsOpen}><summary>Storage tools</summary>{pages.slice(7, 10).map(renderNav)}</details>
-        {renderNav(pages[10])}
+        {primaryPages.map(renderNav)}
+        <details key={toolsOpen ? 'tools open' : 'tools closed'} open={toolsOpen}><summary>Storage tools</summary>{toolPages.map(renderNav)}</details>
+        {renderNav(guidePage)}
       </>}>
         <ContentBoundary key={storageRoute.pathname} section="storage"><Suspense fallback={<QueryState pending error={null} />}>
           <Routes location={storageRoute}>{pages.map(page => <Route key={page.path} path={page.path} element={<page.component />} />)}
