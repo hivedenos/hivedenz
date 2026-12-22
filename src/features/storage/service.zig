@@ -320,7 +320,16 @@ pub const Service = struct {
 
         // _ = try mounts.inspect(root);
 
-        const loop_root = if (config.loop_image_root) |path| try loop.openRoot(path) else null;
+        const loop_root: ?linux.fd_t = if (config.loop_image_root) |path| blk: {
+            std.Io.Dir.cwd().createDirPath(io, path) catch |err| {
+                std.log.warn("Unable to create loop_image_root {s}: {s}", .{ path, @errorName(err) });
+                break :blk null;
+            };
+            break :blk loop.openRoot(path) catch |err| {
+                std.log.warn("Unable to open loop_image_root {s}: {s}", .{ path, @errorName(err) });
+                break :blk null;
+            };
+        } else null;
 
         return .{
             .loop_root = loop_root,
