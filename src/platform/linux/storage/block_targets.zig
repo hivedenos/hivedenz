@@ -6,7 +6,7 @@ const linux = std.os.linux;
 const Dir = std.Io.Dir;
 const Allocator = std.mem.Allocator;
 
-const KernelName = [64:0]u8;
+pub const KernelName = [64:0]u8;
 const Text = [256:0]u8;
 const block_info_limit: std.Io.Limit = .limited(8 * 1024 * 1024);
 
