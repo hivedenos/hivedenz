@@ -49,7 +49,7 @@ pub const State = struct {
         other_paths: [3][:0]const u8,
     ) !State {
         const resolved_config = std.Io.Dir.cwd().realPathFileAlloc(io, config_path, allocator) catch |err| switch (err) {
-            error.FileNotFound => try allocator.dupeZ(u8, config_path),
+            error.FileNotFound => try allocator.dupeSentinel(u8, config_path, 0),
             else => return err,
         };
         return .{

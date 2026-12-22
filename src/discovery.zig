@@ -190,7 +190,7 @@ pub fn parseMergerfsBranches(
         }
         if (duplicate) continue;
 
-        const mp_z = try a.dupeZ(u8, raw_mp);
+        const mp_z = try a.dupeSentinel(u8, raw_mp, 0);
         const id = try makeBranchId(a, raw_mp, branches.items);
         const boot_stable = fstabHasMountpoint(fstab_bytes, raw_mp);
 
@@ -299,9 +299,9 @@ fn discoverSnapraidSlots(a: std.mem.Allocator, io: std.Io) ![]const snapraid.Slo
         if (stem.len == 0) continue;
         storage_types.validateName(stem) catch continue;
 
-        const conf_path = try std.fmt.allocPrintSentinel(a, "/etc/snapraid/{s}", .{entry.name}, 0);
-        const unit_name = try std.fmt.allocPrintSentinel(a, "snapraidd@{s}.service", .{stem}, 0);
-        const auth_path_candidate = try std.fmt.allocPrintSentinel(a, "/etc/hivedenz/{s}.auth", .{stem}, 0);
+        const conf_path = try a.printSentinel("/etc/snapraid/{s}", .{entry.name}, 0);
+        const unit_name = try a.printSentinel("snapraidd@{s}.service", .{stem}, 0);
+        const auth_path_candidate = try a.printSentinel("/etc/hivedenz/{s}.auth", .{stem}, 0);
         const creds_file: ?[:0]const u8 = if (std.Io.Dir.cwd().access(io, auth_path_candidate, .{})) |_|
             auth_path_candidate
         else |_|
@@ -466,7 +466,7 @@ pub fn parseSnapraidTargets(
             group_idx = groups.items.len - 1;
         }
         const g = &groups.items[group_idx.?];
-        const path_z = try a.dupeZ(u8, role.path);
+        const path_z = try a.dupeSentinel(u8, role.path, 0);
         switch (role.kind) {
             .data => if (g.data == null) {
                 g.data = path_z;
@@ -484,7 +484,7 @@ pub fn parseSnapraidTargets(
     for (groups.items) |g| {
         if (targets.items.len >= 128) break;
         const ident = resolver.resolve(a, g.mount) orelse continue;
-        const mp_z = try a.dupeZ(u8, g.mount.mountpoint);
+        const mp_z = try a.dupeSentinel(u8, g.mount.mountpoint, 0);
         const id = try makeTargetId(a, g.mount.mountpoint, targets.items);
 
         const candidate: snapraid.Target = .{

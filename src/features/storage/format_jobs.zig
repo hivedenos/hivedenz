@@ -99,7 +99,7 @@ pub const State = struct {
         guard: Guard,
     ) !*State {
         const path = std.Io.Dir.cwd().realPathFileAlloc(io, config_path, allocator) catch |err| switch (err) {
-            error.FileNotFound => try allocator.dupeZ(u8, config_path),
+            error.FileNotFound => try allocator.dupeSentinel(u8, config_path, 0),
             else => return err,
         };
         errdefer allocator.free(path);
