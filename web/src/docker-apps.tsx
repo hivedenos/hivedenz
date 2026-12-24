@@ -3,9 +3,9 @@ import { AppWindow, ArrowUpRight, Image, Monitor, Play, Plus, Server, Settings }
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 
-const icons = { App: AppWindow, Media: Play, Photos: Image, Server, Dashboard: Monitor };
-type AppIcon = keyof typeof icons;
-interface PinnedApp { id: string; name: string; url: string; icon: AppIcon }
+export const appIcons = { App: AppWindow, Media: Play, Photos: Image, Server, Dashboard: Monitor };
+export type AppIcon = keyof typeof appIcons;
+export interface PinnedApp { id: string; name: string; url: string; icon: AppIcon }
 interface PinnedAppsProps { apps: PinnedApp[]; error: string | null; edit: (app?: PinnedApp) => void }
 export interface DockerAppSource {
   container: string;
@@ -17,7 +17,7 @@ const storageKey = 'hivedenz:pinned-apps:v1';
 const maxNameLength = 70;
 const blank = { name: '', url: '', icon: 'App' as AppIcon };
 
-function webUrl(value: string) {
+export function webUrl(value: string) {
   const input = value.trim();
   if (!/^https?:\/\//i.test(input)) return null;
   try {
@@ -31,7 +31,7 @@ function readApps(): { apps: PinnedApp[]; error: string | null } {
   try {
     const value: unknown = JSON.parse(localStorage.getItem(storageKey) ?? '[]');
     const apps = Array.isArray(value) ? value.filter((app): app is PinnedApp => app && typeof app.id === 'string'
-      && typeof app.name === 'string' && typeof app.url === 'string' && webUrl(app.url) !== null && Object.hasOwn(icons, app.icon)) : [];
+      && typeof app.name === 'string' && typeof app.url === 'string' && webUrl(app.url) !== null && Object.hasOwn(appIcons, app.icon)) : [];
     return { apps, error: null };
   } catch { return { apps: [], error: 'Could not load pinned apps from this browser.' }; }
 }
@@ -91,7 +91,7 @@ export function usePinnedApps() {
       <TextInput data-autofocus={form.docker ? true : undefined} required label="Web URL" type="url" maxLength={2048}
         description={form.docker ? 'Enter the full HTTP or HTTPS address your browser can reach, including any proxy path.' : 'Enter a URL your browser can reach.'}
         placeholder="https://app.example.net" value={form.url} onChange={event => setForm({ ...form, url: event.currentTarget.value })} />
-      <Select label="Icon" data={Object.keys(icons)} value={form.icon} allowDeselect={false} onChange={value => { if (value && Object.hasOwn(icons, value)) setForm({ ...form, icon: value as AppIcon }); }} />
+      <Select label="Icon" data={Object.keys(appIcons)} value={form.icon} allowDeselect={false} onChange={value => { if (value && Object.hasOwn(appIcons, value)) setForm({ ...form, icon: value as AppIcon }); }} />
       {formError && <Alert color="red" role="alert">{formError}</Alert>}
       <Group justify="space-between">
         {form.id && <Button variant="subtle" color="red" onClick={() => persist(apps.filter(app => app.id !== form.id))}>Remove shortcut</Button>}
@@ -109,7 +109,7 @@ export function PinnedApps({ apps, error, edit }: PinnedAppsProps) {
     {error && <Alert color="red" role="alert">{error}</Alert>}
     {apps.length ? <SimpleGrid cols={{ base: 1, sm: 2, lg: 3 }}>
       {apps.map(app => {
-        const Icon = icons[app.icon];
+        const Icon = appIcons[app.icon];
         return <Paper key={app.id} className="pinned-app" withBorder>
           <Anchor className="pinned-app-link" href={app.url} target="_blank" rel="noopener noreferrer" aria-label={`${app.name} (opens in a new tab)`}>
             <span className="shortcut-icon"><Icon size={20} aria-hidden="true" /></span>
