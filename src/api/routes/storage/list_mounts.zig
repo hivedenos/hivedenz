@@ -19,6 +19,7 @@ pub fn handle(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         .include_mergerfs_info = mergerfs or (info != null and app.storage.snapraid_targets.len != 0),
     });
     defer listing.deinit(res.arena);
+    const owned = try app.storage.snapshotOwnedMounts(res.arena);
 
     var json: std.json.Stringify = .{ .writer = res.writer() };
     try json.beginObject();
@@ -53,6 +54,23 @@ pub fn handle(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         try json.write(capacity_error);
         try json.objectField("capacity_errno");
         try json.write(capacity_errno);
+        var owned_name: ?[]const u8 = null;
+        var loop_id_slice: ?[]const u8 = null;
+        for (owned) |entry| {
+            const matched = if (item.mount_id) |id|
+                entry.mount_id != null and entry.mount_id.? == id
+            else
+                std.mem.eql(u8, item.mount_point, entry.mount_path);
+            if (matched) {
+                owned_name = entry.name;
+                if (entry.loop_id) |*lid| loop_id_slice = lid[0..];
+                break;
+            }
+        }
+        try json.objectField("owned_name");
+        try json.write(owned_name);
+        try json.objectField("loop_id");
+        try json.write(loop_id_slice);
         if (item.xfs_geometry) |result| {
             try json.objectField("xfs_geometry");
             try json.write(if (result == .available) result.available else null);

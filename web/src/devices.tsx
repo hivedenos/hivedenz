@@ -487,7 +487,7 @@ function keyForMount(mount: ObservedMount) {
   return JSON.stringify([mount.mount_path, mount.fs_type, mount.device]);
 }
 
-function MountTable({ items, pools, inspect }: { items: ObservedMount[]; pools?: boolean; inspect: (mount: ObservedMount) => void }) {
+function MountTable({ items, pools, inspect, onUnmount }: { items: ObservedMount[]; pools?: boolean; inspect: (mount: ObservedMount) => void; onUnmount?: (name: string) => void }) {
   if (!items.length) return <Text c="dimmed" size="sm">{pools ? 'No mounted mergerfs pools were reported.' : 'No mounted filesystems were reported.'}</Text>;
   const occurrences = new Map<string, number>();
   return (
@@ -500,12 +500,24 @@ function MountTable({ items, pools, inspect }: { items: ObservedMount[]; pools?:
           occurrences.set(key, occurrence);
           return (
             <Table.Tr key={`${key}:${occurrence}`}>
-              <Table.Td><Code style={dataText}>{mount.mount_path}</Code></Table.Td>
+              <Table.Td>
+                <Code style={dataText}>{mount.mount_path}</Code>
+                {mount.owned_name
+                  ? <Text size="xs" c="dimmed">Owned: <Code>{mount.owned_name}</Code></Text>
+                  : <Text size="xs" c="dimmed">Not owned by this daemon</Text>}
+              </Table.Td>
               <Table.Td>{mount.fs_type}<Text size="xs" c="dimmed" style={dataText}>{mount.device}</Text></Table.Td>
               <Table.Td ta="right">{mount.capacity ? bytes(mount.capacity.available_bytes) : 'Unavailable'}
                 {mount.capacity && <Text size="xs" c="dimmed">{bytes(mount.capacity.total_bytes)} total</Text>}
               </Table.Td>
-              <Table.Td><Button variant="default" size="xs" onClick={() => inspect(mount)} aria-label={`Inspect ${mount.mount_path}`}>Inspect</Button></Table.Td>
+              <Table.Td>
+                <Group gap="xs" wrap="nowrap">
+                  <Button variant="default" size="xs" onClick={() => inspect(mount)} aria-label={`Inspect ${mount.mount_path}`}>Inspect</Button>
+                  {mount.owned_name && onUnmount && (
+                    <Button variant="light" color="orange" size="xs" onClick={() => onUnmount(mount.owned_name!)} aria-label={`Unmount ${mount.owned_name}`}>Unmount</Button>
+                  )}
+                </Group>
+              </Table.Td>
             </Table.Tr>
           );
         })}</Table.Tbody>
@@ -542,7 +554,7 @@ function MountInspection({ mount, close }: { mount: ObservedMount; close: () => 
         ['Capacity', capacity
           ? `${bytes(capacity.available_bytes)} available / ${bytes(capacity.total_bytes)} total (${bytes(capacity.free_bytes)} free)`
           : capacityError === 'capacity_overflow' ? 'Unavailable: capacity exceeds the supported range' : 'Unavailable: capacity could not be read'],
-        ['Ownership', 'Not reported by the mount inventory'],
+        ['Ownership', mount.owned_name ? <>Owned (<Code>{mount.owned_name}</Code>)</> : 'Not owned by this daemon session — unmount on host'],
       ]} />
       {probeKind && <Checkbox label={`Include ${probeKind[1]}`} checked={probe} onChange={(event) => setProbe(event.currentTarget.checked)} />}
       <Checkbox label="Include SnapRAID membership" checked={snapraid} onChange={(event) => setSnapraid(event.currentTarget.checked)} />
@@ -581,6 +593,7 @@ export function Mounts() {
   const [params, setParams] = useSearchParams();
   const device = params.get('device');
   const [dialog, setDialog] = useState<'mount' | 'unmount'>();
+  const [unmountName, setUnmountName] = useState('');
   const [inspection, setInspection] = useState<ObservedMount>();
   const mounts = useMounted();
   const closeMount = () => {
@@ -592,16 +605,16 @@ export function Mounts() {
       <Group justify="space-between">
         <Text size="sm" c="dimmed">{mounts.data ? `${mounts.data.items.length} observed mounts` : 'Mount namespace inventory'}</Text>
         <Group gap="xs">
-          <Button variant="default" onClick={() => setDialog('unmount')}>Unmount by name…</Button>
+          <Button variant="default" onClick={() => { setUnmountName(''); setDialog('unmount'); }}>Unmount by name…</Button>
           <Button onClick={() => setDialog('mount')}>Mount filesystem…</Button>
         </Group>
       </Group>
       <QueryState pending={mounts.isPending} error={mounts.error} retry={() => void mounts.refetch()} />
-      {mounts.data && <MountTable items={mounts.data.items} inspect={setInspection} />}
-      <Text size="sm" c="dimmed">Rows are observations, not ownership records. Only the running daemon can verify ownership; mounts from an earlier run or boot are not adopted.</Text>
+      {mounts.data && <MountTable items={mounts.data.items} inspect={setInspection} onUnmount={(name) => { setUnmountName(name); setDialog('unmount'); }} />}
+      <Text size="sm" c="dimmed">Owned mounts can be unmounted directly. Loop mounts created by Hivedenz are adopted across daemon restarts when their runtime state matches; other prior mounts must be unmounted on the host.</Text>
       {inspection && <MountInspection mount={inspection} close={() => setInspection(undefined)} />}
       {dialog === 'mount' || device ? <MountDialog key={device ?? ''} initialDevice={device} close={closeMount} /> : null}
-      {dialog === 'unmount' && <UnmountDialog close={() => setDialog(undefined)} />}
+      {dialog === 'unmount' && <UnmountDialog initialName={unmountName} close={() => setDialog(undefined)} />}
     </Stack>
   );
 }
@@ -727,9 +740,9 @@ function MountSuccess({ data }: { data: operations['mountDevice']['responses'][2
   );
 }
 
-function UnmountDialog({ close }: { close: () => void }) {
+function UnmountDialog({ initialName = '', close }: { initialName?: string; close: () => void }) {
   const { client, request } = useStorage();
-  const [name, setName] = useState('');
+  const [name, setName] = useState(initialName);
   const [remove, setRemove] = useState(false);
   const [review, setReview] = useState(false);
   const mutation = useStorageWrite((params: { name: string; remove: boolean }) => request(client.DELETE('/storage/mounts/{name}', {

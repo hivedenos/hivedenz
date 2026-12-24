@@ -1,6 +1,7 @@
 const std = @import("std");
 const httpz = @import("httpz");
 const App = @import("../../../app.zig").App;
+const errors = @import("../../errors.zig");
 
 const AttachRequest = struct {
     image: []const u8,
@@ -41,7 +42,16 @@ pub fn list(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
 
 pub fn release(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const id = req.param("id") orelse return error.InvalidRequest;
-    try app.storage.releaseLoop(id);
+    var blocker: ?[]const u8 = null;
+    app.storage.releaseLoop(req.arena, id, &blocker) catch |err| {
+        if (err == error.LoopMounted) {
+            if (blocker) |msg| {
+                errors.sendDynamic(res, 409, "loop_mounted", msg);
+                return;
+            }
+        }
+        return err;
+    };
     res.status = 202;
     // Further users of the block device can keep its backing attached after this request.
     res.content_type = .JSON;

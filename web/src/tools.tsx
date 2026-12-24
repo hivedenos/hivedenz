@@ -45,7 +45,10 @@ function accessLabel(readOnly: boolean) {
 }
 
 type LoopAttachment = components['schemas']['LoopAttachment'];
-type LoopReview = { kind: 'attach'; image: string; readOnly: boolean } | { kind: 'release'; attachment: LoopAttachment };
+type LoopReview =
+  | { kind: 'attach'; image: string; readOnly: boolean }
+  | { kind: 'release'; attachment: LoopAttachment }
+  | { kind: 'unmount_release'; attachment: LoopAttachment };
 
 export function DiskImages() {
   const { client, request } = useStorage();
@@ -67,8 +70,15 @@ export function DiskImages() {
           attachment: await request(client.POST('/storage/loops', { body: { image: review.image, read_only: review.readOnly } })),
         };
       }
+      if (review.kind === 'unmount_release') {
+        for (const mount of review.attachment.mounts) {
+          await request(client.DELETE('/storage/mounts/{name}', {
+            params: { path: { name: mount.name }, query: { remove_persistent: false } },
+          }));
+        }
+      }
       await request(client.DELETE('/storage/loops/{id}', { params: { path: { id: review.attachment.id } } }));
-      return { kind: 'release' as const, attachment: review.attachment };
+      return { kind: review.kind, attachment: review.attachment };
     },
     retry: false,
     networkMode: 'always',
@@ -81,6 +91,7 @@ export function DiskImages() {
     onSettled: async () => {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: loopKey }),
+        queryClient.invalidateQueries({ queryKey: ['storage', 'mounts'] }),
         queryClient.invalidateQueries({ queryKey: ['storage', 'drives'] }),
         queryClient.invalidateQueries({ queryKey: ['storage', 'partitions'] }),
         queryClient.invalidateQueries({ queryKey: formatTargetsKey }),
@@ -91,7 +102,7 @@ export function DiskImages() {
   const missingImage = image.length === 0;
   const validImage = imagePattern.test(image);
   const uncertain = change.isError && mutationOutcomeUnknown(change.error);
-  const noLongerListed = typeof dialog === 'object' && dialog?.kind === 'release'
+  const noLongerListed = typeof dialog === 'object' && dialog !== null && (dialog.kind === 'release' || dialog.kind === 'unmount_release')
     && live && !loops.data?.items.some((item) => item.id === dialog.attachment.id);
   const busy = change.isPending;
   function open(next: typeof dialog) {
@@ -118,21 +129,26 @@ export function DiskImages() {
           </Group>
         </Group>
         <ReadState pending={loops.isPending} error={loops.error} fetchStatus={online ? loops.fetchStatus : 'paused'} retry={() => void loops.refetch()} />
-        {online && loops.isSuccess && loops.fetchStatus !== 'paused' && (loops.data.items.length ? <Table.ScrollContainer minWidth={450}>
+        {online && loops.isSuccess && loops.fetchStatus !== 'paused' && (loops.data.items.length ? <Table.ScrollContainer minWidth={520}>
           <Table withRowBorders={false} aria-label="Managed disk images">
-            <Table.Thead><Table.Tr><Table.Th>Image</Table.Th><Table.Th>Device</Table.Th><Table.Th>Access</Table.Th><Table.Th>Action</Table.Th></Table.Tr></Table.Thead>
+            <Table.Thead><Table.Tr><Table.Th>Image</Table.Th><Table.Th>Device</Table.Th><Table.Th>Access</Table.Th><Table.Th>Mounts</Table.Th><Table.Th>Action</Table.Th></Table.Tr></Table.Thead>
             <Table.Tbody>{loops.data.items.map((attachment) => <Table.Tr key={attachment.id}>
               <Table.Td><Text fw={600} size="sm" style={{ overflowWrap: 'anywhere' }}>{attachment.image}</Text></Table.Td>
               <Table.Td><Code>{attachment.device_path}</Code></Table.Td>
               <Table.Td>{accessLabel(attachment.read_only)}</Table.Td>
-              <Table.Td><Button variant="default" size="xs" disabled={!live || busy} onClick={() => open({ kind: 'release', attachment })} aria-label={`Review release of ${attachment.image}`}>Review release</Button></Table.Td>
+              <Table.Td>{attachment.mounts.length
+                ? <Stack gap={2}>{attachment.mounts.map((m) => <Text size="xs" key={m.name}><Code>{m.name}</Code> ({m.mount_path})</Text>)}</Stack>
+                : <Text size="xs" c="dimmed">Not mounted</Text>}</Table.Td>
+              <Table.Td>{attachment.mounts.length
+                ? <Button variant="light" color="orange" size="xs" disabled={!live || busy} onClick={() => open({ kind: 'unmount_release', attachment })} aria-label={`Unmount and release ${attachment.image}`}>Unmount &amp; release</Button>
+                : <Button variant="default" size="xs" disabled={!live || busy} onClick={() => open({ kind: 'release', attachment })} aria-label={`Review release of ${attachment.image}`}>Review release</Button>}</Table.Td>
             </Table.Tr>)}</Table.Tbody>
           </Table>
         </Table.ScrollContainer> : <Text size="sm" c="dimmed">No managed attachments. Attach an existing image from the server’s configured image directory.</Text>)}
       </Stack>
     </Paper>
     <Modal opened={dialog !== null} onClose={close} closeOnClickOutside={false} closeOnEscape={!busy} withCloseButton={!busy}
-      title={dialog === 'attach' ? 'Attach an existing image' : dialog?.kind === 'release' ? 'Review attachment release' : 'Review image attachment'}>
+      title={dialog === 'attach' ? 'Attach an existing image' : dialog?.kind === 'unmount_release' ? 'Unmount and release attachment' : dialog?.kind === 'release' ? 'Review attachment release' : 'Review image attachment'}>
       {dialog === 'attach' ? <form onSubmit={(event) => { event.preventDefault(); if (validImage && live) setDialog({ kind: 'attach', image, readOnly }); }}>
         <Stack>
           <TextInput label="Image filename" description="Use the bare filename in the server’s configured image directory, not a local file or path." data-autofocus
@@ -147,9 +163,18 @@ export function DiskImages() {
           <Details rows={[[ 'Image', <Code>{dialog.image}</Code> ], [ 'Access', accessLabel(dialog.readOnly) ], [ 'Lifetime', 'Current Hivedenz process only' ]]} />
           <Text size="sm">This attaches an existing regular image without creating, truncating or formatting it. {dialog.readOnly ? 'The attachment cannot write to the image.' : 'Writes through the loop device can modify the image.'}</Text>
         </> : <>
-          <Details rows={[[ 'Image', <Code>{dialog.attachment.image}</Code> ], [ 'Observed device', <Code>{dialog.attachment.device_path}</Code> ],
-            [ 'Attachment ID', <Code>{dialog.attachment.id}</Code> ], [ 'Access', accessLabel(dialog.attachment.read_only) ]]} />
-          <Alert color="yellow" title="Release does not delete the image">Unmount any Hivedenz-managed filesystem using this attachment first. Releasing it uses its unique ID, not the reusable loop number. An accepted release does not prove that the kernel has detached the device.</Alert>
+          <Details rows={[
+            [ 'Image', <Code>{dialog.attachment.image}</Code> ],
+            [ 'Observed device', <Code>{dialog.attachment.device_path}</Code> ],
+            [ 'Attachment ID', <Code>{dialog.attachment.id}</Code> ],
+            [ 'Access', accessLabel(dialog.attachment.read_only) ],
+            ...(dialog.attachment.mounts.length ? [[ 'Mounted as', <Stack gap={2}>{dialog.attachment.mounts.map((m) => <Code key={m.name}>{m.name} ({m.mount_path})</Code>)}</Stack> ] as [string, ReactNode]] : []),
+          ]} />
+          <Alert color="yellow" title="Release does not delete the image">
+            {dialog.kind === 'unmount_release'
+              ? 'This will unmount the listed Hivedenz filesystem(s) first and then request loop release. Busy mounts are never forced.'
+              : 'Unmount any Hivedenz-managed filesystem using this attachment first. Releasing it uses its unique ID, not the reusable loop number. An accepted release does not prove that the kernel has detached the device.'}
+          </Alert>
           {noLongerListed && <Alert color="yellow" role="status">This attachment is no longer listed. Refresh the inventory before choosing another attachment.</Alert>}
         </>}
         <ErrorNotice error={change.error} />
@@ -157,8 +182,8 @@ export function DiskImages() {
         {change.error instanceof ApiError && change.error.code === 'loop_mounted' && <Button component={Link} to="/mounts" variant="light">Open mounts</Button>}
         <Group justify="end">
           <Button variant="default" data-autofocus disabled={busy} onClick={dialog.kind === 'attach' && !uncertain ? () => { change.reset(); setDialog('attach'); } : close}>{dialog.kind === 'attach' && !uncertain ? 'Back' : 'Close'}</Button>
-          <Button color={dialog.kind === 'release' ? 'orange' : undefined} loading={busy} disabled={!live || noLongerListed || uncertain}
-            onClick={() => { if (live && !busy && !noLongerListed && !uncertain) change.mutate(dialog); }}>{dialog.kind === 'attach' ? 'Attach image' : 'Request release'}</Button>
+          <Button color={dialog.kind === 'attach' ? undefined : 'orange'} loading={busy} disabled={!live || noLongerListed || uncertain}
+            onClick={() => { if (live && !busy && !noLongerListed && !uncertain) change.mutate(dialog); }}>{dialog.kind === 'attach' ? 'Attach image' : dialog.kind === 'unmount_release' ? 'Unmount & release' : 'Request release'}</Button>
         </Group>
       </Stack>}
     </Modal>

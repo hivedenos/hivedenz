@@ -165,11 +165,24 @@ const Pool = struct {
 
 const LoopId = [32]u8;
 
+pub const LoopMount = struct {
+    name: []const u8,
+    mount_path: []const u8,
+};
+
+pub const OwnedMountSnapshot = struct {
+    name: []const u8,
+    mount_path: []const u8,
+    mount_id: ?u64,
+    loop_id: ?LoopId,
+};
+
 pub const LoopView = struct {
     id: LoopId,
     image: []const u8,
     index: u32,
     read_only: bool,
+    mounts: []const LoopMount = &.{},
 
     pub fn write(self: LoopView, json: *std.json.Stringify) !void {
         var path: ["/dev/".len + loop.name_max]u8 = undefined;
@@ -181,6 +194,7 @@ pub const LoopView = struct {
             .device_name = device_name,
             .device_path = path[0 .. "/dev/".len + device_name.len],
             .read_only = self.read_only,
+            .mounts = self.mounts,
         });
     }
 };
@@ -189,12 +203,13 @@ const LoopRecord = struct {
     image: [:0]u8,
     attachment: loop.Attachment,
 
-    fn view(self: LoopRecord, id: LoopId, image: []const u8) LoopView {
+    fn view(self: LoopRecord, id: LoopId, image: []const u8, attached_mounts: []const LoopMount) LoopView {
         return .{
             .id = id,
             .image = image,
             .index = self.attachment.index,
             .read_only = self.attachment.read_only,
+            .mounts = attached_mounts,
         };
     }
 };
@@ -296,6 +311,7 @@ pub const Service = struct {
     mutex: std.Io.Mutex = .init,
     owned: std.StringHashMapUnmanaged(OwnedMount) = .empty,
     loop_root: ?linux.fd_t,
+    loop_mount_state_dir: ?[:0]u8 = null,
     loops: std.AutoHashMapUnmanaged(LoopId, LoopRecord) = .empty,
     formatter: ?*format_jobs.State = null,
     partition_editor: ?partition_edits.State = null,
@@ -331,8 +347,19 @@ pub const Service = struct {
             };
         } else null;
 
-        return .{
+        const loop_mount_state_dir: ?[:0]u8 = blk: {
+            const state_path = try std.fmt.allocPrintSentinel(allocator, "{s}/loop-mounts", .{config.state_root}, 0);
+            std.Io.Dir.cwd().createDirPath(io, state_path) catch |err| {
+                std.log.warn("Unable to create loop mount state directory {s}: {s}", .{ state_path, @errorName(err) });
+                allocator.free(state_path);
+                break :blk null;
+            };
+            break :blk state_path;
+        };
+
+        var service: Service = .{
             .loop_root = loop_root,
+            .loop_mount_state_dir = loop_mount_state_dir,
             .allocator = allocator,
             .io = io,
             .root = root,
@@ -343,6 +370,9 @@ pub const Service = struct {
             .snapraid_targets = config.snapraid_targets,
             .snapraid_root = config.snapraid_root,
         };
+        errdefer service.deinit();
+        service.adoptLoopMounts();
+        return service;
     }
     pub fn deinit(self: *Service) void {
         if (self.formatter) |formatter| formatter.stop();
@@ -363,6 +393,7 @@ pub const Service = struct {
         }
         self.loops.deinit(self.allocator);
         if (self.loop_root) |root| loop.close(root);
+        if (self.loop_mount_state_dir) |dir| self.allocator.free(dir);
         self.allocator.free(self.root);
     }
 
@@ -491,7 +522,7 @@ pub const Service = struct {
         const attachment = try loop.attach(self.io, image, read_only);
         const record: LoopRecord = .{ .image = stored_name, .attachment = attachment };
         entry.value_ptr.* = record;
-        return record.view(id, filename);
+        return record.view(id, filename, &.{});
     }
 
     pub fn listLoops(self: *Service, scratch: std.mem.Allocator) ![]LoopView {
@@ -502,19 +533,84 @@ pub const Service = struct {
         const result = try scratch.alloc(LoopView, self.loops.count());
         var count: usize = 0;
         errdefer {
-            for (result[0..count]) |item| scratch.free(item.image);
+            for (result[0..count]) |item| {
+                scratch.free(item.image);
+                for (item.mounts) |m| {
+                    scratch.free(m.name);
+                    scratch.free(m.mount_path);
+                }
+                scratch.free(item.mounts);
+            }
             scratch.free(result);
         }
         var entries = self.loops.iterator();
         while (entries.next()) |entry| {
             const record = entry.value_ptr.*;
-            result[count] = record.view(entry.key_ptr.*, try scratch.dupe(u8, record.image));
+            const loop_id = entry.key_ptr.*;
+            var attached: std.ArrayList(LoopMount) = .empty;
+            errdefer {
+                for (attached.items) |m| {
+                    scratch.free(m.name);
+                    scratch.free(m.mount_path);
+                }
+                attached.deinit(scratch);
+            }
+            var owned_it = self.owned.iterator();
+            while (owned_it.next()) |owned_entry| {
+                if (owned_entry.value_ptr.loop_id) |mounted| {
+                    if (std.mem.eql(u8, &loop_id, &mounted)) {
+                        const mount_name = try scratch.dupe(u8, owned_entry.key_ptr.*);
+                        errdefer scratch.free(mount_name);
+                        const mount_path = try std.fmt.allocPrint(scratch, "{s}/{s}", .{ self.root, mount_name });
+                        try attached.append(scratch, .{
+                            .name = mount_name,
+                            .mount_path = mount_path,
+                        });
+                    }
+                }
+            }
+            result[count] = record.view(loop_id, try scratch.dupe(u8, record.image), try attached.toOwnedSlice(scratch));
             count += 1;
         }
         return result;
     }
 
-    pub fn releaseLoop(self: *Service, text: []const u8) !void {
+    pub fn snapshotOwnedMounts(self: *Service, scratch: std.mem.Allocator) ![]OwnedMountSnapshot {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const result = try scratch.alloc(OwnedMountSnapshot, self.owned.count());
+        var count: usize = 0;
+        errdefer {
+            for (result[0..count]) |item| {
+                scratch.free(item.name);
+                scratch.free(item.mount_path);
+            }
+            scratch.free(result);
+        }
+        var entries = self.owned.iterator();
+        while (entries.next()) |entry| {
+            const mount_name = try scratch.dupe(u8, entry.key_ptr.*);
+            errdefer scratch.free(mount_name);
+            const mount_path = try std.fmt.allocPrint(scratch, "{s}/{s}", .{ self.root, mount_name });
+            result[count] = .{
+                .name = mount_name,
+                .mount_path = mount_path,
+                .mount_id = entry.value_ptr.mount_id,
+                .loop_id = entry.value_ptr.loop_id,
+            };
+            count += 1;
+        }
+        return result;
+    }
+
+    pub fn releaseLoop(
+        self: *Service,
+        scratch: std.mem.Allocator,
+        text: []const u8,
+        blocker: *?[]const u8,
+    ) !void {
+        blocker.* = null;
         if (text.len != @sizeOf(LoopId)) return error.FileNotFound;
         if (self.loop_root == null) return error.LoopDisabled;
         const id: LoopId = text[0..@sizeOf(LoopId)].*;
@@ -535,19 +631,33 @@ pub const Service = struct {
         defer self.mutex.unlock(self.io);
 
         const record = self.loops.get(id) orelse return error.FileNotFound;
-        try self.checkLoopMounts(id);
+        try self.checkLoopMounts(scratch, id, blocker);
         var name: [loop.name_max]u8 = undefined;
         const device = try blockIdentity(record.attachment.fd);
         const loop_name = loop.name(record.attachment.index, &name);
         if (self.formatter) |formatter| {
             if (formatter.overlapsMount(loop_name, null)) return error.LoopConflict;
         }
-        var owned = self.owned.valueIterator();
+        var owned = self.owned.iterator();
         while (owned.next()) |entry| {
-            const pool = entry.pool orelse continue;
-            if (try pool.branches.usesLoop(self.io, device, loop_name)) return error.LoopMounted;
+            const pool = entry.value_ptr.pool orelse continue;
+            if (try pool.branches.usesLoop(self.io, device, loop_name)) {
+                blocker.* = std.fmt.allocPrint(
+                    scratch,
+                    "Unmount or update mergerfs pool '{s}' before releasing this loop attachment.",
+                    .{entry.key_ptr.*},
+                ) catch null;
+                return error.LoopMounted;
+            }
             if (pool.pending_branches) |*pending| {
-                if (try pending.usesLoop(self.io, device, loop_name)) return error.LoopMounted;
+                if (try pending.usesLoop(self.io, device, loop_name)) {
+                    blocker.* = std.fmt.allocPrint(
+                        scratch,
+                        "Unmount or update mergerfs pool '{s}' before releasing this loop attachment.",
+                        .{entry.key_ptr.*},
+                    ) catch null;
+                    return error.LoopMounted;
+                }
             }
         }
         var btrfs_use: BtrfsUse = .{
@@ -555,7 +665,14 @@ pub const Service = struct {
             .device = device,
             .children_of = loop_name,
         };
-        if (try btrfs_use.contains()) return error.LoopMounted;
+        if (try btrfs_use.contains()) {
+            blocker.* = std.fmt.allocPrint(
+                scratch,
+                "Unmount the Btrfs filesystem using this loop device before releasing its attachment.",
+                .{},
+            ) catch null;
+            return error.LoopMounted;
+        }
         try record.attachment.release();
         _ = self.loops.remove(id);
         self.allocator.free(record.image);
@@ -568,11 +685,18 @@ pub const Service = struct {
         }
     }
 
-    fn checkLoopMounts(self: *Service, id: LoopId) !void {
-        var mounts_owned = self.owned.valueIterator();
-        while (mounts_owned.next()) |record| {
-            if (record.loop_id) |mounted| {
-                if (std.mem.eql(u8, &id, &mounted)) return error.LoopMounted;
+    fn checkLoopMounts(self: *Service, scratch: std.mem.Allocator, id: LoopId, blocker: *?[]const u8) !void {
+        var mounts_owned = self.owned.iterator();
+        while (mounts_owned.next()) |entry| {
+            if (entry.value_ptr.loop_id) |mounted| {
+                if (std.mem.eql(u8, &id, &mounted)) {
+                    blocker.* = std.fmt.allocPrint(
+                        scratch,
+                        "Unmount '{s}' ({s}/{s}) before releasing this loop attachment.",
+                        .{ entry.key_ptr.*, self.root, entry.key_ptr.* },
+                    ) catch null;
+                    return error.LoopMounted;
+                }
             }
         }
     }
@@ -738,6 +862,9 @@ pub const Service = struct {
         }
 
         self.owned.getPtr(key).?.mount_id = stat.mnt_id;
+        if (loop_id != null) {
+            self.saveLoopMountState(options.name, stat.mnt_id);
+        }
         if (options.persistent) {
             fstab.system.add(&requested.?) catch |err| {
                 std.log.err("Mounted, but fstab update failed: {s}", .{@errorName(err)});
@@ -1258,6 +1385,9 @@ pub const Service = struct {
         const persistent = try fstab.system.find(name, target);
         const current = mounts.inspect(target) catch |err| switch (err) {
             error.FileNotFound => {
+                if (persistent == null and !self.owned.contains(name)) {
+                    return error.FileNotFound;
+                }
                 self.forget(name);
                 if (remove_persistent) {
                     if (persistent) |*entry| try self.removePersistent(entry);
@@ -1303,6 +1433,106 @@ pub const Service = struct {
         if (self.owned.fetchRemove(name)) |entry| {
             entry.value.closeSource(self.allocator);
             self.allocator.free(entry.key);
+        }
+        self.removeLoopMountState(name);
+    }
+
+    const LoopMountState = struct {
+        name: []const u8,
+        mount_id: u64,
+    };
+
+    fn saveLoopMountState(self: *Service, name: []const u8, mount_id: u64) void {
+        const state_dir = self.loop_mount_state_dir orelse return;
+        var dir = std.Io.Dir.openDirAbsolute(self.io, state_dir, .{}) catch |err| {
+            std.log.warn("Unable to open loop mount state dir {s}: {s}", .{ state_dir, @errorName(err) });
+            return;
+        };
+        defer dir.close(self.io);
+
+        var tmp_buf: [128]u8 = undefined;
+        const tmp_name = std.fmt.bufPrint(&tmp_buf, ".{s}.tmp", .{name}) catch return;
+        const file = dir.createFile(self.io, tmp_name, .{ .truncate = true }) catch |err| {
+            std.log.warn("Unable to stage loop mount state for {s}: {s}", .{ name, @errorName(err) });
+            return;
+        };
+        var closed = false;
+        defer if (!closed) file.close(self.io);
+
+        var payload: std.Io.Writer.Allocating = .init(self.allocator);
+        defer payload.deinit();
+        var json: std.json.Stringify = .{ .writer = &payload.writer };
+        json.write(LoopMountState{ .name = name, .mount_id = mount_id }) catch return;
+        file.writeStreamingAll(self.io, payload.written()) catch |err| {
+            std.log.warn("Unable to write loop mount state for {s}: {s}", .{ name, @errorName(err) });
+            return;
+        };
+        file.close(self.io);
+        closed = true;
+        dir.rename(tmp_name, dir, name, self.io) catch |err| {
+            std.log.warn("Unable to commit loop mount state for {s}: {s}", .{ name, @errorName(err) });
+            dir.deleteFile(self.io, tmp_name) catch {};
+        };
+    }
+
+    fn removeLoopMountState(self: *Service, name: []const u8) void {
+        const state_dir = self.loop_mount_state_dir orelse return;
+        var dir = std.Io.Dir.openDirAbsolute(self.io, state_dir, .{}) catch return;
+        defer dir.close(self.io);
+        dir.deleteFile(self.io, name) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => std.log.warn("Unable to remove loop mount state for {s}: {s}", .{ name, @errorName(err) }),
+        };
+    }
+
+    fn adoptLoopMounts(self: *Service) void {
+        const state_dir = self.loop_mount_state_dir orelse return;
+        var dir = std.Io.Dir.openDirAbsolute(self.io, state_dir, .{ .iterate = true }) catch return;
+        defer dir.close(self.io);
+
+        const root_stat = mounts.inspect(self.root) catch return;
+        var it = dir.iterate();
+        while (it.next(self.io) catch null) |entry| {
+            if (entry.kind != .file) continue;
+            if (std.mem.startsWith(u8, entry.name, ".")) continue;
+
+            const bytes = dir.readFileAlloc(self.io, entry.name, self.allocator, .limited(4096)) catch continue;
+            defer self.allocator.free(bytes);
+            const parsed = std.json.parseFromSlice(LoopMountState, self.allocator, bytes, .{}) catch {
+                dir.deleteFile(self.io, entry.name) catch {};
+                continue;
+            };
+            defer parsed.deinit();
+
+            const saved = parsed.value;
+            if (!std.mem.eql(u8, saved.name, entry.name)) {
+                dir.deleteFile(self.io, entry.name) catch {};
+                continue;
+            }
+            types.validateName(saved.name) catch {
+                dir.deleteFile(self.io, entry.name) catch {};
+                continue;
+            };
+
+            const target = std.fmt.allocPrintSentinel(self.allocator, "{s}/{s}", .{ self.root, saved.name }, 0) catch continue;
+            defer self.allocator.free(target);
+            const stat = mounts.inspect(target) catch {
+                dir.deleteFile(self.io, entry.name) catch {};
+                continue;
+            };
+            if ((stat.mode & linux.S.IFMT) != linux.S.IFDIR or
+                stat.mnt_id == root_stat.mnt_id or
+                stat.mnt_id != saved.mount_id)
+            {
+                dir.deleteFile(self.io, entry.name) catch {};
+                continue;
+            }
+            if (self.owned.contains(saved.name)) continue;
+            const key = self.allocator.dupe(u8, saved.name) catch continue;
+            self.owned.put(self.allocator, key, .{ .mount_id = stat.mnt_id }) catch {
+                self.allocator.free(key);
+                continue;
+            };
         }
     }
 
@@ -1431,7 +1661,7 @@ test "loop REST response includes a string ID and canonical device path" {
     try view.write(&json);
     try std.testing.expectEqualStrings(
         "{\"id\":\"0123456789abcdef0123456789abcdef\",\"image\":\"fixture.img\"," ++
-            "\"device_name\":\"loop42\",\"device_path\":\"/dev/loop42\",\"read_only\":false}",
+            "\"device_name\":\"loop42\",\"device_path\":\"/dev/loop42\",\"read_only\":false,\"mounts\":[]}",
         output.written(),
     );
 }

@@ -1748,6 +1748,12 @@ paths:
                           enum: [null, statvfs_failed, capacity_overflow]
                         capacity_errno:
                           type: [integer, "null"]
+                        owned_name:
+                          type: [string, "null"]
+                          description: Mount name if owned by this Hivedenz daemon, otherwise null.
+                        loop_id:
+                          type: [string, "null"]
+                          description: Managed loop attachment ID if this mount backs a managed loop from the current daemon session, otherwise null.
                         snapraid_info: {$ref: "#/components/schemas/SnapraidMemberships"}
                         snapraid_info_error: {type: [string, "null"]}
                         xfs_geometry:
@@ -1939,7 +1945,10 @@ paths:
             default: false
       responses:
         "204":
-          description: Unmounted, or the target is already absent.
+          description: Unmounted, or an owned/persistent target was already absent.
+        "404":
+          description: The target does not exist and has no owned or persistent entry (not_found).
+          $ref: "#/components/responses/Error"
         "409":
           description: The target is busy or unowned (mount_conflict), or a pool depends on the branch (mergerfs_branch_in_use).
           $ref: "#/components/responses/Error"
@@ -3377,7 +3386,7 @@ components:
 
     LoopAttachment:
       type: object
-      required: [id, image, device_name, device_path, read_only]
+      required: [id, image, device_name, device_path, read_only, mounts]
       properties:
         id:
           $ref: "#/components/schemas/LoopId"
@@ -3391,6 +3400,16 @@ components:
           example: /dev/loop0
         read_only:
           type: boolean
+        mounts:
+          type: array
+          items:
+            type: object
+            required: [name, mount_path]
+            properties:
+              name:
+                $ref: "#/components/schemas/Name"
+              mount_path:
+                type: string
 
     Error:
       type: object
