@@ -40,6 +40,18 @@ pub fn list(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     res.content_type = .JSON;
 }
 
+pub fn listImages(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    const images = try app.storage.listLoopImages(req.arena);
+    var json: std.json.Stringify = .{ .writer = res.writer() };
+    try json.beginObject();
+    try json.objectField("items");
+    try json.beginArray();
+    for (images) |image| try image.write(&json);
+    try json.endArray();
+    try json.endObject();
+    res.content_type = .JSON;
+}
+
 pub fn release(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const id = req.param("id") orelse return error.InvalidRequest;
     var blocker: ?[]const u8 = null;

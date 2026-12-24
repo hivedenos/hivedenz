@@ -24,6 +24,41 @@ pub const Identity = struct {
     }
 };
 
+pub const ImageInfo = struct {
+    size_bytes: u64,
+    identity: Identity,
+};
+
+pub fn hasSupportedImageExtension(filename: []const u8) bool {
+    const extensions = [_][]const u8{ ".img", ".raw", ".iso" };
+    for (extensions) |ext| {
+        if (std.ascii.endsWithIgnoreCase(filename, ext)) return true;
+    }
+    return false;
+}
+
+pub fn openIterableRoot(root: linux.fd_t) !std.Io.Dir {
+    const fd = try openAt(root, ".", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true });
+    return .{ .handle = fd };
+}
+
+pub fn inspectImage(root: linux.fd_t, filename: [:0]const u8) !ImageInfo {
+    const path_fd = try openAt(root, filename, .{ .PATH = true, .NOFOLLOW = true });
+    defer close(path_fd);
+    var stat: linux.Statx = undefined;
+    _ = try checked(linux.statx(path_fd, "", linux.AT.EMPTY_PATH, .{
+        .TYPE = true,
+        .INO = true,
+        .SIZE = true,
+    }, &stat));
+    if (!stat.mask.TYPE or !stat.mask.INO or !stat.mask.SIZE) return error.LoopUnavailable;
+    if (stat.mode & linux.S.IFMT != linux.S.IFREG) return error.InvalidLoopImage;
+    return .{
+        .size_bytes = stat.size,
+        .identity = .fromStat(stat),
+    };
+}
+
 pub const Image = struct {
     fd: linux.fd_t,
     identity: Identity,
@@ -269,6 +304,29 @@ test "loop image open rejects symlinks, directories and missing images" {
     try std.testing.expect(read_only.identity.eql(writable.identity));
     try std.testing.expectEqual(linux.E.BADF, linux.errno(linux.write(read_only.fd, "x", 1)));
     try std.testing.expectEqual(@as(usize, 1), linux.write(writable.fd, "x", 1));
+}
+
+test "loop image extension filter and inspectImage" {
+    try std.testing.expect(hasSupportedImageExtension("disk.img"));
+    try std.testing.expect(hasSupportedImageExtension("ubuntu.ISO"));
+    try std.testing.expect(hasSupportedImageExtension("vm.Raw"));
+    try std.testing.expect(!hasSupportedImageExtension("notes.txt"));
+    try std.testing.expect(!hasSupportedImageExtension("img"));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "disk.img", .data = "0123456789" });
+    try tmp.dir.symLink(io, "disk.img", "alias.img", .{});
+    try tmp.dir.createDir(io, "subdir.img", .default_dir);
+
+    var iterable = try openIterableRoot(tmp.dir.handle);
+    defer iterable.close(io);
+
+    const info = try inspectImage(tmp.dir.handle, "disk.img");
+    try std.testing.expectEqual(@as(u64, 10), info.size_bytes);
+    try std.testing.expectError(error.InvalidLoopImage, inspectImage(tmp.dir.handle, "alias.img"));
+    try std.testing.expectError(error.InvalidLoopImage, inspectImage(tmp.dir.handle, "subdir.img"));
 }
 
 test "loop status rejects wrong identity and read-only downgrade" {

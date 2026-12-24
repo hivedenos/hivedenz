@@ -199,6 +199,20 @@ pub const LoopView = struct {
     }
 };
 
+pub const LoopImageView = struct {
+    name: []const u8,
+    size_bytes: u64,
+    attached: bool,
+
+    pub fn write(self: LoopImageView, json: *std.json.Stringify) !void {
+        try json.write(.{
+            .name = self.name,
+            .size_bytes = self.size_bytes,
+            .attached = self.attached,
+        });
+    }
+};
+
 const LoopRecord = struct {
     image: [:0]u8,
     attachment: loop.Attachment,
@@ -573,6 +587,74 @@ pub const Service = struct {
             count += 1;
         }
         return result;
+    }
+
+    pub fn listLoopImages(self: *Service, scratch: std.mem.Allocator) ![]LoopImageView {
+        const root = self.loop_root orelse return error.LoopDisabled;
+
+        const attached_identities = blk: {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+
+            const ids = try scratch.alloc(loop.Identity, self.loops.count());
+            var i: usize = 0;
+            var records = self.loops.valueIterator();
+            while (records.next()) |record| {
+                ids[i] = record.attachment.identity;
+                i += 1;
+            }
+            break :blk ids;
+        };
+        defer scratch.free(attached_identities);
+
+        var dir = try loop.openIterableRoot(root);
+        defer dir.close(self.io);
+
+        var items: std.ArrayList(LoopImageView) = .empty;
+        errdefer {
+            for (items.items) |item| scratch.free(item.name);
+            items.deinit(scratch);
+        }
+
+        var it = dir.iterate();
+        while (try it.next(self.io)) |entry| {
+            if (entry.kind != .file and entry.kind != .unknown) continue;
+            loop.validateImageName(entry.name) catch continue;
+            if (!loop.hasSupportedImageExtension(entry.name)) continue;
+
+            var buf: [256]u8 = undefined;
+            if (entry.name.len >= buf.len) continue;
+            @memcpy(buf[0..entry.name.len], entry.name);
+            buf[entry.name.len] = 0;
+            const name_z: [:0]const u8 = buf[0..entry.name.len :0];
+
+            const info = loop.inspectImage(root, name_z) catch continue;
+            var is_attached = false;
+            for (attached_identities) |identity| {
+                if (identity.eql(info.identity)) {
+                    is_attached = true;
+                    break;
+                }
+            }
+
+            try items.append(scratch, .{
+                .name = try scratch.dupe(u8, entry.name),
+                .size_bytes = info.size_bytes,
+                .attached = is_attached,
+            });
+        }
+
+        std.mem.sort(LoopImageView, items.items, {}, struct {
+            fn lessThan(_: void, a: LoopImageView, b: LoopImageView) bool {
+                return switch (std.ascii.orderIgnoreCase(a.name, b.name)) {
+                    .lt => true,
+                    .gt => false,
+                    .eq => std.mem.order(u8, a.name, b.name) == .lt,
+                };
+            }
+        }.lessThan);
+
+        return items.toOwnedSlice(scratch);
     }
 
     pub fn snapshotOwnedMounts(self: *Service, scratch: std.mem.Allocator) ![]OwnedMountSnapshot {
@@ -1664,4 +1746,64 @@ test "loop REST response includes a string ID and canonical device path" {
             "\"device_name\":\"loop42\",\"device_path\":\"/dev/loop42\",\"read_only\":false,\"mounts\":[]}",
         output.written(),
     );
+}
+
+test "listLoopImages filters by extension, regular files, and attached identity" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.raw", .data = "123" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.img", .data = "12345" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "c.ISO", .data = "1234" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes.txt", .data = "skip" });
+    try tmp.dir.symLink(io, "a.img", "alias.img", .{});
+    try tmp.dir.createDir(io, "dir.img", .default_dir);
+
+    const attached_info = try loop.inspectImage(tmp.dir.handle, "a.img");
+
+    var service: Service = .{
+        .loop_root = tmp.dir.handle,
+        .loop_mount_state_dir = null,
+        .allocator = allocator,
+        .io = io,
+        .root = "/mnt/hivedenz",
+        .allowed_filesystems = &.{},
+        .mergerfs_executable = null,
+        .mergerfs_branches = &.{},
+        .snapraid_slots = &.{},
+        .snapraid_targets = &.{},
+        .snapraid_root = "/var/lib/hivedenz/snapraid",
+    };
+    defer service.loops.deinit(allocator);
+
+    const id: LoopId = "0123456789abcdef0123456789abcdef".*;
+    try service.loops.put(allocator, id, .{
+        .image = try allocator.dupeSentinel(u8, "a.img", 0),
+        .attachment = .{
+            .fd = -1,
+            .index = 0,
+            .identity = attached_info.identity,
+            .read_only = true,
+        },
+    });
+    defer allocator.free(service.loops.get(id).?.image);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const images = try service.listLoopImages(arena.allocator());
+
+    try std.testing.expectEqual(@as(usize, 3), images.len);
+    try std.testing.expectEqualStrings("a.img", images[0].name);
+    try std.testing.expectEqual(@as(u64, 5), images[0].size_bytes);
+    try std.testing.expect(images[0].attached);
+
+    try std.testing.expectEqualStrings("b.raw", images[1].name);
+    try std.testing.expectEqual(@as(u64, 3), images[1].size_bytes);
+    try std.testing.expect(!images[1].attached);
+
+    try std.testing.expectEqualStrings("c.ISO", images[2].name);
+    try std.testing.expectEqual(@as(u64, 4), images[2].size_bytes);
+    try std.testing.expect(!images[2].attached);
 }

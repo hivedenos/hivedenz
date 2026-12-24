@@ -1571,6 +1571,31 @@ paths:
         default:
           $ref: "#/components/responses/Error"
 
+  /storage/loop-images:
+    get:
+      operationId: listLoopImages
+      description: >
+        Lists regular disk image files (.img, .raw, .iso) in the daemon's
+        configured loop_image_root directory along with their size and whether
+        the current daemon has them attached.
+      responses:
+        "200":
+          description: Discovered disk images in loop_image_root.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/LoopImageEntry"
+        "503":
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+
   /storage/loops:
     get:
       operationId: listLoopAttachments
@@ -3378,6 +3403,18 @@ components:
       maxLength: 255
       pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$"
       description: Bare image filename relative to the configured directory.
+
+    LoopImageEntry:
+      type: object
+      required: [name, size_bytes, attached]
+      properties:
+        name:
+          $ref: "#/components/schemas/LoopImage"
+        size_bytes:
+          type: integer
+          minimum: 0
+        attached:
+          type: boolean
 
     LoopId:
       type: string

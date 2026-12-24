@@ -86,6 +86,7 @@ pub fn register(
     try router.tryPost(item ++ "/previews", daemon.preview, .{});
     try router.tryPost(item ++ "/jobs", daemon.jobs, .{});
 
+    try router.tryGet("/api/v1/storage/loop-images", loops.listImages, .{});
     try router.tryGet("/api/v1/storage/loops", loops.list, .{});
     try router.tryPost("/api/v1/storage/loops", loops.attach, .{});
     try router.tryDelete("/api/v1/storage/loops/:id", loops.release, .{});

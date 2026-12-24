@@ -1,6 +1,6 @@
 import {
   Alert, Badge, Button, Checkbox, Code, Group, List, Modal, NativeSelect, Paper,
-  Stack, Table, Text, TextInput, Title,
+  Select, Stack, Table, Text, TextInput, Title,
 } from '@mantine/core';
 import { useNetwork } from '@mantine/hooks';
 import { skipToken, useMutation, useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query';
@@ -11,10 +11,10 @@ import type { components, operations } from './schema';
 import { bytes, ErrorNotice, namePattern, QueryState } from './ui';
 
 const loopKey = ['storage', 'loops'] as const;
+const loopImagesKey = ['storage', 'loop-images'] as const;
 const formatTargetsKey = ['storage', 'format-targets'] as const;
 const formatSubmissionKey = ['storage', 'format-submission'] as const;
 const formatIdPattern = /^[0-9a-f]{32}$/;
-const imagePattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/;
 const previewLifetimeMs = 120_000;
 
 function ReadState({ pending, error, fetchStatus, retry }: {
@@ -46,7 +46,7 @@ function accessLabel(readOnly: boolean) {
 
 type LoopAttachment = components['schemas']['LoopAttachment'];
 type LoopReview =
-  | { kind: 'attach'; image: string; readOnly: boolean }
+  | { kind: 'attach'; image: string; sizeBytes?: number; readOnly: boolean }
   | { kind: 'release'; attachment: LoopAttachment }
   | { kind: 'unmount_release'; attachment: LoopAttachment };
 
@@ -61,6 +61,10 @@ export function DiskImages() {
   const loops = useQuery({
     queryKey: loopKey,
     queryFn: ({ signal }) => request(client.GET('/storage/loops', { signal })),
+  });
+  const loopImages = useQuery({
+    queryKey: loopImagesKey,
+    queryFn: ({ signal }) => request(client.GET('/storage/loop-images', { signal })),
   });
   const change = useMutation({
     mutationFn: async (review: LoopReview) => {
@@ -91,6 +95,7 @@ export function DiskImages() {
     onSettled: async () => {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: loopKey }),
+        queryClient.invalidateQueries({ queryKey: loopImagesKey }),
         queryClient.invalidateQueries({ queryKey: ['storage', 'mounts'] }),
         queryClient.invalidateQueries({ queryKey: ['storage', 'drives'] }),
         queryClient.invalidateQueries({ queryKey: ['storage', 'partitions'] }),
@@ -99,8 +104,11 @@ export function DiskImages() {
     },
   });
   const live = online && loops.isSuccess && loops.fetchStatus === 'idle';
-  const missingImage = image.length === 0;
-  const validImage = imagePattern.test(image);
+  const imagesLive = online && loopImages.isSuccess && loopImages.fetchStatus === 'idle';
+  const attachedNames = new Set(loops.data?.items.map((item) => item.image) ?? []);
+  const imageSizes = new Map(loopImages.data?.items.map((item) => [item.name, item.size_bytes]) ?? []);
+  const availableImages = (loopImages.data?.items ?? []).filter((item) => !item.attached && !attachedNames.has(item.name));
+  const selectedEntry = availableImages.find((item) => item.name === image) ?? null;
   const uncertain = change.isError && mutationOutcomeUnknown(change.error);
   const noLongerListed = typeof dialog === 'object' && dialog !== null && (dialog.kind === 'release' || dialog.kind === 'unmount_release')
     && live && !loops.data?.items.some((item) => item.id === dialog.attachment.id);
@@ -124,43 +132,95 @@ export function DiskImages() {
             <Text size="sm" c="dimmed">Only images attached by the current Hivedenz process are listed.</Text>
           </Stack>
           <Group gap="xs">
-            <Button variant="default" onClick={() => void loops.refetch()} loading={loops.isFetching}>Refresh attachments</Button>
-            <Button onClick={() => { setImage(''); setReadOnly(true); open('attach'); }} disabled={!live || busy}>Attach existing image</Button>
+            <Button variant="default" onClick={() => { void loops.refetch(); void loopImages.refetch(); }} loading={loops.isFetching || loopImages.isFetching}>Refresh</Button>
+            <Button onClick={() => { setImage(availableImages[0]?.name ?? ''); setReadOnly(true); open('attach'); }} disabled={!live || busy}>Attach existing image</Button>
           </Group>
         </Group>
         <ReadState pending={loops.isPending} error={loops.error} fetchStatus={online ? loops.fetchStatus : 'paused'} retry={() => void loops.refetch()} />
-        {online && loops.isSuccess && loops.fetchStatus !== 'paused' && (loops.data.items.length ? <Table.ScrollContainer minWidth={520}>
+        {online && loops.isSuccess && loops.fetchStatus !== 'paused' && (loops.data.items.length ? <Table.ScrollContainer minWidth={560}>
           <Table withRowBorders={false} aria-label="Managed disk images">
-            <Table.Thead><Table.Tr><Table.Th>Image</Table.Th><Table.Th>Device</Table.Th><Table.Th>Access</Table.Th><Table.Th>Mounts</Table.Th><Table.Th>Action</Table.Th></Table.Tr></Table.Thead>
-            <Table.Tbody>{loops.data.items.map((attachment) => <Table.Tr key={attachment.id}>
-              <Table.Td><Text fw={600} size="sm" style={{ overflowWrap: 'anywhere' }}>{attachment.image}</Text></Table.Td>
-              <Table.Td><Code>{attachment.device_path}</Code></Table.Td>
-              <Table.Td>{accessLabel(attachment.read_only)}</Table.Td>
-              <Table.Td>{attachment.mounts.length
-                ? <Stack gap={2}>{attachment.mounts.map((m) => <Text size="xs" key={m.name}><Code>{m.name}</Code> ({m.mount_path})</Text>)}</Stack>
-                : <Text size="xs" c="dimmed">Not mounted</Text>}</Table.Td>
-              <Table.Td>{attachment.mounts.length
-                ? <Button variant="light" color="orange" size="xs" disabled={!live || busy} onClick={() => open({ kind: 'unmount_release', attachment })} aria-label={`Unmount and release ${attachment.image}`}>Unmount &amp; release</Button>
-                : <Button variant="default" size="xs" disabled={!live || busy} onClick={() => open({ kind: 'release', attachment })} aria-label={`Review release of ${attachment.image}`}>Review release</Button>}</Table.Td>
-            </Table.Tr>)}</Table.Tbody>
+            <Table.Thead><Table.Tr><Table.Th>Image</Table.Th><Table.Th>Size</Table.Th><Table.Th>Device</Table.Th><Table.Th>Access</Table.Th><Table.Th>Mounts</Table.Th><Table.Th>Action</Table.Th></Table.Tr></Table.Thead>
+            <Table.Tbody>{loops.data.items.map((attachment) => {
+              const size = imageSizes.get(attachment.image);
+              return <Table.Tr key={attachment.id}>
+                <Table.Td><Text fw={600} size="sm" style={{ overflowWrap: 'anywhere' }}>{attachment.image}</Text></Table.Td>
+                <Table.Td><Text size="sm" c={size === undefined ? 'dimmed' : undefined}>{size !== undefined ? bytes(size) : '—'}</Text></Table.Td>
+                <Table.Td><Code>{attachment.device_path}</Code></Table.Td>
+                <Table.Td>{accessLabel(attachment.read_only)}</Table.Td>
+                <Table.Td>{attachment.mounts.length
+                  ? <Stack gap={2}>{attachment.mounts.map((m) => <Text size="xs" key={m.name}><Code>{m.name}</Code> ({m.mount_path})</Text>)}</Stack>
+                  : <Text size="xs" c="dimmed">Not mounted</Text>}</Table.Td>
+                <Table.Td>{attachment.mounts.length
+                  ? <Button variant="light" color="orange" size="xs" disabled={!live || busy} onClick={() => open({ kind: 'unmount_release', attachment })} aria-label={`Unmount and release ${attachment.image}`}>Unmount &amp; release</Button>
+                  : <Button variant="default" size="xs" disabled={!live || busy} onClick={() => open({ kind: 'release', attachment })} aria-label={`Review release of ${attachment.image}`}>Review release</Button>}</Table.Td>
+              </Table.Tr>;
+            })}</Table.Tbody>
           </Table>
         </Table.ScrollContainer> : <Text size="sm" c="dimmed">No managed attachments. Attach an existing image from the server’s configured image directory.</Text>)}
       </Stack>
     </Paper>
+    <Paper withBorder p="md">
+      <Stack>
+        <Group justify="space-between" align="start">
+          <Stack gap={4}>
+            <Title order={2} size="h4">Available images</Title>
+            <Text size="sm" c="dimmed">Unattached .img, .raw, and .iso files in the server’s configured image directory.</Text>
+          </Stack>
+          <Button variant="default" onClick={() => void loopImages.refetch()} loading={loopImages.isFetching}>Refresh images</Button>
+        </Group>
+        <ReadState pending={loopImages.isPending} error={loopImages.error} fetchStatus={online ? loopImages.fetchStatus : 'paused'} retry={() => void loopImages.refetch()} />
+        {online && loopImages.isSuccess && loopImages.fetchStatus !== 'paused' && (availableImages.length ? <Table.ScrollContainer minWidth={400}>
+          <Table withRowBorders={false} aria-label="Available disk images">
+            <Table.Thead><Table.Tr><Table.Th>Image</Table.Th><Table.Th>Size</Table.Th><Table.Th>Action</Table.Th></Table.Tr></Table.Thead>
+            <Table.Tbody>{availableImages.map((item) => <Table.Tr key={item.name}>
+              <Table.Td><Text fw={600} size="sm" style={{ overflowWrap: 'anywhere' }}>{item.name}</Text></Table.Td>
+              <Table.Td><Text size="sm">{exactBytes(item.size_bytes)}</Text></Table.Td>
+              <Table.Td><Button size="xs" variant="light" disabled={!live || busy}
+                onClick={() => { setImage(item.name); setReadOnly(true); open({ kind: 'attach', image: item.name, sizeBytes: item.size_bytes, readOnly: true }); }}
+                aria-label={`Attach ${item.name}`}>Attach</Button></Table.Td>
+            </Table.Tr>)}</Table.Tbody>
+          </Table>
+        </Table.ScrollContainer> : <Text size="sm" c="dimmed">
+          {loopImages.data.items.length > 0
+            ? 'All discovered images in the configured directory are currently attached.'
+            : 'No .img, .raw, or .iso images found in the server’s configured image directory.'}
+        </Text>)}
+      </Stack>
+    </Paper>
     <Modal opened={dialog !== null} onClose={close} closeOnClickOutside={false} closeOnEscape={!busy} withCloseButton={!busy}
       title={dialog === 'attach' ? 'Attach an existing image' : dialog?.kind === 'unmount_release' ? 'Unmount and release attachment' : dialog?.kind === 'release' ? 'Review attachment release' : 'Review image attachment'}>
-      {dialog === 'attach' ? <form onSubmit={(event) => { event.preventDefault(); if (validImage && live) setDialog({ kind: 'attach', image, readOnly }); }}>
+      {dialog === 'attach' ? <form onSubmit={(event) => { event.preventDefault(); if (selectedEntry && live && imagesLive) setDialog({ kind: 'attach', image: selectedEntry.name, sizeBytes: selectedEntry.size_bytes, readOnly }); }}>
         <Stack>
-          <TextInput label="Image filename" description="Use the bare filename in the server’s configured image directory, not a local file or path." data-autofocus
-            value={image} onChange={(event) => setImage(event.currentTarget.value)} maxLength={255} required
-            error={!missingImage && !validImage ? 'Start with an ASCII letter or digit. Use only letters, digits, periods, underscores and hyphens.' : undefined} />
-          <NativeSelect label="Attachment access" value={readOnly ? 'ro' : 'rw'} onChange={(event) => setReadOnly(event.currentTarget.value === 'ro')}
-            data={[{ value: 'ro', label: 'Read-only' }, { value: 'rw', label: 'Read/write' }]} />
-          <Group justify="end"><Button variant="default" onClick={close}>Cancel</Button><Button type="submit" disabled={!validImage || !live}>Review attachment</Button></Group>
+          <ReadState pending={loopImages.isPending} error={loopImages.error} fetchStatus={online ? loopImages.fetchStatus : 'paused'} retry={() => void loopImages.refetch()} />
+          {imagesLive && (availableImages.length > 0 ? <>
+            <Select label="Image" placeholder="Select an unattached image"
+              description="Showing unattached .img, .raw, and .iso images in the server’s configured image directory."
+              searchable nothingFoundMessage="No matching unattached image" allowDeselect={false} data-autofocus required
+              data={availableImages.map((item) => ({ value: item.name, label: `${item.name} (${bytes(item.size_bytes)})` }))}
+              value={selectedEntry?.name ?? null} onChange={(value) => setImage(value ?? '')} />
+            <NativeSelect label="Attachment access" value={readOnly ? 'ro' : 'rw'} onChange={(event) => setReadOnly(event.currentTarget.value === 'ro')}
+              data={[{ value: 'ro', label: 'Read-only' }, { value: 'rw', label: 'Read/write' }]} />
+            <Group justify="end"><Button variant="default" onClick={close}>Cancel</Button><Button type="submit" disabled={!selectedEntry || !live}>Review attachment</Button></Group>
+          </> : <>
+            <Alert color="blue" title="No unattached images available">
+              {loopImages.data.items.length > 0
+                ? 'All discovered images in the configured directory are already attached.'
+                : 'No .img, .raw, or .iso files were found in the server’s configured image directory.'}
+            </Alert>
+            <Group justify="end">
+              <Button variant="default" onClick={() => void loopImages.refetch()} loading={loopImages.isFetching}>Refresh</Button>
+              <Button onClick={close}>Close</Button>
+            </Group>
+          </>)}
         </Stack>
       </form> : dialog && <Stack>
         {dialog.kind === 'attach' ? <>
-          <Details rows={[[ 'Image', <Code>{dialog.image}</Code> ], [ 'Access', accessLabel(dialog.readOnly) ], [ 'Lifetime', 'Current Hivedenz process only' ]]} />
+          <Details rows={[
+            [ 'Image', <Code>{dialog.image}</Code> ],
+            ...(dialog.sizeBytes !== undefined ? [[ 'Size', exactBytes(dialog.sizeBytes) ] as [string, ReactNode]] : []),
+            [ 'Access', accessLabel(dialog.readOnly) ],
+            [ 'Lifetime', 'Current Hivedenz process only' ],
+          ]} />
           <Text size="sm">This attaches an existing regular image without creating, truncating or formatting it. {dialog.readOnly ? 'The attachment cannot write to the image.' : 'Writes through the loop device can modify the image.'}</Text>
         </> : <>
           <Details rows={[
