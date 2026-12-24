@@ -164,14 +164,14 @@ Pin a web UI with a name, an icon, and its HTTP(S) URL. Pins are stored in the b
 | Mounts and pools | Mount by device or from an approved fstab entry; review managed and external unmounts; inspect filesystems and manage mergerfs pools. |
 | Disk images | Attach existing images, inspect current daemon attachments, and review release requests. A release accepted by the daemon is not proof of detachment. |
 | Format storage | Inspect eligible ext4 targets, review the exact target and confirm erasure, then track the job by ID. Includes the special replacement-format preview for an approved SnapRAID recovery. |
-| Protection | Inspect SnapRAID observations, reservations, and task history. Preview and confirm changes and jobs using backend state; configuration, maintenance, and recovery have separate reviews. |
+| Protection | Inspect SnapRAID observations, reservations, and task history. Register eligible mounted physical disks for an empty, host-provisioned slot, then review the prefilled topology. Array creation, initial sync, maintenance and recovery have separate reviews. |
 | Capabilities | Browse kernel filesystem support, mount policy, formatter enablement, mergerfs prerequisites, and SnapRAID availability separately. |
 | Alerts | Live host health summary on the Desktop, Storage Manager overview, and Alerts view combining low disk space, SnapRAID disk/array health, and Docker workload failures. |
 
 ## Backend boundaries
 
 - The backend decides eligibility, mount ownership, and authorization. Managed unmounts use the Hivedenz name; external unmounts use the observed path and mount ID. Fstab targets appear only after an administrator configures `external_fstab_mounts`, and external operations leave those entries untouched.
-- The API does not enumerate configured mergerfs branch IDs. Use IDs supplied by your administrator; the UI does not accept arbitrary branch paths.
+- **Pools & Mounts → Create pool…** can select eligible live ext4 or XFS mounts directly, including mounted loop images. Review the branch order and access before creating the runtime-only pool. Configured branches remain a separate option; use IDs supplied by your administrator for those.
 - Storage mutations are not automatically retried. After an uncertain response, inspect the current mount, task, job, or change record before submitting another request.
 - Byte capacities are display values. The UI never submits a rounded device offset, size, or subvolume ID as if it were exact.
 - Job history belongs to the backend. The format endpoint exposes status by ID, not a global job list.

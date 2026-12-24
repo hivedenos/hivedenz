@@ -651,6 +651,22 @@ pub fn verifyParentDisk(io: std.Io, major: u32, minor: u32, disk_id: []const u8)
     if (!sameZ(&parent, &expected)) return error.TargetChanged;
 }
 
+/// Reads the canonical ID, then applies the same uniqueness and physical-disk
+/// checks used to verify an already registered filesystem.
+pub fn discoverParentDiskId(io: std.Io, major: u32, minor: u32, result: *Text) !void {
+    const parent = try deviceName(io, major, minor, true);
+    var path: [96]u8 = undefined;
+    const sys = try std.mem.print(&path, "/sys/block/{s}", .{std.mem.sliceTo(&parent, 0)});
+    const dir = try Dir.openDirAbsolute(io, sys, .{});
+    defer dir.close(io);
+    var disk: Target = .{};
+    try readDiskId(io, dir, &disk);
+    const id = std.mem.sliceTo(&disk.disk_id, 0);
+    if (id.len == 0) return error.TargetMetadataUnavailable;
+    try verifyParentDisk(io, major, minor, id);
+    result.* = disk.disk_id;
+}
+
 pub fn reservedDisk(io: std.Io, name: []const u8, reservations: Reservations) !bool {
     if (reservations.unresolved) return true;
     if (reservations.targets.len == 0) return false;
@@ -1339,7 +1355,7 @@ fn optionalText(io: std.Io, dir: Dir, paths: []const []const u8) !Text {
     var buffer: [linux.PATH_MAX]u8 = undefined;
     for (paths) |path| {
         const value = readValue(dir, io, path, &buffer) catch |err| switch (err) {
-            error.FileNotFound => continue,
+            error.FileNotFound, error.NotDir, error.Unexpected => continue,
             else => return err,
         };
         if (value.len != 0) return fixed(Text, value);

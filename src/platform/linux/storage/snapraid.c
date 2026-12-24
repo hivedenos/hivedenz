@@ -5,6 +5,7 @@
 #include <libmount/libmount.h>
 #include <limits.h>
 #include <linux/btrfs.h>
+#include <linux/fs.h>
 #include <linux/openat2.h>
 #include <stdio.h>
 #include <sys/file.h>
@@ -148,7 +149,7 @@ done:
 
 /* Only a unique superblock counts. Do not rely on the blkid cache, /dev links,
  * or a filesystem label for identity. */
-static int probe_uuid(int fd, const char *uuid, const char *type) {
+static int probe_uuid(int fd, const char *uuid, const char *type, char (*discovered)[256]) {
     blkid_probe probe = blkid_new_probe();
     if (!probe) return -ENOMEM;
     const char *actual, *format;
@@ -159,14 +160,19 @@ static int probe_uuid(int fd, const char *uuid, const char *type) {
         !blkid_do_safeprobe(probe) &&
         !blkid_probe_lookup_value(probe, "UUID", &actual, NULL) &&
         !blkid_probe_lookup_value(probe, "TYPE", &format, NULL)) {
-        result = !strcasecmp(actual, uuid) && (!type || !strcmp(format, type));
+        result = (!uuid || !strcasecmp(actual, uuid)) && (!type || !strcmp(format, type));
+        if (result && discovered) {
+            size_t len = strlen(actual);
+            if (!len || len >= sizeof *discovered) result = 0;
+            else memcpy(*discovered, actual, len + 1);
+        }
     }
     blkid_free_probe(probe);
     return result;
 }
 
 int hv_snapraid_uuid_matches(int fd, const char *uuid) {
-    return probe_uuid(fd, uuid, NULL);
+    return probe_uuid(fd, uuid, NULL, NULL);
 }
 
 static int open_path(int base, const char *path, int flags) {
@@ -186,13 +192,17 @@ static int mount_id(int fd, uint64_t *id) {
     return 0;
 }
 
-static int single_btrfs(int root, const char *uuid, dev_t *source) {
-    struct btrfs_ioctl_fs_info_args fs = {0};
+static int btrfs_uuid_matches(const struct btrfs_ioctl_fs_info_args *fs, const char *uuid) {
     sd_id128_t expected;
-    if (ioctl(root, BTRFS_IOC_FS_INFO, &fs) || fs.num_devices != 1 ||
-        sd_id128_from_string(uuid, &expected) < 0 ||
-        memcmp(expected.bytes, fs.fsid, sizeof fs.fsid)) return -1;
-    struct btrfs_ioctl_dev_info_args dev = { .devid = fs.max_id };
+    return sd_id128_from_string(uuid, &expected) >= 0 &&
+        !memcmp(expected.bytes, fs->fsid, sizeof fs->fsid);
+}
+
+static int single_btrfs(int root, const char *uuid, dev_t *source,
+                        struct btrfs_ioctl_fs_info_args *fs) {
+    if (ioctl(root, BTRFS_IOC_FS_INFO, fs) || fs->num_devices != 1 ||
+        (uuid && !btrfs_uuid_matches(fs, uuid))) return -1;
+    struct btrfs_ioctl_dev_info_args dev = { .devid = fs->max_id };
     struct stat st;
     if (ioctl(root, BTRFS_IOC_DEV_INFO, &dev) || stat((const char *)dev.path, &st) ||
         !S_ISBLK(st.st_mode)) return -1;
@@ -201,13 +211,30 @@ static int single_btrfs(int root, const char *uuid, dev_t *source) {
 }
 
 struct hv_identity { uint32_t major, minor; uint64_t mount_id; };
+struct hv_discovered { char uuid[256]; int read_only; };
+
+/* Btrfs subvolume mounts can have different anonymous device numbers even
+ * when they share the same superblock. Use the mounted FSID, not the source
+ * string, which can spell the same backing device in several ways. */
+static int distinct_btrfs(struct libmnt_fs *mount,
+                          const struct btrfs_ioctl_fs_info_args *original) {
+    int fd = hv_snapraid_directory(mnt_fs_get_target(mount));
+    if (fd < 0) return 0;
+    uint64_t id;
+    struct btrfs_ioctl_fs_info_args fs = {0};
+    int distinct = !mount_id(fd, &id) && id == (uint64_t)mnt_fs_get_id(mount) &&
+        !ioctl(fd, BTRFS_IOC_FS_INFO, &fs) && memcmp(fs.fsid, original->fsid, sizeof fs.fsid);
+    close(fd);
+    return distinct;
+}
 
 /* Resolve the exact, visible mount rather than the backing directory exposed
  * after unmount. The caller keeps root pinned while checking the parent WWID. */
-int hv_snapraid_mount(int root, const char *path, const char *uuid, const char *data,
-                      struct hv_identity *identity) {
+static int resolve_mount(int root, const char *path, const char *uuid, const char *data,
+                         uint64_t observed_id, struct hv_identity *identity,
+                         struct hv_discovered *discovered) {
     uint64_t id;
-    if (mount_id(root, &id)) return -1;
+    if (mount_id(root, &id) || (discovered && id != observed_id)) return -1;
     struct libmnt_table *table = mnt_new_table_from_file("/proc/self/mountinfo");
     if (!table) return -1;
     struct libmnt_iter *it = mnt_new_iter(MNT_ITER_FORWARD);
@@ -232,8 +259,10 @@ int hv_snapraid_mount(int root, const char *path, const char *uuid, const char *
     const char *type = mnt_fs_get_fstype(found);
     if (!type) goto done;
     dev_t source = mnt_fs_get_devno(found);
-    if (!strcmp(type, "btrfs")) {
-        if (single_btrfs(root, uuid, &source)) goto done;
+    const int is_btrfs = !strcmp(type, "btrfs");
+    struct btrfs_ioctl_fs_info_args btrfs = {0};
+    if (is_btrfs) {
+        if (single_btrfs(root, uuid, &source, &btrfs)) goto done;
     } else if (strcmp(type, "ext4") && strcmp(type, "xfs")) goto done;
     sd_device *device = NULL;
     if (sd_device_new_from_devnum(&device, 'b', source) < 0) goto done;
@@ -244,9 +273,21 @@ int hv_snapraid_mount(int root, const char *path, const char *uuid, const char *
     /* A bind of the entire filesystem has root '/' too. Reject aliases. */
     mnt_reset_iter(it, MNT_ITER_FORWARD);
     while ((next = mnt_table_next_fs(table, it, &fs)) == 0) {
-        if (fs != found && mnt_fs_get_devno(fs) == mnt_fs_get_devno(found)) goto done;
+        if (fs == found) continue;
+        if (mnt_fs_get_devno(fs) == mnt_fs_get_devno(found)) goto done;
+        const char *other_type = mnt_fs_get_fstype(fs);
+        if (discovered && is_btrfs && other_type && !strcmp(other_type, "btrfs") &&
+            !distinct_btrfs(fs, &btrfs)) goto done;
     }
-    if (next != 1 || probe_uuid(fd, uuid, type) != 1) goto done;
+    if (next != 1 || probe_uuid(fd, uuid, type, discovered ? &discovered->uuid : NULL) != 1)
+        goto done;
+    if (discovered) {
+        if (is_btrfs && !btrfs_uuid_matches(&btrfs, discovered->uuid)) goto done;
+        struct statvfs stats;
+        int block_read_only;
+        if (fstatvfs(root, &stats) || ioctl(fd, BLKROGET, &block_read_only)) goto done;
+        discovered->read_only = block_read_only || (stats.f_flag & ST_RDONLY);
+    }
     *identity = (struct hv_identity){major(source), minor(source), id};
     result = 0;
 done:
@@ -254,6 +295,16 @@ done:
     mnt_free_iter(it);
     mnt_unref_table(table);
     return result;
+}
+
+int hv_snapraid_mount(int root, const char *path, const char *uuid, const char *data,
+                     struct hv_identity *identity) {
+    return resolve_mount(root, path, uuid, data, 0, identity, NULL);
+}
+
+int hv_snapraid_discover(int root, const char *path, uint64_t observed_id,
+                        struct hv_identity *identity, struct hv_discovered *discovered) {
+    return resolve_mount(root, path, NULL, NULL, observed_id, identity, discovered);
 }
 
 int hv_snapraid_same_mount(int root, const char *path) {

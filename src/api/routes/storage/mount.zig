@@ -11,6 +11,7 @@ const Request = struct {
     persistent: bool = false,
     subvolume_id: SubvolumeId = .{},
     branches: Present([]const BranchInput) = .{},
+    mounted_branches: Present([]const MountedBranchInput) = .{},
     create_policy: Present([]const u8) = .{},
 };
 
@@ -49,6 +50,42 @@ pub const BranchInput = struct {
     id: JsonString,
     mode: JsonString = .{ .value = "RW" },
 };
+
+const MountedBranchInput = struct {
+    mount_path: JsonString,
+    mount_ref: JsonString,
+    mode: JsonString = .{ .value = "RW" },
+};
+
+fn parseMountedBranches(
+    allocator: std.mem.Allocator,
+    buffer: *[types.mergerfs_branch_limit]types.MergerfsMountedBranch,
+    input: []const MountedBranchInput,
+) ![]const types.MergerfsMountedBranch {
+    if (input.len == 0 or input.len > buffer.len) return error.InvalidRequest;
+    const branches = buffer[0..input.len];
+    for (input, branches, 0..) |branch, *output, index| {
+        const path = branch.mount_path.value;
+        types.validateMergerfsPath(path) catch return error.InvalidRequest;
+        for (branches[0..index]) |previous| {
+            if (std.mem.eql(u8, path, previous.mount_path)) return error.InvalidRequest;
+        }
+        const ref = branch.mount_ref.value;
+        if (ref.len < 34 or ref.len > 53 or ref[32] != ':') return error.InvalidRequest;
+        for (ref[0..32]) |ch| {
+            if (!std.ascii.isDigit(ch) and (ch < 'a' or ch > 'f')) return error.InvalidRequest;
+        }
+        for (ref[33..]) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidRequest;
+        const mode = std.meta.stringToEnum(@TypeOf(output.mode), branch.mode.value) orelse
+            return error.InvalidRequest;
+        output.* = .{
+            .mount_path = try allocator.dupeSentinel(u8, path, 0),
+            .mount_ref = ref,
+            .mode = mode,
+        };
+    }
+    return branches;
+}
 
 pub const BranchBuffer = [types.mergerfs_branch_limit]types.MergerfsBranch;
 
@@ -112,12 +149,17 @@ pub fn handle(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         if (input.device_name.value != null or input.subvolume_id.value != null) {
             return error.InvalidRequest;
         }
-        var buffer: BranchBuffer = undefined;
-        const branches = try parseBranches(&buffer, input.branches.value orelse
-            return error.InvalidRequest);
+        var configured_buffer: BranchBuffer = undefined;
+        var mounted_buffer: [types.mergerfs_branch_limit]types.MergerfsMountedBranch = undefined;
         const result = try app.storage.mountMergerfs(req.arena, .{
             .name = input.name.value,
-            .branches = branches,
+            .branches = if (input.mounted_branches.value) |mounted| blk: {
+                if (input.branches.value != null) return error.InvalidRequest;
+                break :blk .{ .mounted = try parseMountedBranches(req.arena, &mounted_buffer, mounted) };
+            } else .{ .configured = try parseBranches(
+                &configured_buffer,
+                input.branches.value orelse return error.InvalidRequest,
+            ) },
             .create_policy = input.create_policy.value,
             .read_only = input.read_only,
             .persistent = input.persistent,
@@ -127,7 +169,9 @@ pub fn handle(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         res.status = 201;
         return;
     }
-    if (input.branches.value != null or input.create_policy.value != null) {
+    if (input.branches.value != null or input.mounted_branches.value != null or
+        input.create_policy.value != null)
+    {
         return error.InvalidRequest;
     }
     const result = try app.storage.mount(req.arena, .{

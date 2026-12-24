@@ -24,7 +24,7 @@ type ExternalTarget = NonNullable<operations['listMountedFilesystems']['response
 type ExternalAction =
   | { kind: 'mount'; target: ExternalTarget; revision: string }
   | { kind: 'unmount'; mount: ObservedMount; id: number };
-type PoolRequest = Schemas['MergerfsMountRequest'];
+type PoolRequest = Schemas['MergerfsMountRequest'] | Schemas['MergerfsMountedPoolRequest'];
 type PoolPatch = operations['updateMergerfsMount']['requestBody']['content']['application/json'];
 type Branches = Schemas['MergerfsBranchesInput'];
 type BranchMode = Schemas['MergerfsBranchMode'];
@@ -1013,6 +1013,8 @@ const policies: { value: CreatePolicy; label: string }[] = [
 ];
 
 type DraftBranch = { key: number; id: string; mode: BranchMode };
+type MountedBranch = Schemas['MergerfsMountedPoolRequest']['mounted_branches'][number];
+type BranchCandidate = { value: string; label: string; path: string; readOnly: boolean };
 
 function poolBranches(draft: DraftBranch[]): Branches | null {
   const ids = new Set<string>();
@@ -1023,7 +1025,11 @@ function poolBranches(draft: DraftBranch[]): Branches | null {
   return draft.map(({ id, mode }) => ({ id, mode }));
 }
 
-function BranchEditor({ branches, setBranches }: { branches: DraftBranch[]; setBranches: (branches: DraftBranch[]) => void }) {
+function BranchEditor({ branches, setBranches, candidates }: {
+  branches: DraftBranch[];
+  setBranches: (branches: DraftBranch[]) => void;
+  candidates?: BranchCandidate[];
+}) {
   function update(index: number, patch: Partial<Pick<DraftBranch, 'id' | 'mode'>>) {
     setBranches(branches.map((item, i) => i === index ? { ...item, ...patch } : item));
   }
@@ -1035,14 +1041,26 @@ function BranchEditor({ branches, setBranches }: { branches: DraftBranch[]; setB
   return (
     <Stack gap="sm">
       <Text fw={600} size="sm">Ordered branches</Text>
-      <Text size="sm" c="dimmed">Enter branch IDs provided by the administrator. The API does not list configured IDs and does not accept paths.</Text>
+      <Text size="sm" c="dimmed">{candidates
+        ? 'Select the mounted filesystems in the order mergerfs should see them.'
+        : 'Enter branch IDs provided by the administrator. Paths are not accepted here.'}</Text>
       {branches.map(({ key, id, mode }, index) => (
         <Paper withBorder p="sm" key={key}>
           <Stack gap="xs">
             <SimpleGrid cols={{ base: 1, sm: 2 }}>
-              <TextInput label={`Branch ${index + 1} ID`} maxLength={64} value={id} onChange={(event) => update(index, { id: event.currentTarget.value })}
-                error={id && !namePattern.test(id) ? nameHint : id && branches.some((other) => other.key !== key && other.id === id) ? 'Use each branch ID only once.' : undefined} />
-              <Select label={`Branch ${index + 1} mode`} data={modes} value={mode} allowDeselect={false}
+              {candidates ? <Select label={`Branch ${index + 1} filesystem`} placeholder="Choose a mounted filesystem…" searchable
+                data={candidates.filter((option) => !branches.some((other) => other.key !== key && other.id === option.value))}
+                value={id || null}
+                error={id && !candidates.some((option) => option.value === id) ? 'This mount changed. Select it again.' : undefined}
+                onChange={(value) => {
+                  const selected = candidates.find((option) => option.value === value);
+                  update(index, { id: value ?? '', mode: selected?.readOnly ? 'RO' : mode });
+                }} />
+                : <TextInput label={`Branch ${index + 1} ID`} maxLength={64} value={id} onChange={(event) => update(index, { id: event.currentTarget.value })}
+                  error={id && !namePattern.test(id) ? nameHint : id && branches.some((other) => other.key !== key && other.id === id) ? 'Use each branch ID only once.' : undefined} />}
+              <Select label={`Branch ${index + 1} mode`}
+                data={candidates?.some((option) => option.value === id && option.readOnly) ? modes.filter((option) => option.value === 'RO') : modes}
+                value={mode} allowDeselect={false}
                 onChange={(value) => { const selection = modes.find((option) => option.value === value); if (selection) update(index, { mode: selection.value }); }} />
             </SimpleGrid>
             <Group gap="xs">
@@ -1054,11 +1072,11 @@ function BranchEditor({ branches, setBranches }: { branches: DraftBranch[]; setB
           </Stack>
         </Paper>
       ))}
-      <Group><Button variant="default" disabled={branches.length >= 16} onClick={() => {
+      <Group><Button variant="default" disabled={branches.length >= Math.min(16, candidates?.length ?? 16)} onClick={() => {
         const key = branches.reduce((max, branch) => Math.max(max, branch.key), 0) + 1;
         setBranches([...branches, { key, id: '', mode: 'RW' }]);
       }}>Add branch</Button>
-        <Text size="sm" c="dimmed">Up to 16 unique branch IDs.</Text></Group>
+        <Text size="sm" c="dimmed">Up to 16 distinct branches.</Text></Group>
     </Stack>
   );
 }
@@ -1090,7 +1108,9 @@ export function Pools() {
   const types = useFilesystemTypes();
   const mounts = useMounted();
   const mergerfs = types.data?.mergerfs;
-  const canCreate = Boolean(mergerfs?.allowed && mergerfs.configured && mergerfs.helper_available && mergerfs.fuse_available);
+  const configured = Boolean(mergerfs?.allowed && mergerfs.configured);
+  const mounted = Boolean(mergerfs?.mounted_branches_allowed);
+  const canCreate = Boolean((configured || mounted) && mergerfs?.helper_available && mergerfs.fuse_available);
   const allMounts = mounts.data?.items ?? [];
   const poolMounts = allMounts.filter((item) => item.fs_type === 'fuse.mergerfs');
   const otherMounts = allMounts.filter((item) => item.fs_type !== 'fuse.mergerfs' && (showSystem || !Object.hasOwn(pseudoFilesystems, item.fs_type)));
@@ -1105,12 +1125,11 @@ export function Pools() {
             <Button onClick={() => setDialog('create')} disabled={!canCreate}>Create pool…</Button>
           </Group>
         </Group>
-        <Text size="sm" c="dimmed">mergerfs combines configured folders. Pooling does not provide redundancy or backups.</Text>
+        <Text size="sm" c="dimmed">mergerfs combines mounted filesystems or configured folders. Pooling does not provide redundancy or backups.</Text>
         <QueryState pending={types.isPending} error={types.error} retry={() => void types.refetch()} />
         {mergerfs && !canCreate && <Alert color="yellow" title="Pool creation is unavailable">
           <ul style={{ margin: 0, paddingInlineStart: '1.25rem' }}>
-            {!mergerfs.allowed && <li>The daemon’s mount allowlist does not include mergerfs.</li>}
-            {!mergerfs.configured && <li>An administrator must configure a helper and branch IDs.</li>}
+            {!mounted && !configured && <li>The host policy disables mounted branch selection, and configured branches are unavailable.</li>}
             {!mergerfs.helper_available && <li>The configured helper is unavailable.</li>}
             {!mergerfs.fuse_available && <li>FUSE is unavailable.</li>}
           </ul>
@@ -1137,14 +1156,19 @@ export function Pools() {
       </Stack>
 
       {inspection && <MountInspection mount={inspection} close={() => setInspection(undefined)} />}
-      {dialog && <PoolDialog mode={dialog} close={() => setDialog(undefined)} />}
+      {dialog && <PoolDialog mode={dialog} mounted={mounted} configured={configured} close={() => setDialog(undefined)} />}
       {mountDialog === 'mount' && <MountDialog initialDevice={null} close={() => setMountDialog(undefined)} />}
       {mountDialog === 'unmount' && <UnmountDialog close={() => setMountDialog(undefined)} />}
     </Stack>
   );
 }
 
-function PoolDialog({ mode, close }: { mode: 'create' | 'change'; close: () => void }) {
+function PoolDialog({ mode, mounted, configured, close }: {
+  mode: 'create' | 'change';
+  mounted: boolean;
+  configured: boolean;
+  close: () => void;
+}) {
   const { client, request } = useStorage();
   const creation = mode === 'create';
   const [name, setName] = useState('');
@@ -1154,19 +1178,45 @@ function PoolDialog({ mode, close }: { mode: 'create' | 'change'; close: () => v
   const [persistent, setPersistent] = useState(false);
   const [field, setField] = useState('create_policy');
   const [review, setReview] = useState(false);
-  const ordered = poolBranches(branches);
+  const [source, setSource] = useState(creation && mounted ? 'mounted' : 'configured');
+  const useMountedBranches = creation && source === 'mounted';
+  const observed = useMounted({ include_mergerfs_candidates: true }, useMountedBranches);
+  const candidates = useMemo(() => (observed.data?.items ?? []).flatMap((item): BranchCandidate[] => {
+    const candidate = item.mergerfs_candidate;
+    if (!candidate) return [];
+    return [{
+      value: candidate.mount_ref,
+      label: `${item.mount_path} (${item.fs_type}${candidate.read_only ? ', read-only' : ''})`,
+      path: item.mount_path,
+      readOnly: candidate.read_only,
+    }];
+  }), [observed.data]);
+  const selected = useMountedBranches ? branches.flatMap(({ id, mode }): MountedBranch[] => {
+    const candidate = candidates.find((item) => item.value === id);
+    if (!candidate || (candidate.readOnly && mode !== 'RO')) return [];
+    return [{ mount_path: candidate.path, mount_ref: id, mode }];
+  }) : [];
+  const ordered = useMountedBranches ? null : poolBranches(branches);
+  const listed = useMountedBranches
+    ? selected.map((branch) => ({ id: branch.mount_path, mode: branch.mode }))
+    : ordered;
   const create = useStorageWrite((body: PoolRequest) => request(client.POST('/storage/mounts', { body })));
   const change = useStorageWrite((body: PoolPatch) => request(client.PATCH('/storage/mounts/{name}', { body, params: { path: { name } } })));
   const showBranches = creation || field === 'branches';
   const showPolicy = creation || field === 'create_policy';
-  const ready = namePattern.test(name) && (!showBranches || ordered !== null) && (creation || !showPolicy || policy !== null);
+  const branchesReady = useMountedBranches
+    ? !observed.isError && selected.length === branches.length
+    : ordered !== null;
+  const ready = namePattern.test(name) && (!showBranches || branchesReady) && (creation || !showPolicy || policy !== null);
   const mutation = creation ? create : change;
   const title = creation ? 'Create a directory pool' : 'Change one live pool setting';
   function apply() {
     if (!ready) return;
-    if (creation && ordered) create.mutate({ name, fs_type: 'mergerfs', branches: ordered, read_only: readOnly, persistent,
-      ...(policy !== null && { create_policy: policy }) });
-    else if (!creation && field === 'branches' && ordered) change.mutate({ branches: ordered });
+    if (creation) {
+      const options = { name, fs_type: 'mergerfs' as const, read_only: readOnly, ...(policy !== null && { create_policy: policy }) };
+      if (useMountedBranches) create.mutate({ ...options, mounted_branches: selected, persistent: false });
+      else if (ordered) create.mutate({ ...options, branches: ordered, persistent });
+    } else if (field === 'branches' && ordered) change.mutate({ branches: ordered });
     else if (!creation && field === 'create_policy' && policy) change.mutate({ create_policy: policy });
   }
 
@@ -1174,7 +1224,16 @@ function PoolDialog({ mode, close }: { mode: 'create' | 'change'; close: () => v
     <Dialog title={title} busy={mutation.isPending} close={close}>
       {create.data ? <MountSuccess data={create.data} />
         : change.data ? <><Alert color="green" title="Live setting updated">The following settings were read back from mergerfs. The saved startup entry was not changed.</Alert><PoolDetails info={change.data.mergerfs_info} /></>
-          : mutation.isError ? <ChangeError error={mutation.error} inspect={creation ? 'Inspect the live pool and any fstab entry' : 'Inspect the live configuration'} />
+          : mutation.isError ? <>
+            <ChangeError error={mutation.error} inspect={creation ? 'Inspect the live pool and any fstab entry' : 'Inspect the live configuration'} />
+            {useMountedBranches && create.error instanceof ApiError && create.error.code === 'mergerfs_branch_changed' &&
+              <Button variant="default" onClick={() => {
+                setReview(false);
+                setBranches([{ key: 0, id: '', mode: 'RW' }]);
+                create.reset();
+                void observed.refetch();
+              }}>Choose branches again</Button>}
+          </>
             : review ? (
               <>
                 <Details rows={[
@@ -1182,14 +1241,17 @@ function PoolDialog({ mode, close }: { mode: 'create' | 'change'; close: () => v
                   ...(showPolicy ? [['Create policy', policy ?? 'mergerfs default'] as const] : []),
                   ...(creation ? [
                     ['Access', readOnly ? 'Read-only' : 'Read and write'] as const,
-                    ['After restart', persistent ? 'Request a persistent fstab entry' : 'Do not add a startup entry'] as const,
+                    ['After restart', !useMountedBranches && persistent ? 'Request a persistent fstab entry' : 'Runtime only'] as const,
                   ] : []),
                 ]} />
                 {showBranches && <Stack gap="xs"><Text fw={600} size="sm">Requested branch order</Text>
-                  <Stack component="ol" gap="xs" my={0} pl="lg">{ordered?.map((branch) => <Text component="li" size="sm" key={branch.id}><Code>{branch.id}</Code> ({branch.mode})</Text>)}</Stack>
+                  <Stack component="ol" gap="xs" my={0} pl="lg">{listed?.map((branch) => <Text component="li" size="sm" key={branch.id}><Code>{branch.id}</Code> ({branch.mode})</Text>)}</Stack>
                 </Stack>}
+                {useMountedBranches && !branchesReady && <Alert color="yellow">The mounted filesystems could not be verified. Go back and review the selection.</Alert>}
                 <Alert color="yellow">{creation
-                  ? 'Only boot-stable branches can be persisted. The pool mount and startup entry are separate operations.'
+                  ? useMountedBranches
+                    ? 'This pool will not be added to startup. If a selected mount changes before creation, review the branches again.'
+                    : 'Only boot-stable branches can be persisted. The pool mount and startup entry are separate operations.'
                   : `${field === 'branches' ? 'This replaces the entire ordered branch list. ' : ''}The daemon verifies ownership and write access. This only changes the live pool; any saved startup configuration still applies on remount.`}</Alert>
                 <ReviewActions back={() => setReview(false)} confirm={apply} label={creation ? 'Create pool' : 'Apply live setting'} busy={mutation.isPending} disabled={!ready} />
               </>
@@ -1201,13 +1263,30 @@ function PoolDialog({ mode, close }: { mode: 'create' | 'change'; close: () => v
                 {!creation && <Radio.Group label="Setting to change" value={field} onChange={setField}>
                   <Group mt="xs"><Radio value="create_policy" label="Create policy" /><Radio value="branches" label="Replace ordered branches" /></Group>
                 </Radio.Group>}
-                {showBranches && <BranchEditor branches={branches} setBranches={setBranches} />}
+                {creation && mounted && configured && <Radio.Group label="Branch source" value={source} onChange={(next) => {
+                  setSource(next);
+                  setBranches([{ key: 0, id: '', mode: 'RW' }]);
+                }}>
+                  <Group mt="xs"><Radio value="mounted" label="Mounted filesystems" /><Radio value="configured" label="Configured branch IDs" /></Group>
+                </Radio.Group>}
+                {useMountedBranches && <>
+                  <QueryState pending={observed.isPending} error={observed.error} retry={() => void observed.refetch()} />
+                  {observed.isSuccess && !candidates.length && <Alert color="yellow" title="No eligible mounts">
+                    Mount an eligible ext4 or XFS filesystem, then refresh. System mounts, aliases and mounts containing other mounts are excluded.
+                  </Alert>}
+                  <Group><Button variant="default" size="xs" loading={observed.isFetching}
+                    onClick={() => void observed.refetch()}>Refresh mounted filesystems</Button></Group>
+                </>}
+                {showBranches && (!useMountedBranches || candidates.length > 0) &&
+                  <BranchEditor branches={branches} setBranches={setBranches} candidates={useMountedBranches ? candidates : undefined} />}
                 {showPolicy && <Select label="Create policy" placeholder={creation ? 'Use mergerfs default' : 'Choose a policy'} data={policies}
                   value={policy} clearable={creation} onChange={(value) => setPolicy(policies.find((option) => option.value === value)?.value ?? null)} />}
                 {creation && <>
                   <Checkbox label="Mount read-only" checked={readOnly} onChange={(event) => setReadOnly(event.currentTarget.checked)} />
-                  <Checkbox label="Mount automatically after restart" description="Only verified boot-stable branch configurations are eligible."
-                    checked={persistent} onChange={(event) => setPersistent(event.currentTarget.checked)} />
+                  {useMountedBranches
+                    ? <Text size="sm" c="dimmed">Runtime only. Pools created from mounted filesystems do not get a startup entry.</Text>
+                    : <Checkbox label="Mount automatically after restart" description="Only verified boot-stable branch configurations are eligible."
+                      checked={persistent} onChange={(event) => setPersistent(event.currentTarget.checked)} />}
                 </>}
                 <Group justify="flex-end"><Button variant="default" onClick={close}>Cancel</Button>
                   <Button disabled={!ready} onClick={() => setReview(true)}>{creation ? 'Review pool' : 'Review live change'}</Button>

@@ -31,6 +31,7 @@ pub const Config = struct {
     partition_disk_ids: []const []const u8 = &.{},
     mergerfs_executable: ?[:0]const u8 = null,
     mergerfs_branches: []const MergerfsBranch = &.{},
+    allow_mergerfs_mounted_branches: bool = true,
     allowed_filesystems: []const []const u8 = &.{},
     docker: ?docker.Config = null,
 };

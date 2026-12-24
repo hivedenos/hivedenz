@@ -64,11 +64,15 @@ pub fn register(
 
     const arrays = @import("routes/storage/snapraid_arrays.zig");
     const daemon = @import("routes/storage/snapraid_daemon.zig");
+    const setup = @import("routes/storage/snapraid_setup.zig");
     const base = "/api/v1/storage/snapraid";
     const collection = base ++ "/arrays";
     const item = collection ++ "/:id";
     try router.tryGet(base ++ "/slots", arrays.slots, .{});
     try router.tryGet(base ++ "/targets", arrays.targets, .{});
+    try router.tryGet(base ++ "/setup-candidates", setup.candidates, .{});
+    try router.tryPost(base ++ "/setup-previews", setup.preview, .{});
+    try router.tryPost(base ++ "/setup", setup.apply, .{ .dispatcher = App.dispatchSnapraidSetup });
     try router.tryPost(base ++ "/array-previews", arrays.preview, .{});
     try router.tryGet(collection, daemon.list, .{});
     try router.tryPost(collection, arrays.create, .{});

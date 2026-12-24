@@ -8,6 +8,7 @@ import { Link, useSearchParams } from 'react-router-dom';
 import type { RequestBodyOption } from 'openapi-fetch';
 import { ApiError, useStorage, type StorageSession } from './api';
 import type { components, operations } from './schema';
+import { SnapraidMountInventory, SnapraidSetup, type RegisteredDefinition } from './snapraid-setup';
 import { bytes, ErrorNotice, QueryState } from './ui';
 
 type Schema = components['schemas'];
@@ -453,8 +454,9 @@ function topologyChoices(slot: Slot, config: Config | null, recovery: boolean): 
   return ['edit', 'replace', 'retire', ...(recovery ? ['recover' as const] : []), 'release', 'delete', ...rollback];
 }
 
-function TopologyEditor({ slot, config, targets, recovery, busy, onPreview }: {
-  slot: Slot; config: Config | null; targets: Target[]; recovery: boolean; busy: boolean; onPreview: (body: Proposal) => void;
+function TopologyEditor({ slot, config, targets, recovery, busy, registered, onPreview }: {
+  slot: Slot; config: Config | null; targets: Target[]; recovery: boolean; busy: boolean;
+  registered: RegisteredDefinition | null; onPreview: (body: Proposal) => void;
 }) {
   const [action, setAction] = useState<Proposal['action']>();
   const [mode, setMode] = useState('patch');
@@ -462,19 +464,27 @@ function TopologyEditor({ slot, config, targets, recovery, busy, onPreview }: {
   const [definition, setDefinition] = useState<Required<Sections>>(() => {
     const value = config?.definition;
     return {
-      data: value?.data ?? emptyDefinition.data,
-      parity: value?.parity ?? emptyDefinition.parity,
-      content: value?.content ?? [],
+      data: registered?.data ?? value?.data ?? emptyDefinition.data,
+      parity: registered?.parity ?? value?.parity ?? emptyDefinition.parity,
+      content: registered?.content ?? value?.content ?? [],
       rules: value?.rules?.map((rule) => rule.include != null ? { include: rule.include } : { exclude: rule.exclude ?? '' }) ?? [],
       options: value?.options ?? emptyDefinition.options,
     };
   });
+  const [seed, setSeed] = useState(registered);
   const [memberName, setMember] = useState('');
   const [targetId, setTarget] = useState('');
   const [preserve, setPreserve] = useState(true);
   const [paused, setPaused] = useState(false);
   const [revision, setRevision] = useState(config?.previous_revision === 'absent' ? '' : config?.previous_revision ?? '');
   const [error, setError] = useState('');
+  if (seed !== registered) {
+    setSeed(registered);
+    if (registered) {
+      setDefinition({ ...definition, data: registered.data, parity: registered.parity, content: registered.content });
+      setError('');
+    }
+  }
   const choices = topologyChoices(slot, config, recovery);
   const selected = (action && choices.includes(action) ? action : choices[0]);
   if (!selected) return <Text size="sm" c="dimmed">{slot.allow_management ? 'No configuration action is available in this stage. Inspect the definition and change record.' : 'Configuration management is not authorized for this slot.'}</Text>;
@@ -660,6 +670,8 @@ function ArrayProtection({ slot, instance, targets, configuration, globalRefresh
   const pendingRequest = useRef(false);
   const inFlight = useIsMutating({ mutationKey, exact: true }) > 0;
   const [review, setReview] = useState<Review | null>(null);
+  const [setupOpen, setSetupOpen] = useState(false);
+  const [registered, setRegistered] = useState<RegisteredDefinition | null>(null);
   const [message, setMessage] = useState('');
   const uncertaintyKey = [...baseKey, id, 'uncertain'];
   const { data: uncertain } = useQuery({ queryKey: uncertaintyKey, enabled: false, initialData: false });
@@ -771,6 +783,8 @@ function ArrayProtection({ slot, instance, targets, configuration, globalRefresh
   }, [review]);
 
   const blocked = inFlight || !!review || uncertain;
+  const canRegister = !slot.configured && slot.allow_management && slot.allow_jobs && !config.isError && config.data === null;
+  const registeringTargets = setupOpen && canRegister;
   const execute = (action: Action) => {
     if (pendingRequest.current || inFlight || uncertain) return;
     pendingRequest.current = true;
@@ -826,8 +840,22 @@ function ArrayProtection({ slot, instance, targets, configuration, globalRefresh
           <Tabs.Panel value="topology">
             {!config.isError && config.data !== undefined ? <Panel title="Propose a topology change">
               {!instance?.compatible && slot.configured && <Text size="sm" c="dimmed">The daemon is unavailable or unverified. The configuration remains readable; the server will recheck daemon and target preconditions before issuing a preview.</Text>}
-              <TopologyEditor key={`${config.data?.revision}:${config.data?.stage}`} slot={slot} config={config.data} targets={targets}
-                recovery={instance?.recovery_enabled ?? false} busy={blocked} onPreview={previewTopology} />
+              {canRegister && <SnapraidSetup id={id} open={registeringTargets} busy={blocked} mutationKey={mutationKey} onClose={() => setSetupOpen(false)}
+                onRefresh={globalRefresh}
+                onSaved={(definition) => {
+                  setRegistered(definition);
+                  setSetupOpen(false);
+                  setMessage('Targets registered. Review the prefilled topology before creating the configuration. Sync has not started.');
+                  globalRefresh();
+                }} />}
+              <div hidden={registeringTargets}><Stack gap="sm">
+                {canRegister && <Group><Button variant="default" disabled={blocked} onClick={() => setSetupOpen(true)}>Register mounted targets</Button></Group>}
+                {!slot.configured && slot.allow_management && !slot.allow_jobs &&
+                  <Text size="sm" c="dimmed">An administrator must enable SnapRAID jobs for this slot before you can register targets.</Text>}
+                <TopologyEditor key={`${config.data?.revision}:${config.data?.stage}`} slot={slot} config={config.data} targets={targets}
+                  registered={config.data === null ? registered : null}
+                  recovery={instance?.recovery_enabled ?? false} busy={blocked || registeringTargets} onPreview={previewTopology} />
+              </Stack></div>
             </Panel> : <QueryState pending={config.isPending} error={config.error} retry={() => void config.refetch()} />}
           </Tabs.Panel>
           <Tabs.Panel value="definition">
@@ -904,6 +932,7 @@ export function Protection() {
   const [search, setSearch] = useSearchParams();
   const [refreshing, setRefreshing] = useState(false);
   const configuration = search.get('view') === 'configuration';
+  const submitting = useIsMutating({ mutationKey: baseKey }) > 0;
   const slots = useQuery({ queryKey: [...baseKey, 'slots'], retry: false,
     queryFn: ({ signal }) => request(client.GET('/storage/snapraid/slots', { signal })) });
   const targets = useQuery({ queryKey: [...baseKey, 'targets'], retry: false,
@@ -926,13 +955,16 @@ export function Protection() {
     <Text c="dimmed" size="sm">{configuration ? 'Review each change before applying it.' : 'Check SnapRAID array health, parity and maintenance.'}</Text>
     <Group justify="space-between" align="end">
       {slot ? <NativeSelect label="SnapRAID slot" data={(slots.data?.items ?? []).map((item) => ({ value: item.id, label: `${item.id} · ${item.configured ? item.managed ? 'Managed' : 'External' : 'Inactive'}` }))}
-        value={slot.id} onChange={(event) => route('array', event.currentTarget.value)} /> : <span />}
-      <Button variant="default" onClick={() => route('view', configuration ? '' : 'configuration')}>{configuration ? 'Back to Storage protection' : 'Configuration and recovery'}</Button>
+        value={slot.id} disabled={submitting} onChange={(event) => route('array', event.currentTarget.value)} /> : <span />}
+      <Button variant="default" disabled={submitting} onClick={() => route('view', configuration ? '' : 'configuration')}>{configuration ? 'Back to Storage protection' : 'Configuration and recovery'}</Button>
     </Group>
     <Text size="sm" c="dimmed">SnapRAID is opt-in. Parity covers files as of the last successful sync and does not replace a backup.</Text>
     <QueryState pending={slots.isPending} error={slots.error} retry={() => void slots.refetch()} />
     {arrays.error && <Alert color="yellow" title="Daemon inventory unavailable"><ErrorNotice error={arrays.error} /> Local configuration is read separately.</Alert>}
-    {slots.isSuccess && !slot && <Panel title="SnapRAID has no provisioned slots"><Text size="sm">An administrator must configure an array slot on the server before protection can be inspected or managed.</Text></Panel>}
+    {slots.isSuccess && !slot && <>
+      <Panel title="SnapRAID has no provisioned slots"><Text size="sm">An administrator must provision a slot on the server before targets can be registered.</Text></Panel>
+      <Panel title="Mount inventory"><SnapraidMountInventory /></Panel>
+    </>}
     {slot && <ArrayProtection key={slot.id} slot={slot} instance={instance} targets={targets.data?.items ?? []} configuration={configuration} globalRefresh={refresh} globalPending={refreshing} />}
     <Panel title="Reserved physical targets">
       <Text size="sm" c="dimmed">These targets remain reserved even if unused, offline or archived. A reservation is not evidence of parity coverage.</Text>

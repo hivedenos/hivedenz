@@ -15,13 +15,25 @@ fn find(app: *App, id: Text) !t.Slot {
 }
 
 pub fn slots(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
-    const Item = struct { id: Text, configured: bool, managed: bool, allow_management: bool };
+    const Item = struct {
+        id: Text,
+        configured: bool,
+        managed: bool,
+        allow_management: bool,
+        allow_jobs: bool,
+    };
     const items = try req.arena.alloc(Item, app.storage.snapraid_slots.len);
     for (app.storage.snapraid_slots, items) |slot, *item| {
         sr.lock(app.io, slot);
         defer sr.unlock(app.io, slot);
         const j = try sr.Journal.load(req.arena, app.storage.snapraid_root, slot);
-        item.* = .{ .id = slot.id, .configured = (try host.read(req.arena, slot.config_path)) != null, .managed = j.state.managed, .allow_management = slot.allow_management };
+        item.* = .{
+            .id = slot.id,
+            .configured = (try host.read(req.arena, slot.config_path)) != null,
+            .managed = j.state.managed,
+            .allow_management = slot.allow_management,
+            .allow_jobs = slot.allow_jobs,
+        };
     }
     try res.json(.{ .items = items }, .{});
 }

@@ -1402,12 +1402,13 @@ paths:
                     items: {type: string}
                   mergerfs:
                     type: object
-                    required: [allowed, configured, helper_available, fuse_available]
+                    required: [allowed, configured, helper_available, fuse_available, mounted_branches_allowed]
                     properties:
                       allowed: {type: boolean, description: Listed in allowed_filesystems.}
                       configured: {type: boolean, description: An executable and at least one branch are configured.}
                       helper_available: {type: boolean, description: The configured launcher passes current availability checks.}
                       fuse_available: {type: boolean, description: The daemon can currently access the FUSE device.}
+                      mounted_branches_allowed: {type: boolean, description: Host policy permits runtime pools from eligible mounted filesystems without configuring branch IDs.}
                   formatters:
                     type: array
                     items:
@@ -1726,6 +1727,12 @@ paths:
           schema:
             type: boolean
             default: false
+        - name: include_mergerfs_candidates
+          in: query
+          description: Include branch references on eligible mounts for runtime mergerfs pools. Creation rechecks live state.
+          schema:
+            type: boolean
+            default: false
         - name: include_external_mounts
           in: query
           description: Include external unmount eligibility and the state of approved fstab targets. Mutations recheck live state.
@@ -1781,6 +1788,13 @@ paths:
                           type: [integer, "null"]
                           minimum: 1
                           description: Observed Linux mount ID, used with mount_path for external unmounts. Null when mount IDs are unavailable.
+                        mergerfs_candidate:
+                          type: object
+                          description: Present only with include_mergerfs_candidates and when the mount is eligible. The reference is valid only for this mount in the current daemon session.
+                          required: [mount_ref, read_only]
+                          properties:
+                            mount_ref: {$ref: "#/components/schemas/MergerfsMountRef"}
+                            read_only: {type: boolean}
                         external_unmount:
                           type: boolean
                           description: Present with include_external_mounts. True if the external mount passes current policy checks. A busy mount can still refuse to unmount.
@@ -1875,10 +1889,12 @@ paths:
         Hivedenz-managed loop devices and their partitions cannot be persisted.
         Runtime mounting and fstab updates are not atomic; partial failures
         return explicit errors. Retrying an accepted request can return 409.
-        Mergerfs requires administrator opt-in, a configured launcher, FUSE, and
-        an ordered list of configured branch IDs. It accepts neither a device
-        name nor a subvolume selector. Paths and raw options cannot be submitted.
-        Persistence is limited to branches with verified boot-stable configuration.
+        Mergerfs requires a host-approved launcher and FUSE. Select either an
+        ordered list of configured branch IDs or eligible mounts with reviewed
+        references from the mount inventory, subject to separate host policies.
+        Neither pool request accepts a block device name, raw options, or a
+        subvolume selector. Persistence is limited to configured branches whose
+        boot stability is verified. Mounted-branch requests are runtime-only.
         Mounts must not shadow protected SnapRAID paths or expose reserved metadata.
       requestBody:
         required: true
@@ -1888,6 +1904,7 @@ paths:
               oneOf:
                 - $ref: "#/components/schemas/BlockMountRequest"
                 - $ref: "#/components/schemas/MergerfsMountRequest"
+                - $ref: "#/components/schemas/MergerfsMountedPoolRequest"
             examples:
               block:
                 value: {device_name: sdb1, name: data, fs_type: ext4}
@@ -1907,7 +1924,7 @@ paths:
                   - $ref: "#/components/schemas/BlockMountResult"
                   - $ref: "#/components/schemas/MergerfsMountResult"
         "409":
-          description: A device is already in use, the mount path is occupied, the saved fstab entry conflicts, or the mount could not be verified (mount_conflict).
+          description: A device is in use, a path or fstab entry conflicts, verification failed (mount_conflict), or a selected branch mount changed (mergerfs_branch_changed).
           $ref: "#/components/responses/Error"
         "422":
           description: The filesystem or options are unsupported (invalid_mount), or a branch cannot be persisted (mergerfs_persistence_unsupported).
@@ -2105,12 +2122,13 @@ paths:
                     type: array
                     items:
                       type: object
-                      required: [id, configured, managed, allow_management]
+                      required: [id, configured, managed, allow_management, allow_jobs]
                       properties:
                         id: {$ref: "#/components/schemas/Name"}
                         configured: {type: boolean}
                         managed: {type: boolean}
                         allow_management: {type: boolean}
+                        allow_jobs: {type: boolean}
         default: {$ref: "#/components/responses/Error"}
 
   /storage/snapraid/targets:
@@ -2142,6 +2160,67 @@ paths:
                         arrays: {type: array, items: {type: string}, description: Array IDs currently referencing the target.}
                         total_bytes: {type: [integer, "null"], minimum: 0}
                         available_bytes: {type: [integer, "null"], minimum: 0}
+        default: {$ref: "#/components/responses/Error"}
+
+  /storage/snapraid/setup-candidates:
+    get:
+      operationId: listSnapraidSetupCandidates
+      description: Observe mounted filesystems for SnapRAID target registration. Only eligible mounts include a daemon-session mount reference.
+      responses:
+        "200":
+          description: Mounted candidates and rejection reasons.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: "#/components/schemas/SnapraidSetupCandidate"}
+        default: {$ref: "#/components/responses/Error"}
+
+  /storage/snapraid/setup-previews:
+    post:
+      operationId: previewSnapraidSetup
+      description: Verify the selected mounts, roles, paths and capacity for an inactive, host-provisioned slot. Does not reserve disks or create an array.
+      requestBody: {$ref: "#/components/requestBodies/SnapraidSetup"}
+      responses:
+        "200":
+          description: Target registration review with a short-lived, single-use token.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, targets, definition, confirmation_token, expires_in_seconds]
+                properties:
+                  id: {$ref: "#/components/schemas/Name"}
+                  targets:
+                    type: array
+                    items: {$ref: "#/components/schemas/SnapraidSetupTargetReview"}
+                  definition: {$ref: "#/components/schemas/SnapraidSetupDefinition"}
+                  confirmation_token: {type: string}
+                  expires_in_seconds: {type: integer}
+        default: {$ref: "#/components/responses/Error"}
+
+  /storage/snapraid/setup:
+    post:
+      operationId: applySnapraidSetup
+      description: Revalidate and durably reserve the exact reviewed targets. Does not write snapraid.conf, start a daemon slot, create files on member disks, or synchronize parity.
+      parameters:
+        - $ref: "#/components/parameters/SnapraidConfirmation"
+      requestBody: {$ref: "#/components/requestBodies/SnapraidSetup"}
+      responses:
+        "200":
+          description: Targets reserved and a topology draft ready for a separate array review.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, definition]
+                properties:
+                  id: {$ref: "#/components/schemas/Name"}
+                  definition: {$ref: "#/components/schemas/SnapraidSetupDefinition"}
         default: {$ref: "#/components/responses/Error"}
 
   /storage/snapraid/array-previews:
@@ -2674,6 +2753,11 @@ components:
             properties:
               revision: { type: integer, minimum: 1 }
 
+    SnapraidSetup:
+      required: true
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/SnapraidSetupRequest"}
     SnapraidProposal:
       required: true
       content:
@@ -3124,6 +3208,87 @@ components:
         - $ref: "#/components/schemas/SnapraidDefinition"
         - type: "null"
 
+    SnapraidSetupCandidate:
+      type: object
+      required: [mount_path, fs_type, status]
+      properties:
+        mount_path: {type: string}
+        fs_type: {type: string}
+        status:
+          enum: [eligible, loop_backed, unsupported_filesystem, protected_path, already_reserved, unverified, read_only]
+        mount_ref: {type: string, description: Opaque daemon-session mount identity.}
+        disk_id: {type: string}
+        uuid: {type: string}
+        total_bytes: {type: integer, minimum: 0}
+        available_bytes: {type: integer, minimum: 0}
+
+    SnapraidSetupRequest:
+      type: object
+      additionalProperties: false
+      required: [id, targets]
+      properties:
+        id: {$ref: "#/components/schemas/Name"}
+        targets:
+          type: array
+          minItems: 1
+          maxItems: 128
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, mount_path, mount_ref]
+            properties:
+              id: {$ref: "#/components/schemas/Name"}
+              mount_path: {type: string}
+              mount_ref: {type: string}
+              data: {type: string, description: Existing data directory relative to the selected mount.}
+              parity:
+                type: object
+                additionalProperties: false
+                required: [level, path]
+                properties:
+                  level: {type: integer, minimum: 1, maximum: 6}
+                  path: {type: string, description: Parity file relative to the selected mount. Its parent must exist.}
+              content: {type: string, description: Content file relative to the selected mount. Its parent must exist.}
+
+    SnapraidSetupDefinition:
+      type: object
+      required: [data, parity, content]
+      properties:
+        data:
+          type: array
+          items:
+            type: object
+            required: [name, target_id]
+            properties:
+              name: {type: string}
+              target_id: {type: string}
+        parity:
+          type: array
+          items:
+            type: object
+            required: [level, targets, z_parity]
+            properties:
+              level: {type: integer, minimum: 1, maximum: 6}
+              targets: {type: array, items: {type: string}}
+              z_parity: {type: boolean}
+        content: {type: array, items: {type: string}}
+
+    SnapraidSetupTargetReview:
+      type: object
+      required: [id, mount_path, disk_id, uuid, total_bytes, available_bytes, used_bytes]
+      properties:
+        id: {type: string}
+        mount_path: {type: string}
+        disk_id: {type: string}
+        uuid: {type: string}
+        data: {type: string}
+        parity: {type: string}
+        parity_level: {type: integer}
+        content: {type: string}
+        total_bytes: {type: integer, minimum: 0}
+        available_bytes: {type: integer, minimum: 0}
+        used_bytes: {type: integer, minimum: 0}
+
     SnapraidDefinition:
       $ref: "#/components/schemas/SnapraidSections"
       required: [data, parity, content]
@@ -3341,6 +3506,39 @@ components:
         create_policy: {$ref: "#/components/schemas/MergerfsCreatePolicy"}
         read_only: {type: boolean, default: true}
         persistent: {type: boolean, default: false}
+
+    MergerfsMountRef:
+      type: string
+      pattern: "^[0-9a-f]{32}:[0-9]{1,20}$"
+      description: Opaque daemon-session mount identity. Copy the reference verbatim from mount inventory.
+
+    MergerfsMountedPoolRequest:
+      type: object
+      additionalProperties: false
+      required: [name, fs_type, mounted_branches]
+      properties:
+        name: {$ref: "#/components/schemas/Name"}
+        fs_type: {const: mergerfs}
+        mounted_branches:
+          type: array
+          minItems: 1
+          maxItems: 16
+          description: Ordered, distinct eligible mounts from mount inventory. Cannot be combined with configured branch IDs.
+          items:
+            type: object
+            additionalProperties: false
+            required: [mount_path, mount_ref]
+            properties:
+              mount_path:
+                type: string
+                description: Exact observed mount path. Directories under the mount are not accepted.
+              mount_ref: {$ref: "#/components/schemas/MergerfsMountRef"}
+              mode:
+                $ref: "#/components/schemas/MergerfsBranchMode"
+                default: RW
+        create_policy: {$ref: "#/components/schemas/MergerfsCreatePolicy"}
+        read_only: {type: boolean, default: true}
+        persistent: {const: false, default: false}
 
     MergerfsBranchMode:
       type: string

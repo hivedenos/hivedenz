@@ -161,10 +161,32 @@ Neither operation edits `/etc/fstab` or removes mount directories. They run in t
 ## Managed mergerfs pools
 
 Install mergerfs and its FUSE prerequisites on the daemon host; the runtime
-interface was exercised with upstream mergerfs 2.33.5 and 2.42.0. Add
-`mergerfs` to `allowed_filesystems` and set `mergerfs_executable` to its
-administrator-controlled absolute executable path. Add the branch directories
-clients can select to your existing daemon config, for example:
+interface was exercised with upstream mergerfs 2.33.5 and 2.42.0. Hivedenz can
+discover the launcher, or an administrator can pin it with `mergerfs_executable`.
+
+### Choose branches from mounted filesystems
+
+In **Pools & Mounts → Create pool…**, select the mounted filesystems in branch
+order, choose access and a create policy, and review the pool before creating
+it. This path does not require branch IDs or `mergerfs` in the mount allowlist.
+It accepts only whole ext4 or XFS mounts of a filesystem type already allowed
+by the host. Protected paths, mount aliases, nested mounts, and SnapRAID
+reservations are excluded. Both physical and loop-backed mounts are runtime-only
+when selected this way; Hivedenz does not write an fstab entry.
+
+The host can disable this path with `"allow_mergerfs_mounted_branches": false`.
+Linux 6.8 or newer is required for non-reusable mount IDs. Use
+`GET /api/v1/storage/mounts?include_mergerfs_candidates=true` to obtain
+`mergerfs_candidate.mount_ref`, then send `mounted_branches` in the pool mount
+request: each branch takes the observed `mount_path`, `mount_ref`, and optional
+mode. References are bound to the daemon session and the exact mount. If a
+selection is stale, refresh the inventory and review again. This request does
+not accept arbitrary directories, raw options, or both branch sources.
+
+### Use administrator-configured branches
+
+Add `mergerfs` to `allowed_filesystems` and configure the branch directories
+clients can select, for example:
 
 ```json
 {
@@ -322,6 +344,30 @@ and directories not writable by other users. File replacement uses an adjacent
 advisory lock and atomic rename. Stop other configuration writers and other
 daemon clients before changing arrays. Neither that lock nor a maintenance
 hold can exclude non-cooperating host writers.
+
+### Register physical targets in the UI
+
+Provision an empty daemon slot on the host with management and jobs enabled.
+In **Protection → Configuration and recovery**, select that slot and open
+**Register mounted targets**. Choose mounted physical filesystems and enter data
+directories, parity files and content copies relative to each mount. Data
+directories and metadata parents must exist. Choose at least one more content
+copy than parity levels, on distinct disks. The review shows the verified disk
+identity, exact paths, and current capacity before any target is reserved.
+
+Setup verifies the same mount again on confirmation, then reserves its whole
+parent disk even if the filesystem later goes offline. Loop devices, pooled
+filesystems, protected paths, unsupported disk layouts and existing reservations
+are not eligible. Linux 6.8 or newer is required for non-reusable mount IDs.
+Keep content and parity paths outside any mergerfs branches. Registration
+neither writes to the selected disks nor creates an array. Review the prefilled
+array topology and approve the initial sync separately.
+
+UI reservations are stored in `target-setup/targets.json` under `snapraid_root`.
+Back up that directory with the rest of the SnapRAID journal. Registration adds
+reservations without replacing the host configuration; do not edit the registry
+while the daemon is running. An archived array or unused target does not release
+its disk reservation.
 
 ### Preview and apply an array change
 

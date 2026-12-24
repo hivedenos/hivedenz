@@ -53,6 +53,7 @@ pub fn from(res: *httpz.Response, err: anyerror) void {
         error.SnapraidConfirmationInvalid => send(res, 409, "snapraid_confirmation_invalid", "Preview again. Confirmation expired, changed or already used."),
         error.SnapraidBusy => send(res, 503, "snapraid_busy", "SnapRAID has pending work or reached capacity."),
         error.SnapraidProtected => send(res, 409, "snapraid_protected", "A SnapRAID reservation protects this storage."),
+        error.MergerfsBranchChanged => send(res, 409, "mergerfs_branch_changed", "A selected mount changed. Refresh the branch list and review the pool again."),
         error.SnapraidTargetMismatch => send(res, 409, "snapraid_target_mismatch", "Verify backing mount, filesystem identity, capacity and destination contents."),
         error.SnapraidServiceFailure => send(res, 503, "snapraid_service_failure", "Cannot verify the approved SnapRAID service state."),
         error.SnapraidIoFailure => send(res, 500, "snapraid_io_failure", "Cannot access SnapRAID configuration or journal."),

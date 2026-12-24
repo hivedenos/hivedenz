@@ -51,6 +51,24 @@ pub const App = struct {
     ) !void {
         if (!middleware.authorize(&self.auth, req, res)) return;
 
+        const path = req.url.path;
+        const route = if (path.len != 0 and path[0] == '/') path[1..] else path;
+        const storage_request = std.mem.startsWith(u8, route, "api/v1/storage/");
+        if (storage_request) self.storage.target_topology.lockSharedUncancelable(self.io);
+        defer if (storage_request) self.storage.target_topology.unlockShared(self.io);
+        action(self, req, res) catch |err| errors.from(res, err);
+    }
+
+    pub fn dispatchSnapraidSetup(
+        self: *App,
+        action: httpz.Action(*App),
+        req: *httpz.Request,
+        res: *httpz.Response,
+    ) !void {
+        if (!middleware.authorize(&self.auth, req, res)) return;
+
+        self.storage.target_topology.lockUncancelable(self.io);
+        defer self.storage.target_topology.unlock(self.io);
         action(self, req, res) catch |err| errors.from(res, err);
     }
 

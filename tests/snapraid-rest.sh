@@ -87,7 +87,8 @@ start() {
 config() {
     jq -n --arg w "$work" --argjson port "$port" --argjson options "$1" '
         {port:$port, token_file:($w+"/token"), mount_root:($w+"/mounts"), state_root:($w+"/state"),
-         snapraid_root:($w+"/journal")} + $options' >"$work/config.json"
+         snapraid_root:($w+"/journal"),
+         docker:{socket_path:($w+"/docker.sock"),compose_root:($w+"/compose")}} + $options' >"$work/config.json"
 }
 all_flags='include_snapraid_info=true&include_mergerfs_info=true&include_btrfs_info=true&include_xfs_geometry=true'
 
@@ -103,6 +104,15 @@ if [[ $mode == api ]]; then
     for method in PUT PATCH DELETE; do request 401 "$method" "$media"; done
     request 401 PATCH "$media/settings"
     for route in arrays slots targets; do api 200 GET "$sr/$route"; check '.items == []'; done
+    request 401 GET "$sr/setup-candidates"
+    request 401 POST "$sr/setup-previews"
+    request 401 POST "$sr/setup"
+    api 200 GET "$sr/setup-candidates"
+    check 'all(.items[]; if .status != "eligible" then has("mount_ref") | not else true end)'
+    json 409 POST "$sr/setup" '{"id":"missing","targets":[]}'
+    check '.error.code=="snapraid_confirmation_invalid"'
+    json 404 POST "$sr/setup-previews" '{"id":"missing","targets":[{"id":"d1","mount_path":"/mnt/d1","mount_ref":"test","data":"files"}]}'
+    check '.error.code=="snapraid_not_found"'
     api 200 GET /filesystem-types
     check '.snapraid == {configured:false,instances:[]} and all(.items[],.formatters[]; .name != "snapraid")'
     api 404 GET "$media/config"
@@ -115,6 +125,17 @@ if [[ $mode == api ]]; then
     check 'all(.items[]; .snapraid_info == [] and has("capacity"))'
     stop
 
+    # Stored reservations are loaded even when their disks and daemon slot are offline.
+    mkdir -m 700 "$work/journal/target-setup"
+    jq -nc --arg path "$root/offline" \
+        '{version:1,targets:[{id:"offline",disk_id:"offline-wwid",uuid:"offline-uuid",mountpoint:$path,data:($path+"/files")}]} ' \
+        >"$work/journal/target-setup/targets.json"
+    config '{}'
+    start
+    api 200 GET "$sr/targets"
+    check '(.items|length)==1 and .items[0].id=="offline" and .items[0].mounted==false'
+    stop
+
     # Read a local external file without host devices, credentials or a listening daemon.
     cat >"$work/media.conf" <<EOF
 # private-comment
@@ -124,7 +145,8 @@ content $root/p1/content
 data d1 $root/d1/files/
 exclude *.tmp
 EOF
-    config "$(jq -nc --arg w "$work" '{snapraid_slots:[{id:"media",config_path:($w+"/media.conf"),origin:"http://127.0.0.1:1"}],
+    config "$(jq -nc --arg w "$work" '{snapraid_root:($w+"/external-journal"),
+        snapraid_slots:[{id:"media",config_path:($w+"/media.conf"),origin:"http://127.0.0.1:1"}],
         snapraid_targets:[{id:"d1",disk_id:"test1",uuid:"uuid-1",mountpoint:($w+"/mounts/d1"),data:($w+"/mounts/d1/files"),content:($w+"/mounts/d1/content")},
                           {id:"p1",disk_id:"test2",uuid:"uuid-2",mountpoint:($w+"/mounts/p1"),parity:($w+"/mounts/p1/parity"),content:($w+"/mounts/p1/content")}]}')"
     start
@@ -132,6 +154,8 @@ EOF
     check '.items[0] | .id=="media" and .reachable==false and .stale and .permitted_operations==[]'
     api 200 GET "$sr/slots"
     check '.items[0] | .configured and .managed==false and .allow_management==false and (has("origin") | not)'
+    json 403 POST "$sr/setup-previews" '{"id":"media","targets":[{"id":"d1","mount_path":"/mnt/d1","mount_ref":"test","data":"files"}]}'
+    json 400 POST "$sr/setup-previews" '{"id":"media","targets":[],"credentials_file":"/etc/passwd"}'
     api 200 GET "$sr/targets"
     check '(.items|length)==2 and all(.items[]; .mounted==false and .available_bytes==null)'
     api 200 GET "$media/config"
@@ -243,6 +267,57 @@ config "$(jq -nc --argjson slots "$slots" --argjson targets "$targets" --arg w "
                        {id:"metadata",path:($w+"/mounts/p1"),mountpoint:($w+"/mounts/p1")}],
     enable_ext4_format:true,format_disk_ids:[$targets[0].disk_id,"hv-sr-scratch"],
     enable_partition_edits:true,partition_disk_ids:[$targets[0].disk_id,"hv-sr-scratch"]}')"
+
+# Register the disposable data/parity pair before using the hand-provisioned scenario below.
+cp "$work/config.json" "$work/config-with-targets.json"
+jq --arg root "$work/setup-journal" '.snapraid_root=$root | .snapraid_targets=[]' \
+    "$work/config-with-targets.json" >"$work/config.json"
+start
+setup_mount() {
+    json 201 POST /mounts "$(jq -nc --arg name "$1" --arg device "${part[$1]}" \
+        '{name:$name,device_name:$device,fs_type:"ext4",read_only:false}')"
+}
+for mount_name in d1 p1; do
+    setup_mount "$mount_name"
+    mounts+=("$mount_name")
+done
+mkdir "$root/d1/files"
+setup_request() {
+    api 200 GET "$sr/setup-candidates"
+    jq -ce --arg root "$root" '
+        .items | map(select(.status=="eligible")) as $mounts |
+        {id:"media",targets:[
+            ($mounts[] | select(.mount_path==$root+"/d1") | {mount_path,mount_ref,id:"d1",data:"files",content:"content"}),
+            ($mounts[] | select(.mount_path==$root+"/p1") | {mount_path,mount_ref,id:"p1",parity:{level:1,path:"parity"},content:"content"})
+        ]} | select(.targets|length==2)' "$body"
+}
+setup_body=$(setup_request)
+json 200 POST "$sr/setup-previews" "$setup_body"
+stale_token=$(value .confirmation_token)
+api 204 DELETE /mounts/p1
+setup_mount p1
+json 409 POST "$sr/setup" "$setup_body" -H "X-Confirmation-Token: $stale_token"
+check '.error.code=="snapraid_target_mismatch"'
+setup_body=$(setup_request)
+json 200 POST "$sr/setup-previews" "$setup_body"
+check --arg root "$root" '.targets[0].data==$root+"/d1/files" and .targets[1].parity==$root+"/p1/parity" and .definition.content==["d1","p1"]'
+setup_token=$(value .confirmation_token)
+api 200 GET "$sr/targets"
+check '.items==[]'
+json 200 POST "$sr/setup" "$setup_body" -H "X-Confirmation-Token: $setup_token"
+check '.definition.data==[{name:"d1",target_id:"d1"}]'
+api 404 GET "$media/config"
+api 409 DELETE /mounts/d1
+check '.error.code=="snapraid_protected"'
+stop
+start
+api 200 GET "$sr/targets"
+check '(.items|length)==2 and all(.items[]; .mounted and .arrays==[])'
+stop
+rmdir "$root/d1/files"
+for mount_name in d1 p1; do umount "$root/$mount_name"; rmdir "$root/$mount_name"; done
+mounts=()
+mv "$work/config-with-targets.json" "$work/config.json"
 
 # Forward only to the fixture's real media daemon. Failures are injected *after* its response.
 : >"$work/fault"
@@ -404,6 +479,8 @@ check --arg id "$loop_id" 'any(.items[]; .id==$id)'
 mkdir "$root/d1"
 mounts+=(d1)
 mount -o ro "$loop_dev" "$root/d1"
+api 200 GET "$sr/setup-candidates"
+check --arg path "$root/d1" 'any(.items[]; .mount_path==$path and .status=="loop_backed" and (has("mount_ref")|not))'
 api 409 DELETE "/loops/$loop_id"
 api 200 GET "$sr/targets"
 check 'any(.items[]; .id=="d1" and .mounted==false)'

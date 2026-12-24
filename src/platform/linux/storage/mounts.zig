@@ -228,6 +228,7 @@ fn parseMount(allocator: std.mem.Allocator, mount_line: []u8) !Mount {
 
 const MountInfoFields = struct {
     id: u64,
+    device_number: []const u8,
     mount_point: []const u8,
     source: []const u8,
     fs_type: []const u8,
@@ -275,8 +276,8 @@ fn mountInfoFields(line: []const u8) !MountInfoFields {
     var after = std.mem.tokenizeScalar(u8, line[separator + 3 ..], ' ');
     const id_text = before.next() orelse return error.InvalidMountEntry;
     const id = std.fmt.parseUnsigned(u64, id_text, 10) catch return error.InvalidMountEntry;
-    // Parent ID and major:minor precede the filesystem root.
-    for (0..2) |_| _ = before.next() orelse return error.InvalidMountEntry;
+    _ = before.next() orelse return error.InvalidMountEntry; // Parent ID.
+    const device_number = before.next() orelse return error.InvalidMountEntry;
     const root = before.next() orelse return error.InvalidMountEntry;
     const mount_point = before.next() orelse return error.InvalidMountEntry;
     const mount_options = before.next() orelse return error.InvalidMountEntry;
@@ -285,6 +286,7 @@ fn mountInfoFields(line: []const u8) !MountInfoFields {
     const super_options = after.next() orelse return error.InvalidMountEntry;
     return .{
         .id = id,
+        .device_number = device_number,
         .mount_point = mount_point,
         .source = source,
         .fs_type = fs_type,
@@ -356,6 +358,37 @@ pub fn mountInfo(allocator: std.mem.Allocator, io: std.Io, mount_id: u64) !?Moun
         .root_path = root_path,
         .source = source,
         .fs_type = fs_type,
+        .read_only = fields.read_only,
+    };
+}
+
+pub fn isMergerfsBackingType(fs_type: []const u8) bool {
+    return std.mem.eql(u8, fs_type, "ext4") or std.mem.eql(u8, fs_type, "xfs");
+}
+
+/// Verify the pinned mount's exact path and reject aliases and nested mounts.
+pub fn mergerfsBacking(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    id: u64,
+) !?struct { fs_type: []const u8, read_only: bool } {
+    const buffer = try readMounts(allocator, io, true);
+    defer allocator.free(buffer);
+    const fields = (try findMountInfo(buffer, id)) orelse return null;
+    if (!isMergerfsBackingType(fields.fs_type) or !std.mem.eql(u8, fields.root_path, "/") or
+        !std.mem.eql(u8, fields.mount_point, path)) return null;
+
+    var lines = std.mem.tokenizeScalar(u8, buffer, '\n');
+    while (lines.next()) |line| {
+        const other = try mountInfoFields(line);
+        if (other.id == id) continue;
+        if (std.mem.eql(u8, other.device_number, fields.device_number) or
+            std.mem.eql(u8, other.mount_point, path) or strictDescendant(path, other.mount_point))
+            return null;
+    }
+    return .{
+        .fs_type = if (std.mem.eql(u8, fields.fs_type, "ext4")) "ext4" else "xfs",
         .read_only = fields.read_only,
     };
 }

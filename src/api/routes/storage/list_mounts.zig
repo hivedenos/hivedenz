@@ -37,6 +37,7 @@ pub fn handle(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const xfs = try snapraid.flag(query.get("include_xfs_geometry"));
     const btrfs = try snapraid.flag(query.get("include_btrfs_info"));
     const mergerfs = try snapraid.flag(query.get("include_mergerfs_info"));
+    const candidates = try snapraid.flag(query.get("include_mergerfs_candidates"));
     const external = try snapraid.flag(query.get("include_external_mounts"));
     const info = try snapraid.snapshot(app, req);
     var listing = try mounts.list(res.arena, app.io, .{
@@ -82,6 +83,14 @@ pub fn handle(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         try json.write(item.mount_id);
         try json.objectField("fs_type");
         try json.write(item.fs_type);
+        if (candidates) {
+            const Candidate = @import("../../../features/storage/service.zig").MergerfsCandidate;
+            var buffer: [Candidate.ref_size]u8 = undefined;
+            if (try app.storage.mergerfsCandidate(res.arena, item, &buffer)) |candidate| {
+                try json.objectField("mergerfs_candidate");
+                try json.write(candidate);
+            }
+        }
         try json.objectField("capacity");
         try json.write(capacity);
         try json.objectField("capacity_error");

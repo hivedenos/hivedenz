@@ -22,6 +22,13 @@ extern fn hv_snapraid_replace(
 extern fn hv_snapraid_unit(name: Z, action: UnitAction, config: ?Z) c_int;
 extern fn hv_snapraid_directory(path: Z) c_int;
 extern fn hv_snapraid_mount(fd: c_int, path: Z, uuid: Z, data: ?Z, id: *Identity) c_int;
+extern fn hv_snapraid_discover(
+    fd: c_int,
+    path: Z,
+    observed_mount_id: u64,
+    id: *Identity,
+    result: *NativeDiscovered,
+) c_int;
 extern fn hv_snapraid_same_mount(fd: c_int, path: Z) c_int;
 extern fn hv_snapraid_uuid_matches(fd: c_int, uuid: Z) c_int;
 extern fn hv_snapraid_capacity(
@@ -212,6 +219,68 @@ fn requireEmptyDirectory(path: Path, allow_lost_found: bool) !void {
 }
 
 pub const Identity = extern struct { major: u32, minor: u32, mount_id: u64 };
+
+pub const Discovered = struct {
+    disk_id: []const u8,
+    uuid: []const u8,
+    unique_mount_id: u64,
+    read_only: bool,
+};
+
+const NativeDiscovered = extern struct {
+    uuid: [256]u8,
+    read_only: c_int,
+};
+
+fn uniqueMountStat(fd: linux.fd_t, stat: *linux.Statx) !void {
+    const rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, .{
+        .MNT_ID_UNIQUE = true,
+        .INO = true,
+    }, stat);
+    if (linux.errno(rc) != .SUCCESS or !stat.mask.MNT_ID_UNIQUE or !stat.mask.INO or
+        stat.mnt_id == 0) return error.SnapraidTargetMismatch;
+}
+
+/// The caller owns both returned strings. A regular mountinfo ID alone is
+/// recyclable; use the pinned mount's unique kernel ID for later comparisons.
+pub fn discover(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    path: [:0]const u8,
+    observed_mount_id: u64,
+) !Discovered {
+    if (!canonical(path) or observed_mount_id == 0) return error.SnapraidTargetMismatch;
+    const fd = hv_snapraid_directory(path);
+    if (fd < 0) return error.SnapraidTargetMismatch;
+    defer _ = linux.close(fd);
+    var pinned_stat: linux.Statx = undefined;
+    try uniqueMountStat(fd, &pinned_stat);
+
+    var identity: Identity = undefined;
+    var native: NativeDiscovered = undefined;
+    if (hv_snapraid_discover(fd, path, observed_mount_id, &identity, &native) != 0)
+        return error.SnapraidTargetMismatch;
+    var disk_id: [256:0]u8 = undefined;
+    blocks.discoverParentDiskId(io, identity.major, identity.minor, &disk_id) catch
+        return error.SnapraidTargetMismatch;
+
+    const visible = hv_snapraid_directory(path);
+    if (visible < 0) return error.SnapraidTargetMismatch;
+    defer _ = linux.close(visible);
+    var visible_stat: linux.Statx = undefined;
+    try uniqueMountStat(visible, &visible_stat);
+    if (visible_stat.mnt_id != pinned_stat.mnt_id or visible_stat.ino != pinned_stat.ino)
+        return error.SnapraidTargetMismatch;
+
+    const owned_disk_id = try allocator.dupe(u8, std.mem.sliceTo(&disk_id, 0));
+    errdefer allocator.free(owned_disk_id);
+    return .{
+        .disk_id = owned_disk_id,
+        .uuid = try allocator.dupe(u8, std.mem.sliceTo(&native.uuid, 0)),
+        .unique_mount_id = pinned_stat.mnt_id,
+        .read_only = native.read_only != 0,
+    };
+}
 
 pub const Capacity = struct {
     total_bytes: u64,
@@ -448,6 +517,24 @@ test "snapraid platform rejects nonempty replacements, unsafe metadata and stale
     };
     try std.testing.expectError(error.SnapraidTargetMismatch, verify(target));
     try std.testing.expectError(error.SnapraidTargetMismatch, mountIdentity(target));
+}
+
+test "snapraid discovery rejects an ordinary directory and its symlink" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(base);
+    const alias = try a.printSentinel("{s}/alias", .{base}, 0);
+    defer a.free(alias);
+    try tmp.dir.symLink(io, ".", "alias", .{});
+
+    var stat: linux.Statx = undefined;
+    const rc = linux.statx(tmp.dir.handle, "", linux.AT.EMPTY_PATH, .{ .MNT_ID = true }, &stat);
+    if (linux.errno(rc) != .SUCCESS or !stat.mask.MNT_ID) return error.SkipZigTest;
+    try std.testing.expectError(error.SnapraidTargetMismatch, discover(io, a, base, stat.mnt_id));
+    try std.testing.expectError(error.SnapraidTargetMismatch, discover(io, a, alias, stat.mnt_id));
 }
 
 test "snapraid platform rejects paths outside the verified mount and arbitrary unit control" {

@@ -10,6 +10,7 @@ const drives = @import("../../platform/linux/storage/drives.zig");
 const format_jobs = @import("format_jobs.zig");
 const partition_edits = @import("partition_edits.zig");
 const snapraid = @import("snapraid/types.zig");
+const setup_catalog = @import("snapraid/setup_catalog.zig");
 const Guard = @import("snapraid/guard.zig").Guard;
 const block = @import("../../platform/linux/storage/block_targets.zig");
 const mergerfs = @import("../../platform/linux/storage/mergerfs.zig");
@@ -45,6 +46,14 @@ const MergerfsCapabilities = struct {
     configured: bool,
     helper_available: bool,
     fuse_available: bool,
+    mounted_branches_allowed: bool,
+};
+
+pub const MergerfsCandidate = struct {
+    pub const ref_size = 32 + 1 + 20;
+
+    mount_ref: []const u8,
+    read_only: bool,
 };
 
 const BranchSet = struct {
@@ -52,6 +61,7 @@ const BranchSet = struct {
         path: [:0]const u8,
         mode: mergerfs.Mode,
         pin: mergerfs_host.PinnedPath,
+        owns_path: bool = false,
     };
 
     entries: [types.mergerfs_branch_limit]Entry = undefined,
@@ -61,8 +71,11 @@ const BranchSet = struct {
         return self.entries[0..self.count];
     }
 
-    fn close(self: *const BranchSet) void {
-        for (self.items()) |branch| branch.pin.close();
+    fn close(self: *const BranchSet, allocator: std.mem.Allocator) void {
+        for (self.items()) |branch| {
+            branch.pin.close();
+            if (branch.owns_path) allocator.free(branch.path);
+        }
     }
 
     fn dependsOn(self: *const BranchSet, target: []const u8, id: ?u64) bool {
@@ -158,9 +171,9 @@ const Pool = struct {
     busy: bool = true,
 
     fn deinit(self: *Pool, allocator: std.mem.Allocator) void {
-        self.branches.close();
+        self.branches.close(allocator);
         self.target_pin.close();
-        if (self.pending_branches) |*branches| branches.close();
+        if (self.pending_branches) |*branches| branches.close(allocator);
         allocator.destroy(self);
     }
 };
@@ -324,9 +337,14 @@ pub const Service = struct {
     allowed_filesystems: []const []const u8,
     mergerfs_executable: ?[:0]const u8,
     mergerfs_branches: []const config_types.MergerfsBranch,
+    allow_mergerfs_mounted_branches: bool = true,
+    mergerfs_session: [32]u8 = undefined,
     snapraid_slots: []const snapraid.Slot,
     snapraid_targets: []const snapraid.Target,
     snapraid_root: [:0]const u8,
+    snapraid_catalog: setup_catalog.Catalog = .{},
+    snapraid_setup_confirmations: setup_catalog.Confirmations = .{},
+    target_topology: std.Io.RwLock = .init,
     mutex: std.Io.Mutex = .init,
     owned: std.StringHashMapUnmanaged(OwnedMount) = .empty,
     loop_root: ?linux.fd_t,
@@ -340,6 +358,8 @@ pub const Service = struct {
         io: std.Io,
         config: Config,
     ) !Service {
+        var session: [16]u8 = undefined;
+        try io.randomSecure(&session);
         try std.Io.Dir.cwd().createDirPath(io, config.mount_root);
 
         const root = try std.Io.Dir.realPathFileAbsoluteAlloc(
@@ -390,6 +410,8 @@ pub const Service = struct {
             .allowed_filesystems = config.allowed_filesystems,
             .mergerfs_executable = config.mergerfs_executable,
             .mergerfs_branches = config.mergerfs_branches,
+            .allow_mergerfs_mounted_branches = config.allow_mergerfs_mounted_branches,
+            .mergerfs_session = std.fmt.bytesToHex(session, .lower),
             .snapraid_slots = config.snapraid_slots,
             .snapraid_targets = config.snapraid_targets,
             .snapraid_root = config.snapraid_root,
@@ -400,6 +422,7 @@ pub const Service = struct {
     }
     pub fn deinit(self: *Service) void {
         if (self.formatter) |formatter| formatter.stop();
+        self.snapraid_catalog.deinit();
         if (self.partition_editor) |*editor| editor.deinit();
         var keys = self.owned.keyIterator();
         while (keys.next()) |key| {
@@ -419,6 +442,50 @@ pub const Service = struct {
         if (self.loop_root) |root| loop.close(root);
         if (self.loop_mount_state_dir) |dir| self.allocator.free(dir);
         self.allocator.free(self.root);
+    }
+
+    pub fn loadSnapraidCatalog(self: *Service, discovered: bool) !void {
+        self.snapraid_catalog = .{ .base = self.snapraid_targets, .discovered = discovered };
+        try self.snapraid_catalog.load(self.allocator, self.io, self.snapraid_root, self.snapraid_slots);
+        if (self.snapraid_catalog.snapshot) |snapshot| self.snapraid_targets = snapshot.effective;
+    }
+
+    /// The caller holds the exclusive target-topology lock. Requests and the
+    /// formatter must not retain an old target slice across publication.
+    pub fn saveSnapraidCatalog(
+        self: *Service,
+        scratch: std.mem.Allocator,
+        pending: *?setup_catalog.Snapshot,
+    ) !void {
+        if (self.formatter) |formatter| {
+            if (formatter.hasActiveJob()) return error.SnapraidBusy;
+        }
+        var durable = true;
+        const snapshot = &pending.*.?;
+        self.snapraid_catalog.write(scratch, self.snapraid_root, snapshot) catch |err| switch (err) {
+            error.SnapraidDurabilityUnknown => durable = false,
+            error.Conflict => return error.SnapraidConflict,
+            else => return err,
+        };
+        self.snapraid_targets = snapshot.effective;
+        if (self.formatter) |formatter| formatter.refreshReservations(self.guard());
+        self.snapraid_catalog.install(snapshot.*);
+        pending.* = null; // Ownership transferred, including on uncertain durability.
+        if (!durable) return error.SnapraidDurabilityUnknown;
+    }
+
+    pub fn checkSnapraidSetupMount(self: *Service, path: []const u8, id: u64) !void {
+        try self.protectSelectedBranch(path, id);
+        for (self.snapraid_slots) |slot| {
+            if (slot.credentials_file) |credentials| {
+                if (pathOverlaps(path, credentials)) return error.SnapraidProtected;
+            }
+        }
+    }
+
+    pub fn canIdentifySnapraidSetupDisk(self: *Service, disk_id: []const u8) !bool {
+        const parent = try block.findDisk(self.io, disk_id);
+        return !try block.reservedDisk(self.io, std.mem.sliceTo(&parent, 0), self.guard().reservations());
     }
 
     fn guard(self: *const Service) Guard {
@@ -994,6 +1061,7 @@ pub const Service = struct {
             .configured = executable != null and self.mergerfs_branches.len != 0,
             .helper_available = if (executable) |path| mergerfs_host.helperAvailable(path) else false,
             .fuse_available = mergerfs_host.fuseAvailable(),
+            .mounted_branches_allowed = self.allow_mergerfs_mounted_branches,
         };
     }
 
@@ -1039,7 +1107,7 @@ pub const Service = struct {
         if (requested.len == 0 or requested.len > types.mergerfs_branch_limit)
             return error.InvalidRequest;
         var resolved: BranchSet = .{};
-        errdefer resolved.close();
+        errdefer resolved.close(self.allocator);
         for (requested) |branch| {
             try types.validateName(branch.id);
             const config = for (self.mergerfs_branches) |item| {
@@ -1092,6 +1160,100 @@ pub const Service = struct {
         return resolved;
     }
 
+    fn protectSelectedBranch(self: *Service, path: []const u8, mount_id: u64) !void {
+        const managed = managed: {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (!types.pathWithin(path, self.root) or path.len <= self.root.len + 1)
+                break :managed false;
+            const name = path[self.root.len + 1 ..];
+            const record = self.owned.get(name) orelse break :managed false;
+            break :managed record.mount_id == mount_id and record.pool == null;
+        };
+        if (managed) return self.protectStoragePaths(path);
+        return self.protectExternalPath(path);
+    }
+
+    fn selectedBranchReadOnly(
+        self: *Service,
+        scratch: std.mem.Allocator,
+        path: []const u8,
+        pin: mergerfs_host.PinnedPath,
+    ) !bool {
+        const backing = (try mount_inventory.mergerfsBacking(
+            scratch,
+            self.io,
+            path,
+            pin.stat.mnt_id,
+        )) orelse return error.InvalidMount;
+        if (!self.allowsFilesystem(backing.fs_type)) return error.UnsupportedFilesystem;
+        try self.protectSelectedBranch(path, pin.stat.mnt_id);
+        try self.guard().checkBranch(path, pin.stat);
+        return backing.read_only;
+    }
+
+    pub fn mountRef(self: *const Service, buffer: *[MergerfsCandidate.ref_size]u8, id: u64) []const u8 {
+        return std.fmt.bufPrint(buffer, "{s}:{d}", .{ &self.mergerfs_session, id }) catch unreachable;
+    }
+
+    pub fn mergerfsCandidate(
+        self: *Service,
+        scratch: std.mem.Allocator,
+        item: mount_inventory.Mount,
+        buffer: *[MergerfsCandidate.ref_size]u8,
+    ) !?MergerfsCandidate {
+        if (!self.allow_mergerfs_mounted_branches or !item.filesystem_root or
+            !mount_inventory.isMergerfsBackingType(item.fs_type) or
+            !self.allowsFilesystem(item.fs_type)) return null;
+        types.validateMergerfsPath(item.mount_point) catch return null;
+        const pin = mergerfs_host.openTrusted(item.mount_point, true) catch return null;
+        defer pin.close();
+        if (item.mount_id != pin.stat.mnt_id) return null;
+        const id = pin.uniqueMountId() orelse return null;
+        const read_only = self.selectedBranchReadOnly(scratch, item.mount_point, pin) catch |err|
+            switch (err) {
+                error.OutOfMemory => return err,
+                else => return null,
+            };
+        return .{ .mount_ref = self.mountRef(buffer, id), .read_only = read_only };
+    }
+
+    fn resolveMountedBranches(
+        self: *Service,
+        scratch: std.mem.Allocator,
+        target: []const u8,
+        requested: []const types.MergerfsMountedBranch,
+        read_only: bool,
+    ) !BranchSet {
+        var resolved: BranchSet = .{};
+        errdefer resolved.close(self.allocator);
+        for (requested) |branch| {
+            const path = branch.mount_path;
+            if (pathOverlaps(path, target)) return error.InvalidRequest;
+            const pin = mergerfs_host.openTrusted(path, true) catch return error.MergerfsBranchChanged;
+            errdefer pin.close();
+            const id = pin.uniqueMountId() orelse return error.MergerfsBranchChanged;
+            var buffer: [MergerfsCandidate.ref_size]u8 = undefined;
+            if (!std.mem.eql(u8, branch.mount_ref, self.mountRef(&buffer, id)))
+                return error.MergerfsBranchChanged;
+            for (resolved.items()) |prior| {
+                if (mergerfs_host.sameInode(pin.stat, prior.pin.stat) or
+                    pathOverlaps(path, prior.path)) return error.InvalidRequest;
+            }
+            if (try self.selectedBranchReadOnly(scratch, path, pin)) {
+                if (!read_only and branch.mode != .RO) return error.ReadOnly;
+            }
+            resolved.entries[resolved.count] = .{
+                .path = try self.allocator.dupeSentinel(u8, path, 0),
+                .mode = branch.mode,
+                .pin = pin,
+                .owns_path = true,
+            };
+            resolved.count += 1;
+        }
+        return resolved;
+    }
+
     fn matchesBootBacking(
         allocator: std.mem.Allocator,
         target: []const u8,
@@ -1116,32 +1278,60 @@ pub const Service = struct {
         options: types.MergerfsMountOptions,
     ) !MergerfsMountResult {
         try types.validateName(options.name);
-        if (options.branches.len == 0 or options.branches.len > types.mergerfs_branch_limit)
-            return error.InvalidRequest;
+        const count = switch (options.branches) {
+            .configured => |branches| branches.len,
+            .mounted => |branches| branches.len,
+        };
+        if (count == 0 or count > types.mergerfs_branch_limit) return error.InvalidRequest;
         if (options.create_policy) |policy| {
             if (!mergerfs.validPolicy(policy)) return error.InvalidRequest;
         }
-        if (!self.allowsFilesystem("mergerfs")) return error.UnsupportedFilesystem;
-        const executable = self.mergerfs_executable orelse return error.MergerfsUnavailable;
-        if (self.mergerfs_branches.len == 0 or !mergerfs_host.helperAvailable(executable) or
-            !mergerfs_host.fuseAvailable()) return error.MergerfsUnavailable;
+        const executable = self.mergerfs_executable;
+        const available = if (executable) |path|
+            mergerfs_host.helperAvailable(path) and mergerfs_host.fuseAvailable()
+        else
+            false;
+        switch (options.branches) {
+            .configured => {
+                if (!self.allowsFilesystem("mergerfs")) return error.UnsupportedFilesystem;
+                if (self.mergerfs_branches.len == 0 or !available) return error.MergerfsUnavailable;
+            },
+            .mounted => {
+                if (!self.allow_mergerfs_mounted_branches) return error.UnsupportedFilesystem;
+                if (options.persistent) return error.MergerfsPersistenceUnsupported;
+            },
+        }
 
         const root = try mergerfs_host.openTrusted(self.root, true);
         defer root.close();
         if (root.stat.mode & 0o022 != 0) return error.InvalidMount;
         const target = try allocator.printSentinel("{s}/{s}", .{ self.root, options.name }, 0);
         try self.guard().checkPath(target);
+        var branches: BranchSet = .{};
+        defer branches.close(self.allocator);
+        if (options.branches == .mounted) {
+            branches = try self.resolveMountedBranches(
+                allocator,
+                target,
+                options.branches.mounted,
+                options.read_only,
+            );
+            if (!available) return error.MergerfsUnavailable;
+        }
         const existing = try fstab.system.find(options.name, target);
         const persistent = options.persistent or existing != null;
         var boot_mounts: BootMounts = .{};
-        var branches = try self.resolveBranches(
-            allocator,
-            target,
-            options.branches,
-            options.read_only,
-            if (persistent) &boot_mounts else null,
-        );
-        defer branches.close();
+        if (options.branches == .configured) {
+            branches = try self.resolveBranches(
+                allocator,
+                target,
+                options.branches.configured,
+                options.read_only,
+                if (persistent) &boot_mounts else null,
+            );
+        } else if (persistent) {
+            return error.MergerfsPersistenceUnsupported;
+        }
         var wire_buffer: [Pool.wire_size]u8 = undefined;
         const wire = try branches.render(&wire_buffer);
         const requested = if (persistent) try fstab.createEntry(.{
@@ -1188,7 +1378,7 @@ pub const Service = struct {
             break :reserved .{ slot, created };
         };
 
-        const live = self.startPool(allocator, target, pool, executable, wire, options.create_policy) catch |err| {
+        const live = self.startPool(allocator, target, pool, executable.?, wire, options.create_policy) catch |err| {
             const removed = self.rollbackPool(target, pool);
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
@@ -1313,10 +1503,10 @@ pub const Service = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (applied) {
-            pool.branches.close();
+            pool.branches.close(self.allocator);
             pool.branches = pool.pending_branches.?;
         } else {
-            pool.pending_branches.?.close();
+            pool.pending_branches.?.close(self.allocator);
         }
         pool.pending_branches = null;
     }
@@ -1357,7 +1547,7 @@ pub const Service = struct {
         defer self.finishPool(claimed_pool);
 
         var proposed: BranchSet = .{};
-        defer proposed.close();
+        defer proposed.close(self.allocator);
         if (update == .branches) {
             proposed = try self.resolveBranches(allocator, target, update.branches, false, null);
         }
@@ -1468,6 +1658,10 @@ pub const Service = struct {
         try external_mounts.validatePath(path);
         if (external_mounts.isSystemPath(path) or types.pathWithin(self.root, path))
             return error.ExternalMountProtected;
+        return self.protectStoragePaths(path);
+    }
+
+    fn protectStoragePaths(self: *const Service, path: []const u8) !void {
         if (pathOverlaps(path, self.config_path)) return error.ExternalMountProtected;
         for (self.external_protected_paths) |maybe| {
             if (maybe) |protected| {

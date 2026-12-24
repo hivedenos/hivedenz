@@ -9,9 +9,18 @@ pub const MergerfsBranch = struct {
     mode: mergerfs.Mode = .RW,
 };
 
+pub const MergerfsMountedBranch = struct {
+    mount_path: [:0]const u8,
+    mount_ref: []const u8,
+    mode: mergerfs.Mode,
+};
+
 pub const MergerfsMountOptions = struct {
     name: []const u8,
-    branches: []const MergerfsBranch,
+    branches: union(enum) {
+        configured: []const MergerfsBranch,
+        mounted: []const MergerfsMountedBranch,
+    },
     create_policy: ?[]const u8 = null,
     read_only: bool = true,
     persistent: bool = false,

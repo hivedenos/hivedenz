@@ -275,6 +275,14 @@ pub const State = struct {
         return if (self.active) |*work| work.target.overlapsMount(device_name, parent) else false;
     }
 
+    pub fn refreshReservations(self: *State, guard: Guard) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        std.debug.assert(self.active == null);
+        self.confirmations = @splat(null);
+        self.guard = guard;
+    }
+
     pub fn hasActiveJob(self: *State) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);

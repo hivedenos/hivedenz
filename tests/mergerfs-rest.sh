@@ -117,14 +117,16 @@ error_code() {
 }
 
 start() {
-    local executable=${2:-"$work/no-such-helper"} branches=${3:-[]} disk_ids=${4:-[]}
+    local executable=${2:-"$work/no-such-helper"} branches=${3:-[]} disk_ids=${4:-[]} select_mounts=${5:-true}
     jq -n --arg token "$work/token" --arg mount "$work/mounts" \
         --arg images "$work/images" --arg state "$work/state" --arg docker_dir "$work" \
         --argjson port "$port" --argjson allow "$1" \
         --arg executable "$executable" --argjson branches "$branches" --argjson disk_ids "$disk_ids" \
+        --argjson select_mounts "$select_mounts" \
         '{port:$port,token_file:$token,mount_root:$mount,allowed_filesystems:$allow,
           loop_image_root:$images,state_root:$state,mergerfs_branches:$branches,
           mergerfs_executable:$executable,
+          allow_mergerfs_mounted_branches:$select_mounts,
           enable_ext4_format:($disk_ids|length>0),enable_loop_format:false,format_disk_ids:$disk_ids,
           enable_partition_edits:($disk_ids|length>0),partition_disk_ids:$disk_ids,
           docker:{socket_path:($docker_dir+"/docker.sock"),compose_root:($docker_dir+"/compose")}}' \
@@ -136,7 +138,7 @@ start() {
 
 mkdir "$work/images"
 start '["ext4"]'
-jq -e '.mergerfs | .allowed == false and .configured == false' "$body" >/dev/null || {
+jq -e '.mergerfs | .allowed == false and .configured == false and .mounted_branches_allowed' "$body" >/dev/null || {
     echo 'Missing independent mergerfs capability reporting for a disabled configuration.' >&2
     exit 1
 }
@@ -147,6 +149,11 @@ jq -e '.mount_allowlist == ["ext4"] and
 
 request 401 "$base/mounts?include_mergerfs_info=true"
 request 401 -X PATCH "$base/mounts/pool"
+request 401 "$base/mounts?include_mergerfs_candidates=true"
+api 400 "$base/mounts?include_mergerfs_candidates=1"
+error_code invalid_request
+api 200 "$base/mounts?include_mergerfs_candidates=true"
+jq -e 'all(.items[] | select(.mount_path == "/" or (.fs_type != "ext4" and .fs_type != "xfs")); has("mergerfs_candidate") | not)' "$body" >/dev/null
 for invalid in 1 True bogus '' '%GG'; do
     api 400 "$base/mounts?include_mergerfs_info=$invalid"
     error_code invalid_request
@@ -176,7 +183,7 @@ for fields in '' ',"branches":null' ',"branches":[]' ',"branches":[null]' \
     error_code invalid_request
 done
 for fields in ',"branches":null' ',"branches":[{"id":"a"}]' \
-    ',"create_policy":null' ',"create_policy":"ff"'; do
+    ',"mounted_branches":[]' ',"create_policy":null' ',"create_policy":"ff"'; do
     json 400 "{$block$fields}" "$base/mounts"
     error_code invalid_request
 done
@@ -189,6 +196,19 @@ for data in '{}' 'null' '{"branches":null}' '{"create_policy":null}' '{"branches
     error_code invalid_request
 done
 api 415 -X PATCH "$base/mounts/pool"
+selected='[{"mount_path":"/mnt/missing","mount_ref":"00000000000000000000000000000000:4294967296"}]'
+for fields in ',"mounted_branches":null' ',"mounted_branches":[]' \
+    ',"mounted_branches":[{"mount_path":"/mnt/data","mount_ref":1}]' \
+    ',"mounted_branches":[{"mount_path":"/mnt/data","mount_ref":"1"}]' \
+    ',"mounted_branches":[{"mount_path":"/mnt/data:other","mount_ref":"00000000000000000000000000000000:4294967296"}]' \
+    ",\"mounted_branches\":$selected,\"branches\":[{\"id\":\"a\"}]"; do
+    json 400 "{$pool$fields}" "$base/mounts"
+    error_code invalid_request
+done
+json 422 "{$pool,\"mounted_branches\":$selected,\"persistent\":true}" "$base/mounts"
+error_code mergerfs_persistence_unsupported
+json 409 "{$pool,\"mounted_branches\":$selected}" "$base/mounts"
+error_code mergerfs_branch_changed
 json 422 "{$pool,\"branches\":[{\"id\":\"a\"}]}" "$base/mounts"
 error_code invalid_mount
 json 422 '{"target_id":"00000000000000000000000000000000","fs_type":"mergerfs"}' "$base/format-previews"
@@ -204,8 +224,10 @@ json 503 "{$pool,\"branches\":[{\"id\":\"a\"}]}" "$base/mounts"
 error_code mergerfs_unavailable
 stop
 missing_branches=$(jq -nc --arg path "$work/not-mounted" '[{id:"a",path:$path}]')
-start '["ext4","mergerfs"]' "$work/no-such-helper" "$missing_branches"
-jq -e '.mergerfs | .allowed and .configured and (.helper_available | not)' "$body" >/dev/null
+start '["ext4","mergerfs"]' "$work/no-such-helper" "$missing_branches" '[]' false
+jq -e '.mergerfs | .allowed and .configured and (.helper_available | not) and (.mounted_branches_allowed | not)' "$body" >/dev/null
+json 422 "{$pool,\"mounted_branches\":$selected}" "$base/mounts"
+error_code invalid_mount
 json 503 "{$pool,\"branches\":[{\"id\":\"a\"}]}" "$base/mounts"
 error_code mergerfs_unavailable
 stop
@@ -242,7 +264,7 @@ branches=$(jq -nc --arg work "$work" --arg mountpoint "$branch_mount" --argjson 
      map(. + (if $stable then {boot_stable:true} else {mountpoint:$mountpoint} end)) +
      [{id:"transient",path:($work+"/mounts/backing"),mountpoint:($work+"/mounts/backing")}]')
 start '["ext4","mergerfs"]' "$helper" "$branches"
-jq -e '.mergerfs == {allowed:true,configured:true,helper_available:true,fuse_available:true}' \
+jq -e '.mergerfs | .allowed and .configured and .helper_available and .fuse_available' \
     "$body" >/dev/null
 
 mount_payload() {
@@ -480,6 +502,30 @@ if [[ -c /dev/loop-control && -w /dev/loop-control ]] &&
     printf 'retained\n' >"$work/mounts/transient/file"
     api 204 -X DELETE "$base/mounts/transient"
     [[ $(<"$work/mounts/backing/file") == retained ]]
+    api 204 -X DELETE "$base/mounts/backing"
+    api 202 -X DELETE "$base/loops/$loop_id"
+    stop
+    start '["ext4"]' "$helper"
+    json 201 '{"image":"backing.img","read_only":false}' "$base/loops"
+    loop_id=$(jq -er .id "$body")
+    device=$(jq -er .device_name "$body")
+    backing=$(jq -nc --arg device "$device" '{name:"backing",device_name:$device,fs_type:"ext4",read_only:false}')
+    json 201 "$backing" "$base/mounts"
+    api 200 "$base/mounts?include_mergerfs_candidates=true"
+    observed=$(jq -ec --arg path "$work/mounts/backing" '
+        .items[] | select(.mount_path == $path) | {mount_path, mount_ref: .mergerfs_candidate.mount_ref}
+        | select(.mount_ref != null)' "$body")
+    picked=$(jq -nc --argjson branch "$observed" '[ $branch ]')
+    json 201 "{$pool,\"mounted_branches\":$picked,\"read_only\":false}" "$base/mounts"
+    printf 'picked\n' >"$work/mounts/pool/selected"
+    [[ $(<"$work/mounts/backing/selected") == picked ]]
+    api 409 -X DELETE "$base/mounts/backing"
+    error_code mergerfs_branch_in_use
+    api 204 -X DELETE "$base/mounts/pool"
+    api 204 -X DELETE "$base/mounts/backing"
+    json 201 "$backing" "$base/mounts"
+    json 409 "{$pool,\"mounted_branches\":$picked}" "$base/mounts"
+    error_code mergerfs_branch_changed
     api 204 -X DELETE "$base/mounts/backing"
     api 202 -X DELETE "$base/loops/$loop_id"
     stop

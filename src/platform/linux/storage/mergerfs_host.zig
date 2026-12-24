@@ -8,6 +8,15 @@ pub const PinnedPath = struct {
     pub fn close(self: PinnedPath) void {
         _ = linux.close(self.fd);
     }
+
+    pub fn uniqueMountId(self: PinnedPath) ?u64 {
+        var stat: linux.Statx = undefined;
+        const result = linux.statx(self.fd, "", linux.AT.EMPTY_PATH, .{
+            .MNT_ID_UNIQUE = true,
+        }, &stat);
+        if (linux.errno(result) != .SUCCESS or !stat.mask.MNT_ID_UNIQUE) return null;
+        return stat.mnt_id;
+    }
 };
 
 fn openAt(dir: linux.fd_t, path: [:0]const u8, directory: bool) !PinnedPath {

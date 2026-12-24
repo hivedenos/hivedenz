@@ -674,7 +674,8 @@ export function Capabilities() {
         <Group><Button component={Link} to="/format" variant="light">Open format storage</Button></Group>
       </CapabilitySection>
       <CapabilitySection title="mergerfs prerequisites">
-        <Details rows={[[ 'Mount allowed', availability(data.mergerfs.allowed) ], [ 'Configured', availability(data.mergerfs.configured) ],
+        <Details rows={[[ 'Mounted branches allowed', availability(data.mergerfs.mounted_branches_allowed) ],
+          [ 'Configured branches allowed', availability(data.mergerfs.allowed) ], [ 'Branches configured', availability(data.mergerfs.configured) ],
           [ 'Helper available', availability(data.mergerfs.helper_available) ], [ 'FUSE accessible', availability(data.mergerfs.fuse_available) ]]} />
         <Text size="sm" c="dimmed">These checks report current policy and prerequisites. They do not guarantee that a directory pool can be mounted.</Text>
       </CapabilitySection>
