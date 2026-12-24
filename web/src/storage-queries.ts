@@ -5,6 +5,11 @@ import type { operations } from './schema';
 export type MountQuery = NonNullable<operations['listMountedFilesystems']['parameters']['query']>;
 export type ObservedMount = operations['listMountedFilesystems']['responses'][200]['content']['application/json']['items'][number];
 
+export function isEmptyLoopDevice(device: { name: string; size_bytes: number }) {
+  // Linux reports zero capacity for a loop block node without an attached image.
+  return device.size_bytes === 0 && /^loop\d+$/.test(device.name);
+}
+
 export function mountedDevicePaths(items: readonly ObservedMount[] | undefined) {
   const paths = new Set<string>();
   for (const mount of items ?? []) {

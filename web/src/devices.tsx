@@ -10,7 +10,7 @@ import { pseudoFilesystems } from './alerts';
 import { ApiError, useStorage } from './api';
 import type { components, operations } from './schema';
 import {
-  mountedDevicePaths, useDrives, useFilesystemTypes, useMounted, usePartitions, useStorageWrite,
+  isEmptyLoopDevice, mountedDevicePaths, useDrives, useFilesystemTypes, useMounted, usePartitions, useStorageWrite,
   type MountQuery, type ObservedMount,
 } from './storage-queries';
 import { bytes, ErrorNotice, namePattern, QueryState } from './ui';
@@ -830,7 +830,8 @@ function MountDialog({ initialDevice, close }: { initialDevice: string | null; c
   const mountedPaths = useMemo(() => mountedDevicePaths(mounts.data?.items), [mounts.data?.items]);
   const mountsReady = mounts.isSuccess && !mounts.isFetching;
   const sourceMounted = !!source && mountedPaths.has(source.device_path);
-  const canMount = mountsReady && !sourceMounted;
+  const emptyLoop = !!source && isEmptyLoopDevice(source);
+  const canMount = mountsReady && !sourceMounted && !emptyLoop;
   const deviceOptions = [
     { group: 'Whole devices', items: [] as { value: string; label: string }[] },
     { group: 'Partitions', items: [] as { value: string; label: string }[] },
@@ -838,7 +839,7 @@ function MountDialog({ initialDevice, close }: { initialDevice: string | null; c
   if (mountsReady) {
     for (const [index, inventory] of [drives.data, partitions.data].entries()) {
       for (const item of inventory?.items ?? []) {
-        if (namePattern.test(item.name) && !mountedPaths.has(item.device_path)) {
+        if (namePattern.test(item.name) && !isEmptyLoopDevice(item) && !mountedPaths.has(item.device_path)) {
           deviceOptions[index].items.push({ value: item.name, label: item.device_path });
         }
       }
@@ -889,6 +890,7 @@ function MountDialog({ initialDevice, close }: { initialDevice: string | null; c
               <Alert color="yellow">Mounting and saving the startup entry are separate operations. Existing matching entries may be retained. Inspect runtime and fstab state before retrying any failure.</Alert>
               <QueryState pending={mounts.isFetching && !mutation.isPending} error={mounts.error} retry={() => void mounts.refetch()} />
               {sourceMounted && <Alert color="yellow">This device is now mounted. Go back to select another device.</Alert>}
+              {emptyLoop && <Alert color="yellow">This loop device has no usable capacity. Attach an image in Disk Images before mounting it.</Alert>}
               <ReviewActions back={() => setReview(undefined)} confirm={() => mutation.mutate(review.body)}
                 label="Mount filesystem" busy={mutation.isPending} disabled={!canMount || !source} />
             </>
@@ -899,10 +901,11 @@ function MountDialog({ initialDevice, close }: { initialDevice: string | null; c
               <QueryState pending={mounts.isFetching} error={mounts.error} retry={() => void mounts.refetch()} />
               <QueryState pending={types.isPending} error={types.error} retry={() => void types.refetch()} />
               <Select label="Device or partition" placeholder="Select an unmounted device" searchable
-                value={mountsReady && !sourceMounted ? device : null} disabled={!mountsReady}
+                value={canMount ? device : null} disabled={!mountsReady}
                 nothingFoundMessage="No matching unmounted devices"
                 onChange={(value) => { setDevice(value); setPersistent(false); }} data={deviceOptions}
                 error={sourceMounted ? 'This device is already mounted.'
+                  : emptyLoop ? 'This loop device has no usable capacity. Attach an image in Disk Images.'
                   : device && drives.isSuccess && partitions.isSuccess && !source ? 'This device is no longer listed.' : undefined} />
               <TextInput label="Mount name" description={`A folder under the configured mount root. ${nameHint}`} value={name} maxLength={64}
                 error={name && !namePattern.test(name) ? nameHint : undefined} onChange={(event) => setName(event.currentTarget.value)} />

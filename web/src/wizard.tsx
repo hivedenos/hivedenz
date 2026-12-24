@@ -6,7 +6,7 @@ import { skipToken, useMutation, useQuery, useQueryClient } from '@tanstack/reac
 import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useStorage } from './api';
-import { mountedDevicePaths, useDrives, useFilesystemTypes, useMounted, usePartitions, useStorageWrite } from './storage-queries';
+import { isEmptyLoopDevice, mountedDevicePaths, useDrives, useFilesystemTypes, useMounted, usePartitions, useStorageWrite } from './storage-queries';
 import { bytes, ErrorNotice, namePattern, QueryState } from './ui';
 
 type SetupGoal = 'format-mount' | 'mount-existing';
@@ -37,7 +37,7 @@ export function PrepareDriveWizard({ initialDisk, close }: { initialDisk?: strin
   const [formatJobId, setFormatJobId] = useState<string | null>(null);
   const [mountedAfterFormat, setMountedAfterFormat] = useState(false);
 
-  const writableDrives = (drives.data?.items ?? []).filter(d => !d.read_only);
+  const writableDrives = (drives.data?.items ?? []).filter(d => !d.read_only && !isEmptyLoopDevice(d));
   const selectedDrive = writableDrives.find(d => d.name === diskName) ?? writableDrives[0] ?? null;
   const drivePartitions = selectedDrive
     ? (partitions.data?.items ?? []).filter(p => p.parent_name === selectedDrive.name)
