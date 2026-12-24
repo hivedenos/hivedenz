@@ -5,6 +5,15 @@ import type { operations } from './schema';
 export type MountQuery = NonNullable<operations['listMountedFilesystems']['parameters']['query']>;
 export type ObservedMount = operations['listMountedFilesystems']['responses'][200]['content']['application/json']['items'][number];
 
+export function mountedDevicePaths(items: readonly ObservedMount[] | undefined) {
+  const paths = new Set<string>();
+  for (const mount of items ?? []) {
+    const path = mount.block_device_path === undefined ? mount.device : mount.block_device_path;
+    if (path?.startsWith('/dev/')) paths.add(path);
+  }
+  return paths;
+}
+
 export function useDrives(snapraid = false, enabled = true) {
   const { client, request } = useStorage();
   return useQuery({

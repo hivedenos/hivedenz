@@ -3,10 +3,10 @@ import {
   Select, Stack, Stepper, Text, TextInput, Title,
 } from '@mantine/core';
 import { skipToken, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useStorage } from './api';
-import { useDrives, useFilesystemTypes, useMounted, usePartitions, useStorageWrite } from './storage-queries';
+import { mountedDevicePaths, useDrives, useFilesystemTypes, useMounted, usePartitions, useStorageWrite } from './storage-queries';
 import { bytes, ErrorNotice, namePattern, QueryState } from './ui';
 
 type SetupGoal = 'format-mount' | 'mount-existing';
@@ -49,13 +49,19 @@ export function PrepareDriveWizard({ initialDisk, close }: { initialDisk?: strin
   });
   const activeFormatTarget = eligibleFormatTargets.find(t => t.id === targetId) ?? eligibleFormatTargets[0] ?? null;
 
-  const mountCandidates = selectedDrive
+  const mountedPaths = useMemo(() => mountedDevicePaths(mounts.data?.items), [mounts.data?.items]);
+  const mountsReady = mounts.isSuccess && !mounts.isFetching;
+  const mountCandidates = selectedDrive && mountsReady
     ? [
-        ...drivePartitions.map(p => ({ value: p.name, label: `${p.device_path} (${bytes(p.size_bytes)})` })),
-        { value: selectedDrive.name, label: `${selectedDrive.device_path} (whole disk, ${bytes(selectedDrive.size_bytes)})` },
+        ...drivePartitions.flatMap(p => mountedPaths.has(p.device_path) ? [] :
+          [{ value: p.name, label: `${p.device_path} (${bytes(p.size_bytes)})` }]),
+        ...(!mountedPaths.has(selectedDrive.device_path)
+          ? [{ value: selectedDrive.name, label: `${selectedDrive.device_path} (whole disk, ${bytes(selectedDrive.size_bytes)})` }]
+          : []),
       ]
     : [];
-  const activeMountDevice = mountCandidates.find(c => c.value === mountDevice)?.value ?? mountCandidates[0]?.value ?? null;
+  const activeMountDevice = mountDevice === null ? mountCandidates[0]?.value ?? null
+    : mountCandidates.find(c => c.value === mountDevice)?.value ?? null;
 
   const allowlist = (types.data?.mount_allowlist ?? []).filter(t => t !== 'mergerfs');
   const effectiveFs = goal === 'format-mount' ? 'ext4' : fsType;
@@ -112,7 +118,7 @@ export function PrepareDriveWizard({ initialDisk, close }: { initialDisk?: strin
   const busy = formatPreview.isPending || submitFormat.isPending || mountMutation.isPending
     || (formatJobId !== null && formatJob.data?.state !== 'succeeded' && formatJob.data?.state !== 'failed' && !formatJob.isError);
 
-  const canStep0Next = Boolean(selectedDrive) && (goal === 'mount-existing' || Boolean(activeFormatTarget));
+  const canStep0Next = Boolean(selectedDrive) && Boolean(goal === 'mount-existing' ? activeMountDevice : activeFormatTarget);
   const canStep1Next = validName && Boolean(effectiveFs) && validSubvolume && (goal === 'format-mount' || Boolean(activeMountDevice));
 
   return (
@@ -165,12 +171,20 @@ export function PrepareDriveWizard({ initialDisk, close }: { initialDisk?: strin
             )}
 
             {goal === 'mount-existing' && selectedDrive && (
-              <Select label="Device or partition to mount" data={mountCandidates} value={activeMountDevice} onChange={setMountDevice} />
+              <>
+                <QueryState pending={mounts.isFetching} error={mounts.error} retry={() => void mounts.refetch()} />
+                <Select label="Device or partition to mount" data={mountCandidates} value={activeMountDevice}
+                  disabled={!mountsReady} onChange={setMountDevice} placeholder="Select an unmounted device"
+                  error={mountsReady && !mountCandidates.length ? 'This drive has no unmounted devices or partitions.' : undefined} />
+              </>
             )}
 
             <Group justify="flex-end">
               <Button variant="default" onClick={close}>Cancel</Button>
-              <Button disabled={!canStep0Next} onClick={() => setStep(1)}>Continue</Button>
+              <Button disabled={!canStep0Next} onClick={() => {
+                if (goal === 'mount-existing') setMountDevice(activeMountDevice);
+                setStep(1);
+              }}>Continue</Button>
             </Group>
           </Stack>
         )}
@@ -266,6 +280,12 @@ export function PrepareDriveWizard({ initialDisk, close }: { initialDisk?: strin
                 )}
 
                 <ErrorNotice error={submitFormat.error ?? formatJob.error ?? mountMutation.error} />
+                {goal === 'mount-existing' && !mountMutation.isPending && !mountMutation.isError && (
+                  <>
+                    <QueryState pending={mounts.isFetching} error={mounts.error} retry={() => void mounts.refetch()} />
+                    {mountsReady && !activeMountDevice && <Alert color="yellow">This device is no longer available to mount. Go back to select another device.</Alert>}
+                  </>
+                )}
 
                 <Group justify="flex-end">
                   <Button variant="default" disabled={busy} onClick={() => setStep(1)}>Back</Button>

@@ -44,9 +44,10 @@ trap cleanup EXIT
 start() {
     local enabled=$1 ids=$2
     jq -n --arg token "$work/token" --arg mount "$work/mounts" --arg state "$work/state" \
-        --argjson port "$port" --argjson enabled "$enabled" --argjson ids "$ids" \
+        --arg docker_dir "$work" --argjson port "$port" --argjson enabled "$enabled" --argjson ids "$ids" \
         '{port:$port,token_file:$token,mount_root:$mount,state_root:$state,
-          enable_ext4_format:$enabled,format_disk_ids:$ids,
+          loop_image_root:null,enable_ext4_format:$enabled,enable_loop_format:false,format_disk_ids:$ids,
+          docker:{socket_path:($docker_dir+"/docker.sock"),compose_root:($docker_dir+"/compose")},
           allowed_filesystems:["ext4","xfs"]}' >"$work/config.json"
     "$bin" serve "$work/config.json" >"$work/server.log" 2>&1 &
     pid=$!

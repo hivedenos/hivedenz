@@ -102,11 +102,12 @@ json() {
 start() {
     jq -n --arg token "$work/token" --arg mount "$work/mounts" --arg images "$work/images" \
         --arg state "$work/state" --argjson port "$port" --argjson allow "$1" \
-        --argjson disk_ids "${2:-[]}" \
+        --arg docker_dir "$work" --argjson disk_ids "${2:-[]}" \
         '{port:$port,token_file:$token,mount_root:$mount,loop_image_root:$images,
           state_root:$state,allowed_filesystems:$allow,enable_ext4_format:($disk_ids|length>0),
-          format_disk_ids:$disk_ids,enable_partition_edits:($disk_ids|length>0),
-          partition_disk_ids:$disk_ids}' \
+          enable_loop_format:false,format_disk_ids:$disk_ids,enable_partition_edits:($disk_ids|length>0),
+          partition_disk_ids:$disk_ids,
+          docker:{socket_path:($docker_dir+"/docker.sock"),compose_root:($docker_dir+"/compose")}}' \
         >"$work/config.json"
     "$bin" serve "$work/config.json" >"$work/server.log" 2>&1 &
     pid=$!
@@ -114,8 +115,7 @@ start() {
 }
 
 start '["ext4","xfs"]'
-jq -e 'all(.items[]; (keys | sort) == ["capacity","capacity_errno","capacity_error","device","fs_type","mount_path"])' \
-    "$body" >/dev/null
+jq -e 'all(.items[]; (has("btrfs_info") or has("btrfs_info_error")) | not)' "$body" >/dev/null
 jq -c '.items[] | select(.mount_path == "/") | {device,mount_path,fs_type}' "$body" >"$work/root"
 request 401 "$base/mounts?include_btrfs_info=true"
 for invalid in 1 True bogus '' '%GG'; do

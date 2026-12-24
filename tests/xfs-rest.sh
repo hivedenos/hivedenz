@@ -100,8 +100,7 @@ start() {
 }
 
 start '["ext4"]'
-jq -e 'all(.items[]; (keys | sort) == ["capacity","capacity_errno","capacity_error","device","fs_type","mount_path"])' \
-    "$body" >/dev/null
+jq -e 'all(.items[]; (has("xfs_geometry") or has("xfs_geometry_error")) | not)' "$body" >/dev/null
 jq -c '.items[] | select(.mount_path == "/") | {device,mount_path,fs_type}' "$body" >"$work/root"
 request 401 "$base/mounts?include_xfs_geometry=true"
 for invalid in 1 True bogus '' '%GG'; do

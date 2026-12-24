@@ -103,6 +103,9 @@ api 200 "$base/loops"
 jq -e '.items == []' "$body" >/dev/null
 
 if [[ $mode == api ]]; then
+    api 200 "$base/mounts"
+    jq -e 'all(.items[]; has("block_device_path") and
+        (.block_device_path | . == null or startswith("/dev/")))' "$body" >/dev/null
     echo "Loop REST authorization, validation and empty inventory passed."
     exit
 fi
@@ -130,21 +133,35 @@ backing=$(losetup --noheadings --raw --output BACK-FILE -- "$device")
 mkfs.ext4 -q "/proc/$$/fd/$held"
 [[ $(blkid -p -s TYPE -o value "/proc/$$/fd/$held") == ext4 ]]
 
-mount_payload=$(jq -nc --arg device "$name" \
-    '{name:"fixture",device_name:$device,fs_type:"ext4",read_only:false}')
-mount_cleanup=fixture
+mount_payload=$(jq -nc --arg name "$name" \
+    '{name:$name,device_name:$name,fs_type:"ext4",read_only:false}')
+point="$work/mounts/$name"
+mkdir "$point"
+printf 'keep\n' >"$point/.keep"
+json 409 "$mount_payload" "$base/mounts"
+jq -e '.error.code == "mount_conflict" and (.error.message | contains("not empty"))' "$body" >/dev/null
+[[ $(<"$point/.keep") == keep ]]
+rm -- "$point/.keep"
+mount_cleanup=$name
 json 201 "$mount_payload" "$base/mounts"
-printf 'hivedenz-loop\n' >"$work/mounts/fixture/sentinel"
+api 200 "$base/mounts"
+jq -e --arg point "$point" --arg device "$device" \
+    'any(.items[]; .mount_path == $point and .block_device_path == $device)' "$body" >/dev/null
+json 409 "$mount_payload" "$base/mounts"
+jq -e '.error.code == "mount_conflict" and (.error.message | contains("mount name is already in use"))' "$body" >/dev/null
+json 409 "$(jq -c '.name = "duplicate"' <<<"$mount_payload")" "$base/mounts"
+jq -e '.error.code == "mount_conflict" and (.error.message | contains("device is already mounted"))' "$body" >/dev/null
+printf 'hivedenz-loop\n' >"$point/sentinel"
 api 409 -X DELETE "$base/loops/$id"
 jq -e '.error.code == "loop_mounted"' "$body" >/dev/null
-api 204 -X DELETE "$base/mounts/fixture"
+api 204 -X DELETE "$base/mounts/$name"
 json 201 "$(jq -c '.read_only = true' <<<"$mount_payload")" "$base/mounts"
-[[ $(<"$work/mounts/fixture/sentinel") == hivedenz-loop ]]
-if (printf 'unexpected write\n' >"$work/mounts/fixture/readonly") 2>/dev/null; then
+[[ $(<"$point/sentinel") == hivedenz-loop ]]
+if (printf 'unexpected write\n' >"$point/readonly") 2>/dev/null; then
     echo 'Read-only mount accepted a write.' >&2
     exit 1
 fi
-api 204 -X DELETE "$base/mounts/fixture"
+api 204 -X DELETE "$base/mounts/$name"
 mount_cleanup=
 
 api 202 -X DELETE "$base/loops/$id"

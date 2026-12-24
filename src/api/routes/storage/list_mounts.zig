@@ -3,7 +3,31 @@ const httpz = @import("httpz");
 const App = @import("../../../app.zig").App;
 const mounts = @import("../../../platform/linux/storage/mounts.zig");
 const filesystems = @import("../../../platform/linux/storage/filesystem.zig");
+const block = @import("../../../platform/linux/storage/block_targets.zig");
+const mount_sys = @import("../../../platform/linux/mounts.zig");
 const snapraid = @import("snapraid_info.zig");
+const linux = std.os.linux;
+const DevicePathBuffer = ["/dev/".len + @typeInfo(block.KernelName).array.len]u8;
+
+fn blockDevicePath(io: std.Io, item: mounts.Mount, buffer: *DevicePathBuffer) ?[]const u8 {
+    if (!std.mem.startsWith(u8, item.device, "/")) return null;
+    const target = mount_sys.inspect(item.mount_point) catch return null;
+    if (item.mount_id != target.mnt_id) return null;
+    const major, const minor = if (std.mem.eql(u8, item.fs_type, "btrfs")) btrfs: {
+        // Btrfs uses an anonymous superblock dev_t; resolve its reported source instead.
+        var source_path: [linux.PATH_MAX]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&source_path, "{s}", .{item.device}, 0) catch
+            return null;
+        var source: linux.Statx = undefined;
+        if (linux.errno(linux.statx(linux.AT.FDCWD, path, 0, .{ .TYPE = true }, &source)) !=
+            .SUCCESS or !source.mask.TYPE or source.mode & linux.S.IFMT != linux.S.IFBLK)
+            return null;
+        break :btrfs .{ source.rdev_major, source.rdev_minor };
+    } else .{ target.dev_major, target.dev_minor };
+    if (major == 0) return null;
+    const name = block.deviceName(io, major, minor, false) catch return null;
+    return std.fmt.bufPrint(buffer, "/dev/{s}", .{std.mem.sliceTo(&name, 0)}) catch unreachable;
+}
 
 pub fn handle(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const query = req.query() catch |err| switch (err) {
@@ -49,6 +73,9 @@ pub fn handle(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         try json.beginObject();
         try json.objectField("device");
         try json.write(item.device);
+        try json.objectField("block_device_path");
+        var device_path: DevicePathBuffer = undefined;
+        try json.write(blockDevicePath(app.io, item, &device_path));
         try json.objectField("mount_path");
         try json.write(item.mount_point);
         try json.objectField("mount_id");

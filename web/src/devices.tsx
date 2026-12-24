@@ -3,14 +3,14 @@ import {
   ScrollArea, SegmentedControl, Select, SimpleGrid, Stack, Table, Text, TextInput, ThemeIcon, Title,
 } from '@mantine/core';
 import { useMutation, useQuery } from '@tanstack/react-query';
-import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { CheckCircle2, Eye, FolderOpen, HardDrive, Plug, Search, ShieldCheck, Unplug } from 'lucide-react';
 import { pseudoFilesystems } from './alerts';
 import { ApiError, useStorage } from './api';
 import type { components, operations } from './schema';
 import {
-  useDrives, useFilesystemTypes, useMounted, usePartitions, useStorageWrite,
+  mountedDevicePaths, useDrives, useFilesystemTypes, useMounted, usePartitions, useStorageWrite,
   type MountQuery, type ObservedMount,
 } from './storage-queries';
 import { bytes, ErrorNotice, namePattern, QueryState } from './ui';
@@ -816,6 +816,7 @@ function MountDialog({ initialDevice, close }: { initialDevice: string | null; c
   const { client, request } = useStorage();
   const drives = useDrives();
   const partitions = usePartitions();
+  const mounts = useMounted({ include_external_mounts: true });
   const types = useFilesystemTypes();
   const [device, setDevice] = useState(initialDevice);
   const [fs, setFs] = useState<string | null>(null);
@@ -826,6 +827,23 @@ function MountDialog({ initialDevice, close }: { initialDevice: string | null; c
   const [review, setReview] = useState<{ body: MountRequest; path: string; image?: string }>();
   const partition = partitions.data?.items.find((item) => item.name === device);
   const source = partition ?? drives.data?.items.find((item) => item.name === device);
+  const mountedPaths = useMemo(() => mountedDevicePaths(mounts.data?.items), [mounts.data?.items]);
+  const mountsReady = mounts.isSuccess && !mounts.isFetching;
+  const sourceMounted = !!source && mountedPaths.has(source.device_path);
+  const canMount = mountsReady && !sourceMounted;
+  const deviceOptions = [
+    { group: 'Whole devices', items: [] as { value: string; label: string }[] },
+    { group: 'Partitions', items: [] as { value: string; label: string }[] },
+  ];
+  if (mountsReady) {
+    for (const [index, inventory] of [drives.data, partitions.data].entries()) {
+      for (const item of inventory?.items ?? []) {
+        if (namePattern.test(item.name) && !mountedPaths.has(item.device_path)) {
+          deviceOptions[index].items.push({ value: item.name, label: item.device_path });
+        }
+      }
+    }
+  }
   const loopName = source ? partition?.parent_name ?? source.name : '';
   const isLoop = /^loop\d+$/.test(loopName);
   const loops = useQuery({
@@ -838,7 +856,7 @@ function MountDialog({ initialDevice, close }: { initialDevice: string | null; c
   const mustReadOnly = Boolean(source?.read_only || loop?.read_only);
   const allowlist = types.data?.mount_allowlist.filter((type) => type !== 'mergerfs');
   const subvolumeId = fs === 'btrfs' && subvolume ? positiveInteger(subvolume) : undefined;
-  const body: MountRequest | null = source && namePattern.test(source.name) && fs && allowlist?.includes(fs) && namePattern.test(name) && subvolumeId !== null
+  const body: MountRequest | null = canMount && source && namePattern.test(source.name) && fs && allowlist?.includes(fs) && namePattern.test(name) && subvolumeId !== null
     ? { device_name: source.name, name, fs_type: fs, read_only: readOnly || mustReadOnly,
       persistent: persistent && canPersist, ...(subvolumeId !== undefined && { subvolume_id: subvolumeId }) } : null;
   const mutation = useStorageWrite((payload: MountRequest) => request(client.POST('/storage/mounts', { body: payload })));
@@ -846,7 +864,14 @@ function MountDialog({ initialDevice, close }: { initialDevice: string | null; c
   return (
     <Dialog title="Mount a filesystem" busy={mutation.isPending} close={close}>
       {mutation.data ? <MountSuccess data={mutation.data} />
-        : mutation.isError ? <ChangeError error={mutation.error} inspect="Inspect the mount inventory and any saved startup entry" />
+        : mutation.isError ? (
+            <>
+              <ChangeError error={mutation.error} inspect="Inspect the mount inventory and any saved startup entry" />
+              <Group justify="flex-end">
+                <Button variant="default" onClick={() => { mutation.reset(); setReview(undefined); }}>Back to mount options</Button>
+              </Group>
+            </>
+          )
           : review ? (
             <>
               <Title order={3} size="h4">Check the mount request</Title>
@@ -862,18 +887,23 @@ function MountDialog({ initialDevice, close }: { initialDevice: string | null; c
               {review.body.read_only && review.body.fs_type === 'xfs' && <Alert color="yellow">Read-only XFS can still replay its journal.</Alert>}
               {review.body.read_only && review.body.fs_type === 'btrfs' && <Text size="sm" c="dimmed">Read-only Btrfs skips log replay. Pending changes may not be visible.</Text>}
               <Alert color="yellow">Mounting and saving the startup entry are separate operations. Existing matching entries may be retained. Inspect runtime and fstab state before retrying any failure.</Alert>
-              <ReviewActions back={() => setReview(undefined)} confirm={() => mutation.mutate(review.body)} label="Mount filesystem" busy={mutation.isPending} />
+              <QueryState pending={mounts.isFetching && !mutation.isPending} error={mounts.error} retry={() => void mounts.refetch()} />
+              {sourceMounted && <Alert color="yellow">This device is now mounted. Go back to select another device.</Alert>}
+              <ReviewActions back={() => setReview(undefined)} confirm={() => mutation.mutate(review.body)}
+                label="Mount filesystem" busy={mutation.isPending} disabled={!canMount || !source} />
             </>
           ) : (
             <>
               <QueryState pending={drives.isPending} error={drives.error} retry={() => void drives.refetch()} />
               <QueryState pending={partitions.isPending} error={partitions.error} retry={() => void partitions.refetch()} />
+              <QueryState pending={mounts.isFetching} error={mounts.error} retry={() => void mounts.refetch()} />
               <QueryState pending={types.isPending} error={types.error} retry={() => void types.refetch()} />
-              <Select label="Device or partition" placeholder="Select from the inventory" searchable value={device}
-                onChange={(value) => { setDevice(value); setPersistent(false); }} data={[
-                  { group: 'Whole devices', items: drives.data?.items.filter((item) => namePattern.test(item.name)).map((item) => ({ value: item.name, label: item.device_path })) ?? [] },
-                  { group: 'Partitions', items: partitions.data?.items.filter((item) => namePattern.test(item.name)).map((item) => ({ value: item.name, label: item.device_path })) ?? [] },
-                ]} error={device && drives.isSuccess && partitions.isSuccess && !source ? 'This device is no longer listed.' : undefined} />
+              <Select label="Device or partition" placeholder="Select an unmounted device" searchable
+                value={mountsReady && !sourceMounted ? device : null} disabled={!mountsReady}
+                nothingFoundMessage="No matching unmounted devices"
+                onChange={(value) => { setDevice(value); setPersistent(false); }} data={deviceOptions}
+                error={sourceMounted ? 'This device is already mounted.'
+                  : device && drives.isSuccess && partitions.isSuccess && !source ? 'This device is no longer listed.' : undefined} />
               <TextInput label="Mount name" description={`A folder under the configured mount root. ${nameHint}`} value={name} maxLength={64}
                 error={name && !namePattern.test(name) ? nameHint : undefined} onChange={(event) => setName(event.currentTarget.value)} />
               <Select label="Filesystem type" description="Only types allowed by the server are listed. The device must already have this filesystem."

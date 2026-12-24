@@ -863,7 +863,7 @@ pub const Service = struct {
         }
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.owned.contains(options.name)) return error.Conflict;
+        if (self.owned.contains(options.name)) return error.MountTargetInUse;
         var parent_buffer: [linux.PATH_MAX]u8 = undefined;
         const selected = try self.validateDevice(options, source, &parent_buffer);
         if (self.formatter) |formatter| {
@@ -878,7 +878,7 @@ pub const Service = struct {
             .parent = selected.parent,
             .children_of = if (selected.parent == null) options.device_name else null,
         };
-        if (try btrfs_use.contains()) return error.Conflict;
+        if (try btrfs_use.contains()) return error.MountDeviceInUse;
         const mount_source = if (is_btrfs or pinned_source != null) src: {
             const fd = pinned_source orelse try block.openMember(
                 source["/dev/".len..],
@@ -886,11 +886,11 @@ pub const Service = struct {
                 selected.device.minor,
             );
             pinned_source = fd;
-            if (!std.meta.eql(selected.device, try blockIdentity(fd))) return error.Conflict;
+            if (!std.meta.eql(selected.device, try blockIdentity(fd))) return error.MountDeviceChanged;
             if (is_btrfs) {
                 uuid = try btrfs.standaloneUuid(fd);
                 btrfs_use.uuid = &uuid;
-                if (try btrfs_use.contains()) return error.Conflict;
+                if (try btrfs_use.contains()) return error.MountDeviceInUse;
             }
             // Keep the source name resolvable for the lifetime of this owned mount.
             break :src try std.fmt.bufPrintSentinel(
@@ -900,7 +900,10 @@ pub const Service = struct {
                 0,
             );
         } else source;
-        const existing = try fstab.system.find(options.name, target);
+        const existing = fstab.system.find(options.name, target) catch |err| switch (err) {
+            error.Conflict => return error.MountFstabConflict,
+            else => return err,
+        };
         const already_persistent = existing != null;
         const is_persistent = already_persistent or options.persistent;
         if (loop_id != null and is_persistent) return error.PersistentLoopMount;
@@ -917,7 +920,7 @@ pub const Service = struct {
             if (entry.read_only != desired.read_only or entry.subvolume_id != desired.subvolume_id or
                 !std.mem.eql(u8, fstab.text(&entry.source), fstab.text(&desired.source)) or
                 !std.mem.eql(u8, fstab.text(&entry.fs_type), fstab.text(&desired.fs_type)))
-                return error.Conflict;
+                return error.MountFstabConflict;
         }
         // Reserve ownership storage before changing host state.
         const key = try self.allocator.dupe(u8, options.name);
@@ -925,7 +928,7 @@ pub const Service = struct {
         errdefer if (!registered) self.allocator.free(key);
 
         try self.owned.ensureUnusedCapacity(self.allocator, 1);
-        const created_directory = try self.prepareMountTarget(target, already_persistent or expected != null);
+        const created_directory = try self.prepareMountTarget(target, true);
 
         mounts.mount(
             mount_source,
@@ -940,7 +943,10 @@ pub const Service = struct {
                 };
             }
 
-            return err;
+            return switch (err) {
+                error.Busy => error.MountDeviceBusy,
+                else => err,
+            };
         };
         self.owned.putAssumeCapacity(key, .{ .loop_id = loop_id, .pinned_source = pinned_source });
         pinned_source = null;
@@ -950,7 +956,7 @@ pub const Service = struct {
         if ((stat.mode & linux.S.IFMT) != linux.S.IFDIR or
             stat.mnt_id == (try mounts.inspect(self.root)).mnt_id)
         {
-            return error.Conflict;
+            return error.MountResultChanged;
         }
 
         self.owned.getPtr(key).?.mount_id = stat.mnt_id;
@@ -991,17 +997,23 @@ pub const Service = struct {
         };
     }
 
-    fn prepareMountTarget(self: *Service, target: [:0]const u8, retained: bool) !bool {
+    fn prepareMountTarget(self: *Service, target: [:0]const u8, allow_existing: bool) !bool {
         std.Io.Dir.createDirAbsolute(self.io, target, .default_dir) catch |err| switch (err) {
             error.PathAlreadyExists => {
-                if (!retained) return error.Conflict;
+                if (!allow_existing) return error.Conflict;
                 const stat = try mounts.inspect(target);
-                if (stat.mode & linux.S.IFMT != linux.S.IFDIR or
-                    stat.mnt_id != (try mounts.inspect(self.root)).mnt_id) return error.Conflict;
-                const dir = try std.Io.Dir.openDirAbsolute(self.io, target, .{ .iterate = true });
+                if (stat.mnt_id != (try mounts.inspect(self.root)).mnt_id)
+                    return error.MountTargetInUse;
+                if (stat.mode & linux.S.IFMT != linux.S.IFDIR)
+                    return error.MountTargetNotDirectory;
+
+                const dir = try std.Io.Dir.openDirAbsolute(self.io, target, .{
+                    .iterate = true,
+                    .follow_symlinks = false,
+                });
                 defer dir.close(self.io);
                 var iterator = dir.iterate();
-                if (try iterator.next(self.io) != null) return error.Conflict;
+                if (try iterator.next(self.io) != null) return error.MountTargetNotEmpty;
                 return false;
             },
             else => return err,
@@ -1904,7 +1916,7 @@ pub const Service = struct {
         }
 
         if (try self.deviceMounted(device.major, device.minor)) {
-            return error.Conflict;
+            return error.MountDeviceInUse;
         }
 
         const partition = try drives.partitionLink(self.io, dir, parent_buffer) orelse
@@ -1978,6 +1990,48 @@ fn partitionError(err: anyerror) anyerror {
         error.Busy => error.PartitionEditBusy,
         else => err,
     };
+}
+
+test "block mount target reuses an empty directory left by a previous boot" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    var service: Service = .{
+        .allocator = allocator,
+        .io = io,
+        .root = root,
+        .loop_root = null,
+        .allowed_filesystems = &.{"ext4"},
+        .mergerfs_executable = null,
+        .mergerfs_branches = &.{},
+        .snapraid_slots = &.{},
+        .snapraid_targets = &.{},
+        .snapraid_root = "/var/lib/hivedenz/snapraid",
+    };
+    const target = try allocator.printSentinel("{s}/loop0", .{root}, 0);
+    defer allocator.free(target);
+
+    try tmp.dir.createDir(io, "loop0", .default_dir);
+    try std.testing.expect(!try service.prepareMountTarget(target, true));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop0/.keep", .data = "keep" });
+    try std.testing.expectError(error.MountTargetNotEmpty, service.prepareMountTarget(target, true));
+    var contents: [4]u8 = undefined;
+    try std.testing.expectEqualStrings("keep", try tmp.dir.readFile(io, "loop0/.keep", &contents));
+
+    try tmp.dir.createDir(io, "empty", .default_dir);
+    try tmp.dir.symLink(io, "empty", "alias", .{});
+    const alias = try allocator.printSentinel("{s}/alias", .{root}, 0);
+    defer allocator.free(alias);
+    try std.testing.expectError(error.MountTargetNotDirectory, service.prepareMountTarget(alias, true));
+
+    // The existing procfs mount is on a different mount ID than its parent.
+    var system_root: [1:0]u8 = "/".*;
+    service.root = &system_root;
+    try std.testing.expectError(error.MountTargetInUse, service.prepareMountTarget("/proc", true));
 }
 
 test "external mounts refuse protected paths and unapproved fstab targets" {

@@ -117,16 +117,17 @@ error_code() {
 }
 
 start() {
-    local executable=${2:-} branches=${3:-[]} disk_ids=${4:-[]}
+    local executable=${2:-"$work/no-such-helper"} branches=${3:-[]} disk_ids=${4:-[]}
     jq -n --arg token "$work/token" --arg mount "$work/mounts" \
-        --arg images "$work/images" --arg state "$work/state" \
+        --arg images "$work/images" --arg state "$work/state" --arg docker_dir "$work" \
         --argjson port "$port" --argjson allow "$1" \
         --arg executable "$executable" --argjson branches "$branches" --argjson disk_ids "$disk_ids" \
         '{port:$port,token_file:$token,mount_root:$mount,allowed_filesystems:$allow,
           loop_image_root:$images,state_root:$state,mergerfs_branches:$branches,
-          enable_ext4_format:($disk_ids|length>0),format_disk_ids:$disk_ids,
-          enable_partition_edits:($disk_ids|length>0),partition_disk_ids:$disk_ids} +
-          if $executable == "" then {} else {mergerfs_executable:$executable} end' \
+          mergerfs_executable:$executable,
+          enable_ext4_format:($disk_ids|length>0),enable_loop_format:false,format_disk_ids:$disk_ids,
+          enable_partition_edits:($disk_ids|length>0),partition_disk_ids:$disk_ids,
+          docker:{socket_path:($docker_dir+"/docker.sock"),compose_root:($docker_dir+"/compose")}}' \
         >"$work/config.json"
     "$bin" serve "$work/config.json" >"$work/server.log" 2>&1 &
     pid=$!
@@ -151,8 +152,7 @@ for invalid in 1 True bogus '' '%GG'; do
     error_code invalid_request
 done
 api 200 "$base/mounts"
-jq -e 'all(.items[]; (keys | sort) == ["capacity","capacity_errno","capacity_error",
-    "device","fs_type","mount_path"])' "$body" >/dev/null
+jq -e 'all(.items[]; (has("mergerfs_info") or has("mergerfs_info_error")) | not)' "$body" >/dev/null
 api 200 "$base/mounts?include_mergerfs_info=false&include_btrfs_info=true&include_xfs_geometry=true"
 jq -e 'all(.items[]; (has("mergerfs_info") or has("mergerfs_info_error")) | not)' "$body" >/dev/null
 api 200 "$base/mounts?include_mergerfs_info=true&include_btrfs_info=true&include_xfs_geometry=true"

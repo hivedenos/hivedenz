@@ -1772,6 +1772,9 @@ paths:
                       properties:
                         device:
                           type: string
+                        block_device_path:
+                          type: [string, "null"]
+                          description: Canonical /dev path of the observed block source, if identifiable.
                         mount_path:
                           type: string
                         mount_id:
@@ -1866,7 +1869,9 @@ paths:
         not multi-device, degraded, or active Btrfs sources.
         Device names can change across boots; UUID discovery and automatic
         migration of existing entries are not performed.
-        A retained, matching persistent mount directory can be reused if empty.
+        An existing block mount directory can be reused if it is empty, is not
+        a symlink, and has no filesystem mounted there. Existing fstab entries
+        must still match. Mergerfs only reuses directories for matching saved entries.
         Hivedenz-managed loop devices and their partitions cannot be persisted.
         Runtime mounting and fstab updates are not atomic; partial failures
         return explicit errors. Retrying an accepted request can return 409.
@@ -1902,7 +1907,7 @@ paths:
                   - $ref: "#/components/schemas/BlockMountResult"
                   - $ref: "#/components/schemas/MergerfsMountResult"
         "409":
-          description: The target is busy, occupied or not owned by this daemon (mount_conflict).
+          description: A device is already in use, the mount path is occupied, the saved fstab entry conflicts, or the mount could not be verified (mount_conflict).
           $ref: "#/components/responses/Error"
         "422":
           description: The filesystem or options are unsupported (invalid_mount), or a branch cannot be persisted (mergerfs_persistence_unsupported).

@@ -104,6 +104,55 @@ pub fn from(res: *httpz.Response, err: anyerror) void {
             "Use the managed mount endpoint for owned mounts. External operations cannot change protected storage, and mounting requires an approved fstab target.",
         ),
 
+        error.MountTargetInUse => send(
+            res,
+            409,
+            "mount_conflict",
+            "The mount name is already in use. Choose another name or unmount the existing filesystem first.",
+        ),
+        error.MountTargetNotDirectory => send(
+            res,
+            409,
+            "mount_conflict",
+            "The mount path exists but is not a directory. Choose another mount name.",
+        ),
+        error.MountTargetNotEmpty => send(
+            res,
+            409,
+            "mount_conflict",
+            "The mount folder is not empty. Choose another mount name or move its contents before retrying.",
+        ),
+        error.MountDeviceInUse => send(
+            res,
+            409,
+            "mount_conflict",
+            "The device is already mounted or belongs to a mounted Btrfs filesystem. Check the Mounts list.",
+        ),
+        error.MountDeviceBusy => send(
+            res,
+            409,
+            "mount_conflict",
+            "Linux reported the device or mount folder is busy. Check existing mounts and other uses of the device.",
+        ),
+        error.MountDeviceChanged => send(
+            res,
+            409,
+            "mount_conflict",
+            "The device changed while preparing the mount. Refresh the device inventory before retrying.",
+        ),
+        error.MountResultChanged => send(
+            res,
+            409,
+            "mount_conflict",
+            "The mount could not be verified after Linux accepted it. Check the Mounts list before retrying.",
+        ),
+        error.MountFstabConflict => send(
+            res,
+            409,
+            "mount_conflict",
+            "An fstab entry conflicts with this mount request. Check the saved source and options or choose another name.",
+        ),
+
         error.Busy, error.Conflict, error.PathAlreadyExists => send(
             res,
             409,
