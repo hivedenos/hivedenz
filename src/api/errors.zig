@@ -85,6 +85,25 @@ pub fn from(res: *httpz.Response, err: anyerror) void {
             "Resource not found.",
         ),
 
+        error.ExternalFstabChanged => send(
+            res,
+            409,
+            "external_fstab_changed",
+            "The fstab entry changed. Refresh the mount list and review the current source and options.",
+        ),
+        error.ExternalMountPermissionDenied => send(
+            res,
+            403,
+            "external_mount_permission_denied",
+            "The daemon does not have permission to change this mount.",
+        ),
+        error.ExternalMountProtected => send(
+            res,
+            403,
+            "external_mount_protected",
+            "Use the managed mount endpoint for owned mounts. External operations cannot change protected storage, and mounting requires an approved fstab target.",
+        ),
+
         error.Busy, error.Conflict, error.PathAlreadyExists => send(
             res,
             409,

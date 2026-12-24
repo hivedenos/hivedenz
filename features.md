@@ -149,6 +149,14 @@ by the Dockerz release.
 - Unmounting retains persistent configuration and its mount directory by default. `DELETE /api/v1/storage/mounts/:name?remove_persistent=true` also removes the owned fstab entry after a successful unmount; it can remove configuration for an already unmounted target. Busy mounts retain their entries.
 - Fstab updates preserve unrelated lines, ownership, permissions and extended attributes, and use an adjacent advisory lock and atomic replacement. Non-cooperating administrator edits cannot be fully serialized. Runtime operations and configuration changes are not one transaction; explicit partial-failure errors require inspecting live state and fstab before retrying. On systemd hosts, run `systemctl daemon-reload` manually after changing persistent entries.
 
+## External data mounts
+
+The authenticated API can unmount block-backed data filesystems it did not create. Pass the exact `mount_path` and `mount_id` from `GET /api/v1/storage/mounts` to `POST /api/v1/storage/external-mounts/unmount`. Kernel virtual, network and FUSE filesystems, root and system paths, SnapRAID backing storage, and backing mounts of managed mergerfs pools are excluded. Busy mounts are left alone. Current Hivedenz-owned mounts still use the managed unmount endpoint.
+
+To mount an external filesystem, add its exact existing mount directory to `external_fstab_mounts` (for example, `["/srv/archive"]`), allow its filesystem type in `allowed_filesystems`, and send `{"mount_path":"/srv/archive"}` to `POST /api/v1/storage/external-mounts`. The daemon uses the existing unique `/etc/fstab` entry, including its kernel mount options, for a loaded block filesystem. `/dev` sources and `UUID`, `LABEL`, `PARTUUID`, and `PARTLABEL` sources are supported. Helpers, loop setup, bind, move, remount-in-place and automount entries are not supported. An external mount remains external after the operation.
+
+Neither operation edits `/etc/fstab` or removes mount directories. They run in the daemon's mount namespace with ordinary Linux mount propagation; concurrent privileged host changes are outside the daemon's coordination. In Storage Manager → Mounts, the mounted list offers **Unmount** on eligible external rows. **External mount points** shows approved fstab targets, their availability, and a **Mount** action for each available target.
+
 ## Managed mergerfs pools
 
 Install mergerfs and its FUSE prerequisites on the daemon host; the runtime

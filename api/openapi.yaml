@@ -1726,6 +1726,12 @@ paths:
           schema:
             type: boolean
             default: false
+        - name: include_external_mounts
+          in: query
+          description: Include external unmount eligibility and the state of approved fstab targets. Mutations recheck live state.
+          schema:
+            type: boolean
+            default: false
       responses:
         "200":
           description: Mounted filesystems and their observed capacity.
@@ -1735,6 +1741,23 @@ paths:
                 type: object
                 required: [items]
                 properties:
+                  external_targets:
+                    description: Present with include_external_mounts. Lists daemon-approved fstab targets, including unavailable and already mounted targets.
+                    type: array
+                    items:
+                      type: object
+                      required: [mount_path, status, source, fs_type, read_only, revision]
+                      properties:
+                        mount_path: {type: string}
+                        status:
+                          type: string
+                          enum: [mounted, occupied, protected, missing_entry, missing_directory, source_unavailable, unsupported, unavailable, ready]
+                        source: {type: [string, "null"]}
+                        fs_type: {type: [string, "null"]}
+                        read_only: {type: [boolean, "null"]}
+                        revision:
+                          type: [string, "null"]
+                          description: Opaque fstab revision for ready targets. Send it when mounting a reviewed target.
                   items:
                     type: array
                     items:
@@ -1751,6 +1774,13 @@ paths:
                           type: string
                         mount_path:
                           type: string
+                        mount_id:
+                          type: [integer, "null"]
+                          minimum: 1
+                          description: Observed Linux mount ID, used with mount_path for external unmounts. Null when mount IDs are unavailable.
+                        external_unmount:
+                          type: boolean
+                          description: Present with include_external_mounts. True if the external mount passes current policy checks. A busy mount can still refuse to unmount.
                         fs_type:
                           type: string
                         capacity:
@@ -1976,6 +2006,79 @@ paths:
           $ref: "#/components/responses/Error"
         "409":
           description: The target is busy or unowned (mount_conflict), or a pool depends on the branch (mergerfs_branch_in_use).
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /storage/external-mounts:
+    post:
+      operationId: mountExternalFilesystem
+      description: >
+        Mounts at an exact path in the daemon's external_fstab_mounts allowlist
+        using a unique, existing host fstab entry for a kernel block filesystem
+        also listed in allowed_filesystems. The directory must already exist and
+        cannot be a symlink, an active mount, or contain nested mounts. The daemon
+        uses the entry's block source, filesystem type, and kernel mount options
+        without running helpers, changing fstab, or claiming mount ownership.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [mount_path]
+              properties:
+                mount_path: {type: string, example: /srv/archive}
+                revision:
+                  type: string
+                  description: Optional revision from the mount list. If supplied, reject when the source or kernel options changed since review.
+      responses:
+        "204":
+          description: The filesystem was mounted.
+        "403":
+          description: Protected path, unapproved target, or insufficient privileges.
+          $ref: "#/components/responses/Error"
+        "404":
+          description: The fstab entry, source, or directory was not found.
+          $ref: "#/components/responses/Error"
+        "409":
+          description: The directory is occupied, the source is busy, or fstab entries conflict or changed since review.
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+
+  /storage/external-mounts/unmount:
+    post:
+      operationId: unmountExternalFilesystem
+      description: >
+        Normally unmounts the external block-backed data filesystem matching
+        the observed mount path and mount ID. Rejects system paths, owned mounts,
+        SnapRAID storage, and branches of managed mergerfs pools. Busy mounts
+        are never forced or lazily detached. Does not remove directories or
+        edit fstab. Use the managed unmount endpoint for an owned mount.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [mount_path, mount_id]
+              properties:
+                mount_path: {type: string, example: /srv/archive}
+                mount_id: {type: integer, minimum: 1, example: 47}
+      responses:
+        "204":
+          description: The filesystem was unmounted.
+        "403":
+          description: Protected path, owned mount, or insufficient privileges.
+          $ref: "#/components/responses/Error"
+        "404":
+          description: The mount directory was not found.
+          $ref: "#/components/responses/Error"
+        "409":
+          description: The path or mount ID changed, the mount is busy, or protected storage depends on it.
           $ref: "#/components/responses/Error"
         default:
           $ref: "#/components/responses/Error"

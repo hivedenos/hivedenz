@@ -2,6 +2,7 @@ const std = @import("std");
 const types = @import("features/storage/types.zig");
 const snapraid = @import("features/storage/snapraid/types.zig");
 const docker = @import("features/docker/types.zig");
+const external = @import("platform/linux/storage/external_mounts.zig");
 
 pub const MergerfsBranch = struct {
     id: []const u8,
@@ -20,6 +21,7 @@ pub const Config = struct {
     snapraid_root: [:0]const u8 = "/var/lib/hivedenz/snapraid",
     token_file: [:0]const u8 = "/etc/hivedenz/token",
     mount_root: [:0]const u8 = "/mnt/hivedenz",
+    external_fstab_mounts: []const [:0]const u8 = &.{},
     state_root: [:0]const u8 = "/run/hivedenz",
     loop_image_root: ?[:0]const u8 = "/var/lib/hivedenz/loops",
     enable_ext4_format: bool = true,
@@ -123,6 +125,15 @@ pub fn parseSlice(
     }
     try validateDiskIds(config.format_disk_ids);
     try validateDiskIds(config.partition_disk_ids);
+    if (config.external_fstab_mounts.len > 64) return error.InvalidConfiguration;
+    for (config.external_fstab_mounts, 0..) |target, index| {
+        external.validatePath(target) catch return error.InvalidConfiguration;
+        if (external.isSystemPath(target) or types.pathWithin(target, config.mount_root) or
+            types.pathWithin(config.mount_root, target)) return error.InvalidConfiguration;
+        for (config.external_fstab_mounts[0..index]) |previous| {
+            if (std.mem.eql(u8, target, previous)) return error.InvalidConfiguration;
+        }
+    }
     if (config.mergerfs_executable) |executable| try types.validateMergerfsPath(executable);
     if (config.mergerfs_branches.len > 64) return error.InvalidConfiguration;
     for (config.mergerfs_branches, 0..) |branch, index| {
@@ -159,11 +170,26 @@ fn validateDiskIds(ids: []const []const u8) !void {
     }
 }
 
+test "external mounts require distinct canonical fstab targets outside protected roots" {
+    const allocator = std.testing.allocator;
+    const path = "/etc/hivedenz/config.json";
+    const parsed = try parseSlice(allocator, "{\"external_fstab_mounts\":[\"/srv/Back Up\"]}", path);
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("/srv/Back Up", parsed.value.external_fstab_mounts[0]);
+    for ([_][]const u8{
+        "{\"external_fstab_mounts\":[\"/etc/data\"]}",
+        "{\"external_fstab_mounts\":[\"/mnt\"]}",
+        "{\"external_fstab_mounts\":[\"/mnt/hivedenz/archive\"]}",
+        "{\"external_fstab_mounts\":[\"/srv/a/../b\"]}",
+        "{\"external_fstab_mounts\":[\"/srv/a\",\"/srv/a\"]}",
+    }) |input| try std.testing.expectError(error.InvalidConfiguration, parseSlice(allocator, input, path));
+}
+
 test "parseSlice defaults ip to 127.0.0.1 and port to 5882" {
     const parsed = try parseSlice(
         std.testing.allocator,
         \\{"token_file":"/etc/hivedenz/token"}
-        ,
+    ,
         "/etc/hivedenz/config.json",
     );
     defer parsed.deinit();
@@ -176,7 +202,7 @@ test "parseSlice accepts custom IPv4 and IPv6 listen addresses" {
     const ipv4 = try parseSlice(
         std.testing.allocator,
         \\{"ip":"0.0.0.0","port":8080,"token_file":"/etc/hivedenz/token"}
-        ,
+    ,
         "/etc/hivedenz/config.json",
     );
     defer ipv4.deinit();
@@ -187,7 +213,7 @@ test "parseSlice accepts custom IPv4 and IPv6 listen addresses" {
     const ipv6 = try parseSlice(
         std.testing.allocator,
         \\{"ip":"::1","port":8443,"token_file":"/etc/hivedenz/token"}
-        ,
+    ,
         "/etc/hivedenz/config.json",
     );
     defer ipv6.deinit();
@@ -201,7 +227,7 @@ test "parseSlice rejects invalid ip or zero port" {
         parseSlice(
             std.testing.allocator,
             \\{"ip":"not-an-ip","port":5882,"token_file":"/etc/hivedenz/token"}
-            ,
+        ,
             "/etc/hivedenz/config.json",
         ),
     );
@@ -210,7 +236,7 @@ test "parseSlice rejects invalid ip or zero port" {
         parseSlice(
             std.testing.allocator,
             \\{"ip":"","port":5882,"token_file":"/etc/hivedenz/token"}
-            ,
+        ,
             "/etc/hivedenz/config.json",
         ),
     );
@@ -219,7 +245,7 @@ test "parseSlice rejects invalid ip or zero port" {
         parseSlice(
             std.testing.allocator,
             \\{"ip":"127.0.0.1","port":0,"token_file":"/etc/hivedenz/token"}
-            ,
+        ,
             "/etc/hivedenz/config.json",
         ),
     );
@@ -245,7 +271,7 @@ test "parseSlice validates enable_loop_format prerequisites" {
     const valid = try parseSlice(
         std.testing.allocator,
         \\{"token_file":"/etc/hivedenz/token","loop_image_root":"/var/lib/hivedenz/loops","enable_ext4_format":true,"enable_loop_format":true}
-        ,
+    ,
         "/etc/hivedenz/config.json",
     );
     defer valid.deinit();
@@ -256,7 +282,7 @@ test "parseSlice validates enable_loop_format prerequisites" {
         parseSlice(
             std.testing.allocator,
             \\{"token_file":"/etc/hivedenz/token","loop_image_root":null,"enable_ext4_format":true,"enable_loop_format":true}
-            ,
+        ,
             "/etc/hivedenz/config.json",
         ),
     );
@@ -265,7 +291,7 @@ test "parseSlice validates enable_loop_format prerequisites" {
         parseSlice(
             std.testing.allocator,
             \\{"token_file":"/etc/hivedenz/token","loop_image_root":"/var/lib/hivedenz/loops","enable_ext4_format":false,"enable_loop_format":true}
-            ,
+        ,
             "/etc/hivedenz/config.json",
         ),
     );

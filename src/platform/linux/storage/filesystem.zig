@@ -8,6 +8,13 @@ pub const FileSystem = struct {
 pub const Listing = struct {
     items: []FileSystem,
 
+    pub fn isBlockType(self: Listing, name: []const u8) bool {
+        for (self.items) |entry| {
+            if (std.mem.eql(u8, entry.name, name)) return entry.requires_device;
+        }
+        return false;
+    }
+
     pub fn deinit(self: *Listing, allocator: std.mem.Allocator) void {
         for (self.items) |item| {
             allocator.free(item.name);
@@ -69,6 +76,18 @@ pub fn list(allocator: std.mem.Allocator, io: std.Io) !Listing {
     return .{
         .items = try items.toOwnedSlice(allocator),
     };
+}
+
+pub fn requiresDevice(io: std.Io, name: []const u8) !bool {
+    const file = try std.Io.Dir.openFileAbsolute(io, "/proc/filesystems", .{});
+    defer file.close(io);
+    var buffer: [4096]u8 = undefined;
+    var reader = file.readerStreaming(io, &buffer);
+    while (try reader.interface.takeDelimiter('\n')) |line| {
+        const entry = try parseLine(line);
+        if (std.mem.eql(u8, entry.name, name)) return entry.requires_device;
+    }
+    return false;
 }
 
 test "parse device-backed and nodev entries" {

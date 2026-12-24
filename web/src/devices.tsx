@@ -1,11 +1,11 @@
 import {
   Alert, Badge, Button, Checkbox, Code, Divider, Group, Modal, NavLink, Paper, Radio,
-  ScrollArea, SegmentedControl, Select, SimpleGrid, Stack, Table, Text, TextInput, Title,
+  ScrollArea, SegmentedControl, Select, SimpleGrid, Stack, Table, Text, TextInput, ThemeIcon, Title,
 } from '@mantine/core';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { HardDrive, Search } from 'lucide-react';
+import { CheckCircle2, Eye, FolderOpen, HardDrive, Plug, Search, ShieldCheck, Unplug } from 'lucide-react';
 import { pseudoFilesystems } from './alerts';
 import { ApiError, useStorage } from './api';
 import type { components, operations } from './schema';
@@ -20,6 +20,10 @@ type Schemas = components['schemas'];
 type PartitionRequest = operations['previewPartitionEdit']['requestBody']['content']['application/json'];
 type PartitionPreview = operations['previewPartitionEdit']['responses'][200]['content']['application/json'];
 type MountRequest = Schemas['BlockMountRequest'];
+type ExternalTarget = NonNullable<operations['listMountedFilesystems']['responses'][200]['content']['application/json']['external_targets']>[number];
+type ExternalAction =
+  | { kind: 'mount'; target: ExternalTarget; revision: string }
+  | { kind: 'unmount'; mount: ObservedMount; id: number };
 type PoolRequest = Schemas['MergerfsMountRequest'];
 type PoolPatch = operations['updateMergerfsMount']['requestBody']['content']['application/json'];
 type Branches = Schemas['MergerfsBranchesInput'];
@@ -487,7 +491,19 @@ function keyForMount(mount: ObservedMount) {
   return JSON.stringify([mount.mount_path, mount.fs_type, mount.device]);
 }
 
-function MountTable({ items, pools, inspect, onUnmount }: { items: ObservedMount[]; pools?: boolean; inspect: (mount: ObservedMount) => void; onUnmount?: (name: string) => void }) {
+function externalUnmountId(mount: ObservedMount) {
+  const id = mount.mount_id;
+  return !mount.owned_name && mount.external_unmount && typeof id === 'number' && Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
+function MountTable({ items, pools, inspect, onUnmount, onExternalUnmount, externalDisabled }: {
+  items: ObservedMount[];
+  pools?: boolean;
+  inspect: (mount: ObservedMount) => void;
+  onUnmount?: (name: string) => void;
+  onExternalUnmount?: (action: Extract<ExternalAction, { kind: 'unmount' }>) => void;
+  externalDisabled?: boolean;
+}) {
   if (!items.length) return <Text c="dimmed" size="sm">{pools ? 'No mounted mergerfs pools were reported.' : 'No mounted filesystems were reported.'}</Text>;
   const occurrences = new Map<string, number>();
   return (
@@ -498,13 +514,18 @@ function MountTable({ items, pools, inspect, onUnmount }: { items: ObservedMount
           const key = keyForMount(mount);
           const occurrence = (occurrences.get(key) ?? 0) + 1;
           occurrences.set(key, occurrence);
+          const id = onExternalUnmount ? externalUnmountId(mount) : null;
+          const name = mount.owned_name;
           return (
             <Table.Tr key={`${key}:${occurrence}`}>
               <Table.Td>
                 <Code style={dataText}>{mount.mount_path}</Code>
-                {mount.owned_name
-                  ? <Text size="xs" c="dimmed">Owned: <Code>{mount.owned_name}</Code></Text>
-                  : <Text size="xs" c="dimmed">Not owned by this daemon</Text>}
+                <Group gap={5} mt={4}>
+                  {name ? <ShieldCheck size={13} aria-hidden /> : <HardDrive size={13} aria-hidden />}
+                  <Text size="xs" c="dimmed">
+                    {name ? <>Managed by Hivedenz: <Code>{name}</Code></> : id === null && onExternalUnmount ? 'External · Inspect only' : 'External'}
+                  </Text>
+                </Group>
               </Table.Td>
               <Table.Td>{mount.fs_type}<Text size="xs" c="dimmed" style={dataText}>{mount.device}</Text></Table.Td>
               <Table.Td ta="right">{mount.capacity ? bytes(mount.capacity.available_bytes) : 'Unavailable'}
@@ -512,9 +533,13 @@ function MountTable({ items, pools, inspect, onUnmount }: { items: ObservedMount
               </Table.Td>
               <Table.Td>
                 <Group gap="xs" wrap="nowrap">
-                  <Button variant="default" size="xs" onClick={() => inspect(mount)} aria-label={`Inspect ${mount.mount_path}`}>Inspect</Button>
-                  {mount.owned_name && onUnmount && (
-                    <Button variant="light" color="orange" size="xs" onClick={() => onUnmount(mount.owned_name!)} aria-label={`Unmount ${mount.owned_name}`}>Unmount</Button>
+                  <Button variant="default" size="xs" leftSection={<Eye size={14} aria-hidden />} onClick={() => inspect(mount)} aria-label={`Inspect ${mount.mount_path}`}>Inspect</Button>
+                  {name && onUnmount && (
+                    <Button variant="light" color="orange" size="xs" leftSection={<Unplug size={14} aria-hidden />} onClick={() => onUnmount(name)} aria-label={`Unmount ${name}`}>Unmount</Button>
+                  )}
+                  {id !== null && onExternalUnmount && (
+                    <Button variant="light" color="orange" size="xs" leftSection={<Unplug size={14} aria-hidden />} disabled={externalDisabled}
+                      onClick={() => onExternalUnmount({ kind: 'unmount', mount, id })} aria-label={`Unmount external filesystem at ${mount.mount_path}`}>Unmount</Button>
                   )}
                 </Group>
               </Table.Td>
@@ -554,7 +579,9 @@ function MountInspection({ mount, close }: { mount: ObservedMount; close: () => 
         ['Capacity', capacity
           ? `${bytes(capacity.available_bytes)} available / ${bytes(capacity.total_bytes)} total (${bytes(capacity.free_bytes)} free)`
           : capacityError === 'capacity_overflow' ? 'Unavailable: capacity exceeds the supported range' : 'Unavailable: capacity could not be read'],
-        ['Ownership', mount.owned_name ? <>Owned (<Code>{mount.owned_name}</Code>)</> : 'Not owned by this daemon session — unmount on host'],
+        ['Ownership', mount.owned_name ? <>Managed by Hivedenz (<Code>{mount.owned_name}</Code>)</> : 'External'],
+        ...(!mount.owned_name && mount.external_unmount != null
+          ? [['Unmount', externalUnmountId(mount) !== null ? 'Available from the mounted list' : 'Not available for this mount'] as const] : []),
       ]} />
       {probeKind && <Checkbox label={`Include ${probeKind[1]}`} checked={probe} onChange={(event) => setProbe(event.currentTarget.checked)} />}
       <Checkbox label="Include SnapRAID membership" checked={snapraid} onChange={(event) => setSnapraid(event.currentTarget.checked)} />
@@ -589,29 +616,195 @@ function FilesystemProbe({ mount }: { mount: ObservedMount }) {
   </Alert>;
 }
 
+const externalTargetStatus: Record<ExternalTarget['status'], string> = {
+  mounted: 'Already mounted',
+  occupied: 'Contains a mounted filesystem',
+  protected: 'Protected by the daemon',
+  missing_entry: 'No matching fstab entry',
+  missing_directory: 'Mount directory does not exist',
+  source_unavailable: 'Block device unavailable',
+  unsupported: 'fstab entry or filesystem not supported',
+  unavailable: 'Could not verify this target',
+  ready: 'Available to mount',
+};
+
+function ExternalMountTargets({ targets, disabled, review }: {
+  targets: ExternalTarget[];
+  disabled: boolean;
+  review: (action: Extract<ExternalAction, { kind: 'mount' }>) => void;
+}) {
+  const unmounted = targets.filter((target) => target.status !== 'mounted');
+  return (
+    <Paper withBorder p="md" radius="md" component="section" aria-labelledby="external-targets-title">
+      <Stack gap="sm">
+        <Group align="flex-start" gap="sm" wrap="nowrap">
+          <ThemeIcon size="lg" variant="light" radius="md"><FolderOpen size={19} aria-hidden /></ThemeIcon>
+          <div>
+            <Title id="external-targets-title" order={2} size="h5">External mount points</Title>
+            <Text size="sm" c="dimmed">Mount a device using its existing host fstab entry.</Text>
+          </div>
+        </Group>
+        {unmounted.length ? (
+          <Table.ScrollContainer minWidth={500}>
+            <Table aria-label="External mount points" verticalSpacing="xs">
+              <Table.Thead>
+                <Table.Tr><Table.Th>Mount path</Table.Th><Table.Th>Source</Table.Th><Table.Th>Action</Table.Th></Table.Tr>
+              </Table.Thead>
+              <Table.Tbody>{unmounted.map((target) => {
+                const revision = target.revision;
+                const available = target.status === 'ready' && !!revision;
+                return (
+                  <Table.Tr key={target.mount_path}>
+                    <Table.Td>
+                      <Code style={dataText}>{target.mount_path}</Code>
+                      {available ? <div><Badge size="xs" variant="light" color="teal" tt="none" mt={4}>Available to mount</Badge></div>
+                        : <Text size="xs" c="dimmed" mt={4}>{externalTargetStatus[target.status === 'ready' ? 'unavailable' : target.status]}</Text>}
+                    </Table.Td>
+                    <Table.Td>
+                      {target.source && <Code style={dataText}>{target.source}</Code>}
+                      {target.fs_type && <Text size="xs" c="dimmed" mt={4}>{target.fs_type}{target.read_only == null ? '' : target.read_only ? ' · Read-only' : ' · Read and write'}</Text>}
+                      {!target.source && !target.fs_type && <Text size="sm" c="dimmed">Unavailable</Text>}
+                    </Table.Td>
+                    <Table.Td>
+                      {available && (
+                        <Button variant="light" size="xs" leftSection={<Plug size={14} aria-hidden />} disabled={disabled}
+                          aria-label={`Mount external filesystem at ${target.mount_path}`}
+                          onClick={() => review({ kind: 'mount', target, revision })}>Mount</Button>
+                      )}
+                    </Table.Td>
+                  </Table.Tr>
+                );
+              })}</Table.Tbody>
+            </Table>
+          </Table.ScrollContainer>
+        ) : (
+          <Text size="sm" c="dimmed">{targets.length
+            ? 'All approved external targets are already mounted.'
+            : <>No external targets are configured. Add an existing fstab mount path to <Code>external_fstab_mounts</Code> on the daemon.</>}</Text>
+        )}
+      </Stack>
+    </Paper>
+  );
+}
+
+function externalPath(action: ExternalAction) {
+  return action.kind === 'mount' ? action.target.mount_path : action.mount.mount_path;
+}
+
+function ExternalMountReview({ action, current, checking, close, complete }: {
+  action: ExternalAction;
+  current: boolean;
+  checking: boolean;
+  close: () => void;
+  complete: () => void;
+}) {
+  const { client, request } = useStorage();
+  const mounting = action.kind === 'mount';
+  const label = mounting ? 'Mount external filesystem' : 'Unmount external filesystem';
+  const mutation = useStorageWrite((selection: ExternalAction) => selection.kind === 'mount'
+    ? request(client.POST('/storage/external-mounts', {
+      body: { mount_path: externalPath(selection), revision: selection.revision },
+    }))
+    : request(client.POST('/storage/external-mounts/unmount', {
+      body: { mount_path: externalPath(selection), mount_id: selection.id },
+    })));
+  const source = mounting ? action.target.source : action.mount.device;
+  const filesystem = mounting ? action.target.fs_type : action.mount.fs_type;
+  const ActionIcon = mounting ? Plug : Unplug;
+  return (
+    <Dialog title={label} busy={mutation.isPending} close={close}>
+      <Details rows={[
+        ['Mount path', <Code>{externalPath(action)}</Code>],
+        ['Source', source ? <Code>{source}</Code> : 'Unavailable'],
+        ['Filesystem', filesystem ?? 'Unavailable'],
+        ...(mounting && action.target.read_only != null
+          ? [['Access', action.target.read_only ? 'Read-only' : 'Read and write'] as const] : []),
+      ]} />
+      <Text size="sm">
+        {mounting
+          ? <>Hivedenz will use the daemon’s current fstab settings for this device. The filesystem will remain external.</>
+          : <>Close any files and stop any services using this path before unmounting. Busy filesystems are never forced.</>}
+      </Text>
+      <Text size="sm" c="dimmed">The mount directory and fstab entry will stay in place.</Text>
+      {mutation.isError ? <ChangeError error={mutation.error} inspect="Close this review and refresh the mount list" />
+        : !current && !checking && !mutation.isPending
+          ? <Alert color="orange" role="status">The daemon could not confirm this target. Close this review, refresh the list, and select it again.</Alert> : null}
+      <Group justify="flex-end">
+        <Button data-autofocus variant="default" disabled={mutation.isPending} onClick={close}>{mutation.isError ? 'Close' : 'Cancel'}</Button>
+        {!mutation.isError && <Button color={mounting ? undefined : 'orange'} leftSection={<ActionIcon size={16} aria-hidden />}
+          loading={mutation.isPending} disabled={!current || checking}
+          onClick={() => mutation.mutate(action, { onSuccess: complete })}>{label}</Button>}
+      </Group>
+    </Dialog>
+  );
+}
+
 export function Mounts() {
   const [params, setParams] = useSearchParams();
   const device = params.get('device');
   const [dialog, setDialog] = useState<'mount' | 'unmount'>();
   const [unmountName, setUnmountName] = useState('');
   const [inspection, setInspection] = useState<ObservedMount>();
-  const mounts = useMounted();
+  const [externalAction, setExternalAction] = useState<ExternalAction>();
+  const [completed, setCompleted] = useState<ExternalAction>();
+  const [filter, setFilter] = useState('');
+  const [manageable, setManageable] = useState(false);
+  const mounts = useMounted({ include_external_mounts: true });
+  const targets = mounts.data?.external_targets;
+  const items = mounts.data?.items;
+  const term = filter.trim().toLowerCase();
+  const visible = items && (term || manageable ? items.filter((mount) =>
+    (!manageable || !!mount.owned_name || externalUnmountId(mount) !== null) &&
+    (!term || [mount.mount_path, mount.device, mount.fs_type, mount.owned_name].some((value) => value?.toLowerCase().includes(term))),
+  ) : items);
+  const externalDisabled = mounts.isFetching || mounts.isError;
+  const externalCurrent = externalAction?.kind === 'mount'
+    ? targets?.some((target) => target.mount_path === externalAction.target.mount_path && target.status === 'ready' && target.revision === externalAction.revision)
+    : externalAction && items?.some((mount) => mount.mount_path === externalAction.mount.mount_path && externalUnmountId(mount) === externalAction.id);
   const closeMount = () => {
     setDialog(undefined);
     if (device) setParams({}, { replace: true });
   };
   return (
     <Stack>
-      <Group justify="space-between">
-        <Text size="sm" c="dimmed">{mounts.data ? `${mounts.data.items.length} observed mounts` : 'Mount namespace inventory'}</Text>
-        <Group gap="xs">
-          <Button variant="default" onClick={() => { setUnmountName(''); setDialog('unmount'); }}>Unmount by name…</Button>
-          <Button onClick={() => setDialog('mount')}>Mount filesystem…</Button>
-        </Group>
+      <Group justify="flex-end">
+        <Button variant="default" leftSection={<Unplug size={16} aria-hidden />} onClick={() => { setUnmountName(''); setDialog('unmount'); }}>Unmount by name…</Button>
+        <Button leftSection={<Plug size={16} aria-hidden />} onClick={() => setDialog('mount')}>Mount device…</Button>
       </Group>
       <QueryState pending={mounts.isPending} error={mounts.error} retry={() => void mounts.refetch()} />
-      {mounts.data && <MountTable items={mounts.data.items} inspect={setInspection} onUnmount={(name) => { setUnmountName(name); setDialog('unmount'); }} />}
-      <Text size="sm" c="dimmed">Owned mounts can be unmounted directly. Loop mounts created by Hivedenz are adopted across daemon restarts when their runtime state matches; other prior mounts must be unmounted on the host.</Text>
+      {completed && (
+        <Alert role="status" color="green" icon={<CheckCircle2 size={18} aria-hidden />} withCloseButton closeButtonLabel="Dismiss mount confirmation"
+          onClose={() => setCompleted(undefined)} title={completed.kind === 'mount' ? 'External filesystem mounted' : 'External filesystem unmounted'}>
+          <Code>{externalPath(completed)}</Code>
+        </Alert>
+      )}
+      {targets ? <ExternalMountTargets targets={targets} disabled={externalDisabled} review={setExternalAction} />
+        : mounts.data && <Text size="sm" c="dimmed">External mount controls require a daemon that reports external mount points.</Text>}
+      {items && visible && (
+        <Stack component="section" aria-labelledby="mounted-filesystems-title" gap="sm">
+          <Group justify="space-between" align="flex-start">
+            <div>
+              <Title id="mounted-filesystems-title" order={2} size="h5">Mounted filesystems</Title>
+              <Text c="dimmed" size="sm" aria-live="polite">{visible.length === items.length
+                ? `${items.length} ${items.length === 1 ? 'mount' : 'mounts'}`
+                : `${visible.length} of ${items.length} mounts`}</Text>
+            </div>
+            <Group gap="sm">
+              <Checkbox label="Can unmount" checked={manageable} onChange={(event) => setManageable(event.currentTarget.checked)} />
+              <TextInput aria-label="Search mounts" placeholder="Search mounts" leftSection={<Search size={16} aria-hidden />}
+                value={filter} onChange={(event) => setFilter(event.currentTarget.value)} />
+            </Group>
+          </Group>
+          {items.length > 0 && !visible.length
+            ? <Text size="sm" c="dimmed">No mounts match these filters. <Button variant="subtle" size="compact-sm" onClick={() => { setFilter(''); setManageable(false); }}>Clear filters</Button></Text>
+            : <MountTable items={visible} inspect={setInspection} onUnmount={(name) => { setUnmountName(name); setDialog('unmount'); }}
+                onExternalUnmount={targets ? setExternalAction : undefined} externalDisabled={externalDisabled} />}
+        </Stack>
+      )}
+      {externalAction && (
+        <ExternalMountReview action={externalAction} current={!!externalCurrent && !mounts.isError} checking={mounts.isFetching}
+          close={() => setExternalAction(undefined)} complete={() => { setCompleted(externalAction); setExternalAction(undefined); }} />
+      )}
       {inspection && <MountInspection mount={inspection} close={() => setInspection(undefined)} />}
       {dialog === 'mount' || device ? <MountDialog key={device ?? ''} initialDevice={device} close={closeMount} /> : null}
       {dialog === 'unmount' && <UnmountDialog initialName={unmountName} close={() => setDialog(undefined)} />}

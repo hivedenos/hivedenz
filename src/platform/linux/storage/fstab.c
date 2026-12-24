@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <libmount/libmount.h>
 #include <linux/major.h>
 #include <mntent.h>
 #include <stdio.h>
@@ -10,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
@@ -180,6 +182,78 @@ static int block_source(const char *path, dev_t *device) {
         major(status.st_rdev) == LOOP_MAJOR) return 0;
     *device = status.st_rdev;
     return 1;
+}
+
+/* Layout matches ExternalMount in fstab.zig. This path never edits fstab or mtab. */
+struct hv_external_mount {
+    char source[4096], type[65], data[4096];
+    uint32_t flags;
+};
+
+int hv_fstab_read_external(const char *path, const char *target, struct hv_external_mount *out) {
+    struct libmnt_table *table = mnt_new_table();
+    struct libmnt_iter *iterator = mnt_new_iter(MNT_ITER_FORWARD);
+    struct libmnt_fs *entry = NULL, *row;
+    char *data = NULL, *resolved = NULL;
+    int rc = -ENOMEM;
+    if (!table || !iterator) goto done;
+    rc = mnt_table_parse_fstab(table, path);
+    if (rc) goto done;
+    while ((rc = mnt_table_next_fs(table, iterator, &row)) == 0) {
+        const char *mountpoint = mnt_fs_get_target(row);
+        if (!mountpoint || strcmp(mountpoint, target) != 0) continue;
+        if (entry) { rc = -EEXIST; goto done; }
+        entry = row;
+    }
+    if (rc < 0) goto done;
+    if (!entry) { rc = -ENOENT; goto done; }
+
+    const char *spec = mnt_fs_get_source(entry), *type = mnt_fs_get_fstype(entry);
+    const char *opts = mnt_fs_get_options(entry);
+    if (!spec || !type || !opts || !strcmp(type, "auto") || !strcmp(type, "none") ||
+        !strcmp(type, "swap") || strpbrk(type, ",/") || is_managed(opts) ||
+        mnt_fstype_is_netfs(type) || mnt_fstype_is_pseudofs(type)) {
+        rc = -EOPNOTSUPP; goto done;
+    }
+
+    /* Only ordinary mount flags and filesystem data. Ignore userspace-only defaults
+       such as nofail/noauto; reject options that would need a mount helper or alter
+       other mounts. */
+    const char *forbidden[] = {
+        "bind", "rbind", "move", "remount", "loop", "offset", "sizelimit",
+        "_netdev", "x-mount.subdir", "x-systemd.automount",
+    };
+    for (size_t i = 0; i < sizeof forbidden / sizeof *forbidden; ++i) {
+        if (mnt_optstr_get_option(opts, forbidden[i], NULL, NULL) == 0) {
+            rc = -EOPNOTSUPP; goto done;
+        }
+    }
+    unsigned long flags = 0;
+    rc = mnt_optstr_get_flags(opts, &flags, mnt_get_builtin_optmap(MNT_LINUX_MAP));
+    if (rc) goto done;
+    const unsigned long supported = MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC |
+        MS_SYNCHRONOUS | MS_MANDLOCK | MS_DIRSYNC | MS_NOATIME | MS_NODIRATIME |
+        MS_SILENT | MS_POSIXACL | MS_RELATIME | MS_I_VERSION | MS_STRICTATIME | MS_LAZYTIME;
+    if (flags & ~supported) { rc = -EOPNOTSUPP; goto done; }
+    rc = mnt_split_optstr(opts, NULL, NULL, &data, 0, 0);
+    if (rc) goto done;
+    if (stable_spec(spec)) {
+        resolved = blkid_evaluate_spec(spec, NULL);
+        if (!resolved) { rc = -ENODEV; goto done; }
+        spec = resolved;
+    }
+    if (!device_path(spec)) { rc = -EOPNOTSUPP; goto done; }
+
+    rc = copy_string(out->source, sizeof out->source, spec);
+    if (!rc) rc = copy_string(out->type, sizeof out->type, type);
+    if (!rc) rc = copy_string(out->data, sizeof out->data, data ? data : "");
+    if (!rc) out->flags = (uint32_t)flags;
+done:
+    free(resolved);
+    free(data);
+    mnt_free_iter(iterator);
+    mnt_unref_table(table);
+    return rc > 0 ? -EIO : rc;
 }
 
 static int boot_mount_matches(struct mntent *mnt, const struct hv_fstab_entry *expected) {

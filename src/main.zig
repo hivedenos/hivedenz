@@ -27,6 +27,7 @@ pub fn main(init: std.process.Init) !void {
 
         var app = try @import("app.zig").App.init(init.gpa, init.io, cfg);
         defer app.deinit();
+        app.storage.config_path = config_path;
         try @import("features/storage/snapraid/state.zig").startup(init.gpa, init.io, cfg);
         try app.storage.startFormatting(cfg, config_path);
         try app.storage.startPartitionEdits(cfg, config_path);

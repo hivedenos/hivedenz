@@ -20,6 +20,27 @@ pub const Entry = extern struct {
     }
 };
 
+pub const ExternalMount = extern struct {
+    source: [4096]u8,
+    fs_type: [65]u8,
+    data: [4096]u8,
+    flags: u32,
+
+    pub fn revision(self: *const ExternalMount) [64]u8 {
+        const Sha256 = std.crypto.hash.sha2.Sha256;
+        var hash = Sha256.init(.{});
+        hash.update(text(&self.source));
+        hash.update("\x00");
+        hash.update(text(&self.fs_type));
+        hash.update("\x00");
+        hash.update(text(&self.data));
+        hash.update(std.mem.asBytes(&self.flags));
+        return std.fmt.bytesToHex(hash.finalResult(), .lower);
+    }
+};
+
+extern fn hv_fstab_read_external(path: [*:0]const u8, target: [*:0]const u8, result: *ExternalMount) c_int;
+
 const Operation = enum(c_int) { lookup, add, remove, has_source, has_boot_mount };
 
 extern fn hv_fstab_entry_equivalent(self: *const Entry, other: *const Entry) c_int;
@@ -88,6 +109,18 @@ pub const Table = struct {
         var result: Entry = .{};
         try check(hv_fstab_edit(self.path, .has_boot_mount, &key, &result));
         return result.source[0] != 0;
+    }
+
+    pub fn readExternal(self: Table, target: [:0]const u8, result: *ExternalMount) !void {
+        const rc = hv_fstab_read_external(self.path, target, result);
+        if (rc == 0) return;
+        return switch (@as(std.os.linux.E, @fromBackingInt(@intCast(-rc)))) {
+            .NOENT => error.FileNotFound,
+            .NODEV => error.DeviceNotFound,
+            .EXIST => error.Conflict,
+            .OPNOTSUPP, .NAMETOOLONG => error.UnsupportedFilesystem,
+            else => error.FstabIoFailure,
+        };
     }
 
     pub fn add(self: Table, entry: *const Entry) !void {
@@ -234,6 +267,49 @@ test "persistent entry lookup survives replacement and removal preserves unrelat
     const removed = try fixture.read();
     defer std.testing.allocator.free(removed);
     try std.testing.expectEqualStrings(original, removed);
+}
+
+test "external mounts read one exact fstab entry without editing it" {
+    var fixture = try TestTable.init();
+    defer fixture.deinit();
+    const original = "/dev/example /mnt/My\\040Disk ext4 ro,nodev,noauto,nofail,errors=remount-ro 0 2\n";
+    try fixture.replace(original);
+    var result: ExternalMount = undefined;
+    try fixture.table().readExternal("/mnt/My Disk", &result);
+    try std.testing.expectEqualStrings("/dev/example", std.mem.sliceTo(&result.source, 0));
+    try std.testing.expectEqualStrings("ext4", std.mem.sliceTo(&result.fs_type, 0));
+    try std.testing.expectEqualStrings("errors=remount-ro", std.mem.sliceTo(&result.data, 0));
+    const ms = std.os.linux.MS;
+    try std.testing.expectEqual(@as(u32, ms.RDONLY | ms.NODEV), result.flags);
+    try std.testing.expectError(error.FileNotFound, fixture.table().readExternal("/mnt/My", &result));
+    const retained = try fixture.read();
+    defer std.testing.allocator.free(retained);
+    try std.testing.expectEqualStrings(original, retained);
+
+    const revision = result.revision();
+    try fixture.replace("/dev/example /mnt/My\\040Disk ext4 rw,nodev,errors=remount-ro 0 2\n");
+    try fixture.table().readExternal("/mnt/My Disk", &result);
+    try std.testing.expect(!std.mem.eql(u8, &revision, &result.revision()));
+    try fixture.replace(original ++ "/dev/other /mnt/My\\040Disk ext4 defaults 0 0\n");
+    try std.testing.expectError(error.Conflict, fixture.table().readExternal("/mnt/My Disk", &result));
+}
+
+test "external mounts reject fstab operations other than plain block mounts" {
+    var fixture = try TestTable.init();
+    defer fixture.deinit();
+    var result: ExternalMount = undefined;
+    for ([_][]const u8{
+        "/dev/example /mnt/data ext4 bind 0 0\n",
+        "/dev/example /mnt/data ext4 rshared 0 0\n",
+        "/dev/example /mnt/data ext4 remount 0 0\n",
+        "/dev/example /mnt/data ext4 loop 0 0\n",
+        "/dev/example /mnt/data ext4 x-hivedenz.name=data 0 0\n",
+        "server:/data /mnt/data nfs defaults 0 0\n",
+        "/image /mnt/data ext4 defaults 0 0\n",
+    }) |line| {
+        try fixture.replace(line);
+        try std.testing.expectError(error.UnsupportedFilesystem, fixture.table().readExternal("/mnt/data", &result));
+    }
 }
 
 test "XFS persistence skips boot fsck and does not rewrite an older managed entry" {

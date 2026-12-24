@@ -2,6 +2,7 @@ const std = @import("std");
 const httpz = @import("httpz");
 const App = @import("../../../app.zig").App;
 const mounts = @import("../../../platform/linux/storage/mounts.zig");
+const filesystems = @import("../../../platform/linux/storage/filesystem.zig");
 const snapraid = @import("snapraid_info.zig");
 
 pub fn handle(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
@@ -12,14 +13,18 @@ pub fn handle(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const xfs = try snapraid.flag(query.get("include_xfs_geometry"));
     const btrfs = try snapraid.flag(query.get("include_btrfs_info"));
     const mergerfs = try snapraid.flag(query.get("include_mergerfs_info"));
+    const external = try snapraid.flag(query.get("include_external_mounts"));
     const info = try snapraid.snapshot(app, req);
     var listing = try mounts.list(res.arena, app.io, .{
+        .include_mount_ids = true,
         .include_xfs_geometry = xfs,
         .include_btrfs_info = btrfs,
         .include_mergerfs_info = mergerfs or (info != null and app.storage.snapraid_targets.len != 0),
     });
     defer listing.deinit(res.arena);
     const owned = try app.storage.snapshotOwnedMounts(res.arena);
+    var types = if (external) try filesystems.list(res.arena, app.io) else null;
+    defer if (types) |*value| value.deinit(res.arena);
 
     var json: std.json.Stringify = .{ .writer = res.writer() };
     try json.beginObject();
@@ -46,6 +51,8 @@ pub fn handle(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         try json.write(item.device);
         try json.objectField("mount_path");
         try json.write(item.mount_point);
+        try json.objectField("mount_id");
+        try json.write(item.mount_id);
         try json.objectField("fs_type");
         try json.write(item.fs_type);
         try json.objectField("capacity");
@@ -71,6 +78,10 @@ pub fn handle(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         try json.write(owned_name);
         try json.objectField("loop_id");
         try json.write(loop_id_slice);
+        if (types) |known| {
+            try json.objectField("external_unmount");
+            try json.write(owned_name == null and known.isBlockType(item.fs_type) and app.storage.externalUnmountAvailable(item));
+        }
         if (item.xfs_geometry) |result| {
             try json.objectField("xfs_geometry");
             try json.write(if (result == .available) result.available else null);
@@ -96,7 +107,14 @@ pub fn handle(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     }
 
     try json.endArray();
+    if (types) |known| {
+        try json.objectField("external_targets");
+        try json.beginArray();
+        for (app.storage.external_fstab_mounts) |path| {
+            try json.write(try app.storage.describeExternalTarget(res.arena, path, listing.items, known));
+        }
+        try json.endArray();
+    }
     try json.endObject();
     res.content_type = .JSON;
 }
-

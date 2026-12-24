@@ -64,6 +64,10 @@ test "Btrfs mount options keep recovery and subvolume selection independent" {
     );
 }
 
+pub fn mountWithOptions(source: [:0]const u8, target: [:0]const u8, fs_type: [:0]const u8, flags: u32, data: [:0]const u8) !void {
+    try check(linux.mount(source.ptr, target.ptr, fs_type.ptr, flags, if (data.len == 0) 0 else @intFromPtr(data.ptr)));
+}
+
 pub fn unmount(target: [:0]const u8) !void {
     try check(linux.umount2(target.ptr, linux.UMOUNT_NOFOLLOW));
 }

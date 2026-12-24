@@ -411,6 +411,25 @@ pub fn hasMergerfsBelow(io: std.Io, path: []const u8) !bool {
     return false;
 }
 
+/// Reject overmounts of an existing mount or a directory containing a mount.
+pub fn hasMountAtOrBelow(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !bool {
+    const buffer = try readMounts(allocator, io, true);
+    defer allocator.free(buffer);
+    var lines = std.mem.tokenizeScalar(u8, buffer, '\n');
+    while (lines.next()) |line| {
+        const fields = try mountInfoFields(line);
+        const point = try decodeMountField(fields.mount_point);
+        if (std.mem.eql(u8, path, point) or strictDescendant(path, point)) return true;
+    }
+    return false;
+}
+
+pub fn btrfsFilesystem(path: [:0]const u8, mount_id: u64) !btrfs.Filesystem {
+    const fd = try openVerifiedMountWithAccess(path, mount_id, false);
+    defer _ = linux.close(fd);
+    return btrfs.filesystem(fd);
+}
+
 fn strictDescendant(parent: []const u8, path: []const u8) bool {
     if (path.len <= parent.len or !std.mem.startsWith(u8, path, parent)) return false;
     return std.mem.eql(u8, parent, "/") or path[parent.len] == '/';
@@ -471,12 +490,13 @@ pub fn list(
     allocator: std.mem.Allocator,
     io: std.Io,
     options: struct {
+        include_mount_ids: bool = false,
         include_xfs_geometry: bool = false,
         include_btrfs_info: bool = false,
         include_mergerfs_info: bool = false,
     },
 ) !Listing {
-    const with_mount_ids =
+    const with_mount_ids = options.include_mount_ids or
         options.include_xfs_geometry or options.include_btrfs_info or options.include_mergerfs_info;
     const buffer = try readMounts(allocator, io, with_mount_ids);
     defer allocator.free(buffer);

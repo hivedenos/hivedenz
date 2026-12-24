@@ -115,6 +115,10 @@ pub fn register(
         .{},
     );
 
+    const external_mounts = @import("routes/storage/external_mounts.zig");
+    try router.tryPost("/api/v1/storage/external-mounts", external_mounts.mount, .{});
+    try router.tryPost("/api/v1/storage/external-mounts/unmount", external_mounts.unmount, .{});
+
     const docker_base = "/api/v1/docker";
     const docker_stacks = @import("routes/docker/stacks.zig");
     try router.tryPost(docker_base ++ "/compose-inspection", docker_stacks.inspectDefinition, .{});

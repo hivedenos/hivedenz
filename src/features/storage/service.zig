@@ -15,6 +15,8 @@ const block = @import("../../platform/linux/storage/block_targets.zig");
 const mergerfs = @import("../../platform/linux/storage/mergerfs.zig");
 const mergerfs_host = @import("../../platform/linux/storage/mergerfs_host.zig");
 const mount_inventory = @import("../../platform/linux/storage/mounts.zig");
+const external_mounts = @import("../../platform/linux/storage/external_mounts.zig");
+const filesystems = @import("../../platform/linux/storage/filesystem.zig");
 
 const linux = std.os.linux;
 
@@ -316,6 +318,9 @@ pub const Service = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     root: [:0]u8,
+    external_fstab_mounts: []const [:0]const u8 = &.{},
+    external_protected_paths: [7]?[]const u8 = @splat(null),
+    config_path: []const u8 = config_types.default_config_path,
     allowed_filesystems: []const []const u8,
     mergerfs_executable: ?[:0]const u8,
     mergerfs_branches: []const config_types.MergerfsBranch,
@@ -377,6 +382,11 @@ pub const Service = struct {
             .allocator = allocator,
             .io = io,
             .root = root,
+            .external_fstab_mounts = config.external_fstab_mounts,
+            .external_protected_paths = .{
+                config.token_file,          config.state_root,                                         config.loop_image_root,                                   config.snapraid_root,
+                config.mergerfs_executable, if (config.docker) |docker| docker.compose_root else null, if (config.docker) |docker| docker.socket_path else null,
+            },
             .allowed_filesystems = config.allowed_filesystems,
             .mergerfs_executable = config.mergerfs_executable,
             .mergerfs_branches = config.mergerfs_branches,
@@ -1442,6 +1452,246 @@ pub const Service = struct {
         // Branch directories in a request are already held open, including before reservation.
     }
 
+    fn protectExternalPath(self: *const Service, path: []const u8) !void {
+        try external_mounts.validatePath(path);
+        if (external_mounts.isSystemPath(path) or types.pathWithin(self.root, path))
+            return error.ExternalMountProtected;
+        if (pathOverlaps(path, self.config_path)) return error.ExternalMountProtected;
+        for (self.external_protected_paths) |maybe| {
+            if (maybe) |protected| {
+                if (pathOverlaps(path, protected)) return error.ExternalMountProtected;
+            }
+        }
+        for (self.snapraid_slots) |slot| {
+            if (pathOverlaps(path, slot.config_path)) return error.SnapraidProtected;
+        }
+        try self.guard().checkPath(path);
+    }
+
+    fn pathOverlaps(a: []const u8, b: []const u8) bool {
+        return types.pathWithin(a, b) or types.pathWithin(b, a);
+    }
+
+    fn protectExternalDevice(self: *const Service, major: u32, minor: u32) !void {
+        if (self.snapraid_targets.len == 0) return;
+        const parent = block.deviceName(self.io, major, minor, true) catch return error.SnapraidProtected;
+        if (block.reservedDisk(self.io, std.mem.sliceTo(&parent, 0), .{ .targets = self.snapraid_targets }) catch
+            return error.SnapraidProtected) return error.SnapraidProtected;
+        for (self.snapraid_targets) |target| {
+            if (try block.uuidDevice(target)) |device| {
+                if (device.rdev_major == major and device.rdev_minor == minor) return error.SnapraidProtected;
+            }
+        }
+    }
+
+    fn checkExternalBtrfsMember(self: *const Service, _: []const u8, device: btrfs.Device) !void {
+        try self.protectExternalDevice(device.major, device.minor);
+    }
+
+    pub const ExternalTarget = struct {
+        mount_path: []const u8,
+        status: enum { mounted, occupied, protected, missing_entry, missing_directory, source_unavailable, unsupported, unavailable, ready },
+        source: ?[]const u8 = null,
+        fs_type: ?[]const u8 = null,
+        read_only: ?bool = null,
+        revision: ?[64]u8 = null,
+    };
+
+    pub fn describeExternalTarget(
+        self: *const Service,
+        scratch: std.mem.Allocator,
+        path: [:0]const u8,
+        observed: []const mount_inventory.Mount,
+        known_filesystems: filesystems.Listing,
+    ) !ExternalTarget {
+        var item: ExternalTarget = .{ .mount_path = path, .status = .protected };
+        self.protectExternalPath(path) catch return item;
+        if (types.pathWithin(path, self.root)) return item;
+        for (observed) |mount_item| {
+            if (std.mem.eql(u8, mount_item.mount_point, path)) {
+                item.status = .mounted;
+                return item;
+            }
+        }
+        for (observed) |mount_item| {
+            if (types.pathWithin(mount_item.mount_point, path)) {
+                item.status = .occupied;
+                return item;
+            }
+        }
+
+        var entry: fstab.ExternalMount = undefined;
+        fstab.system.readExternal(path, &entry) catch |err| {
+            item.status = switch (err) {
+                error.FileNotFound => .missing_entry,
+                error.DeviceNotFound => .source_unavailable,
+                error.Conflict, error.UnsupportedFilesystem => .unsupported,
+                else => .unavailable,
+            };
+            return item;
+        };
+        const fs_type = fstab.text(&entry.fs_type);
+        item.fs_type = try scratch.dupe(u8, fs_type);
+        item.source = try scratch.dupe(u8, fstab.text(&entry.source));
+        item.read_only = entry.flags & linux.MS.RDONLY != 0;
+        if (!self.allowsFilesystem(fs_type) or !known_filesystems.isBlockType(fs_type)) {
+            item.status = .unsupported;
+            return item;
+        }
+        const fd = external_mounts.openDirectory(path) catch |err| {
+            item.status = if (err == error.FileNotFound) .missing_directory else .unavailable;
+            return item;
+        };
+        _ = linux.close(fd);
+        const source = externalSource(scratch, self.io, &entry) catch {
+            item.status = .source_unavailable;
+            return item;
+        };
+        self.protectExternalDevice(source.rdev_major, source.rdev_minor) catch {
+            item.status = .protected;
+            return item;
+        };
+        item.revision = entry.revision();
+        item.status = .ready;
+        return item;
+    }
+
+    pub fn externalUnmountAvailable(self: *Service, item: mount_inventory.Mount) bool {
+        const id = item.mount_id orelse return false;
+        self.protectExternalPath(item.mount_point) catch return false;
+        var buffer: [linux.PATH_MAX]u8 = undefined;
+        const target = external_mounts.Target.open(item.mount_point, &buffer) catch return false;
+        defer target.close();
+        const stat = target.inspect() catch return false;
+        if (stat.mnt_id != id) return false;
+
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.checkExternalUnmount(item.mount_point, target, stat, item.fs_type) catch return false;
+        return true;
+    }
+
+    pub fn unmountExternal(self: *Service, scratch: std.mem.Allocator, path: [:0]const u8, expected_id: u64) !void {
+        if (expected_id == 0) return error.InvalidRequest;
+        try self.protectExternalPath(path);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        var buffer: [linux.PATH_MAX]u8 = undefined;
+        const target = try external_mounts.Target.open(path, &buffer);
+        defer target.close();
+        const stat = try target.inspect();
+        if (stat.mnt_id != expected_id) return error.Conflict;
+
+        const info = (try mount_inventory.mountInfo(scratch, self.io, expected_id)) orelse return error.Conflict;
+        defer info.deinit(scratch);
+        if (!std.mem.eql(u8, info.mount_path, path)) return error.Conflict;
+        if (!try filesystems.requiresDevice(self.io, info.fs_type)) return error.UnsupportedFilesystem;
+        try self.checkExternalUnmount(path, target, stat, info.fs_type);
+        if ((try target.inspect()).mnt_id != expected_id) return error.Conflict;
+        try mounts.unmount(target.path);
+    }
+
+    // The caller holds the service mutex and has verified a visible block-filesystem mount.
+    fn checkExternalUnmount(
+        self: *const Service,
+        path: [:0]const u8,
+        target: external_mounts.Target,
+        stat: linux.Statx,
+        fs_type: []const u8,
+    ) !void {
+        if (types.pathWithin(path, self.root)) {
+            const name = path[self.root.len + 1 ..];
+            if (self.owned.get(name)) |record| {
+                if (record.mount_id == null or record.mount_id.? == stat.mnt_id) return error.ExternalMountProtected;
+            }
+        }
+        try self.checkBranchUnmount(path, stat.mnt_id);
+        try self.guard().checkBranch(path, stat);
+        if (std.mem.eql(u8, fs_type, "btrfs")) {
+            if (self.snapraid_targets.len != 0) {
+                const fs = mount_inventory.btrfsFilesystem(target.path, stat.mnt_id) catch return error.Conflict;
+                const count = try btrfs.readMembers(self.io, &fs.uuid, @as(*const Service, self), checkExternalBtrfsMember);
+                if (count != fs.device_count) return error.SnapraidProtected;
+            }
+        } else {
+            // The mounted superblock's device identity, not its display source, is authoritative.
+            _ = block.deviceName(self.io, stat.dev_major, stat.dev_minor, false) catch return error.NotBlockDevice;
+            try self.protectExternalDevice(stat.dev_major, stat.dev_minor);
+        }
+    }
+
+    fn externalSource(scratch: std.mem.Allocator, io: std.Io, entry: *const fstab.ExternalMount) !linux.Statx {
+        const resolved_source = try std.Io.Dir.realPathFileAbsoluteAlloc(io, fstab.text(&entry.source), scratch);
+        defer scratch.free(resolved_source);
+        const stat = try mounts.inspect(resolved_source);
+        if (stat.mode & linux.S.IFMT != linux.S.IFBLK or stat.rdev_major == 7) return error.NotBlockDevice;
+        return stat;
+    }
+
+    pub fn mountExternal(self: *Service, scratch: std.mem.Allocator, path: [:0]const u8, revision: ?[]const u8) !void {
+        try self.protectExternalPath(path);
+        if (types.pathWithin(path, self.root)) return error.ExternalMountProtected;
+        for (self.external_fstab_mounts) |allowed| {
+            if (std.mem.eql(u8, path, allowed)) break;
+        } else return error.ExternalMountProtected;
+
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        var entry: fstab.ExternalMount = undefined;
+        try fstab.system.readExternal(path, &entry);
+        if (revision) |expected| {
+            if (!std.mem.eql(u8, expected, &entry.revision())) return error.ExternalFstabChanged;
+        }
+        const fs_type = entry.fs_type[0..fstab.text(&entry.fs_type).len :0];
+        if (!self.allowsFilesystem(fs_type) or !try filesystems.requiresDevice(self.io, fs_type))
+            return error.UnsupportedFilesystem;
+        const source_stat = try externalSource(scratch, self.io, &entry);
+        const kernel_name = try block.deviceName(self.io, source_stat.rdev_major, source_stat.rdev_minor, false);
+        const name = std.mem.sliceTo(&kernel_name, 0);
+        const source = try scratch.printSentinel("/dev/{s}", .{name}, 0);
+        var parent_buffer: [linux.PATH_MAX]u8 = undefined;
+        const selected = try self.validateDevice(.{
+            .name = name,
+            .device_name = name,
+            .fs_type = fs_type,
+            .read_only = entry.flags & linux.MS.RDONLY != 0,
+        }, source, &parent_buffer);
+        if (selected.device.major != source_stat.rdev_major or selected.device.minor != source_stat.rdev_minor)
+            return error.Conflict;
+        if (self.formatter) |formatter| {
+            if (formatter.overlapsMount(name, selected.parent_name)) return error.FormatTargetBusy;
+        }
+        try self.protectExternalDevice(selected.device.major, selected.device.minor);
+
+        const fd = try block.openMember(name, selected.device.major, selected.device.minor);
+        defer _ = linux.close(fd);
+        if (!std.meta.eql(selected.device, try blockIdentity(fd))) return error.Conflict;
+        var active: BtrfsUse = .{
+            .io = self.io,
+            .device = selected.device,
+            .parent = selected.parent,
+            .children_of = if (selected.parent == null) name else null,
+        };
+        var uuid: [36]u8 = undefined;
+        if (std.mem.eql(u8, fs_type, "btrfs")) {
+            uuid = try btrfs.standaloneUuid(fd);
+            active.uuid = &uuid;
+        }
+        if (try active.contains()) return error.Conflict;
+
+        // Open the existing directory itself for mount(2); never create or traverse symlinks.
+        if (try mount_inventory.hasMountAtOrBelow(scratch, self.io, path)) return error.Conflict;
+        const destination = try external_mounts.openDirectory(path);
+        defer _ = linux.close(destination);
+        if (try mount_inventory.hasMountAtOrBelow(scratch, self.io, path)) return error.Conflict;
+        var target_buffer: [64]u8 = undefined;
+        const target = try std.fmt.bufPrintSentinel(&target_buffer, "/proc/self/fd/{d}", .{destination}, 0);
+        const data = entry.data[0..fstab.text(&entry.data).len :0];
+        try mounts.mountWithOptions(source, target, fs_type, entry.flags, data);
+    }
+
     pub fn unmount(
         self: *Service,
         scratch: std.mem.Allocator,
@@ -1728,6 +1978,42 @@ fn partitionError(err: anyerror) anyerror {
         error.Busy => error.PartitionEditBusy,
         else => err,
     };
+}
+
+test "external mounts refuse protected paths and unapproved fstab targets" {
+    const allocator = std.testing.allocator;
+    var root: [13:0]u8 = "/mnt/hivedenz".*;
+    var service: Service = .{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .root = &root,
+        .external_fstab_mounts = &.{"/srv/archive"},
+        .external_protected_paths = .{ "/mnt/app/state", null, null, null, null, null, null },
+        .loop_root = null,
+        .allowed_filesystems = &.{"ext4"},
+        .mergerfs_executable = null,
+        .mergerfs_branches = &.{},
+        .snapraid_slots = &.{},
+        .snapraid_targets = &.{},
+        .snapraid_root = "/var/lib/hivedenz/snapraid",
+    };
+    try std.testing.expectError(error.ExternalMountProtected, service.unmountExternal(allocator, "/", 1));
+    try std.testing.expectError(error.ExternalMountProtected, service.unmountExternal(allocator, "/mnt/app", 1));
+    try std.testing.expectError(error.ExternalMountProtected, service.mountExternal(allocator, "/srv/other", null));
+    try std.testing.expectError(error.InvalidRequest, service.unmountExternal(allocator, "/srv/../etc", 1));
+    try std.testing.expectError(error.InvalidRequest, service.unmountExternal(allocator, "/srv", 0));
+
+    const mounted: mount_inventory.Mount = .{
+        .device = "/dev/example",
+        .mount_point = "/srv/archive/subvol",
+        .fs_type = "ext4",
+        .capacity = .not_queried,
+    };
+    const exact = try service.describeExternalTarget(allocator, mounted.mount_point, &.{mounted}, .{ .items = &.{} });
+    try std.testing.expectEqual(.mounted, exact.status);
+    const parent = try service.describeExternalTarget(allocator, "/srv/archive", &.{mounted}, .{ .items = &.{} });
+    try std.testing.expectEqual(.occupied, parent.status);
+    try std.testing.expect(parent.revision == null);
 }
 
 test "loop REST response includes a string ID and canonical device path" {
