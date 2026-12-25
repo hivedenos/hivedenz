@@ -102,6 +102,9 @@ pub fn build(b: *std.Build) void {
     const options = b.addOptions();
     options.addOption(bool, "web", web);
     exe.root_module.addOptions("build_options", options);
+    exe.root_module.addAnonymousImport("snapraidd_unit_template", .{
+        .root_source_file = b.path("packaging/snapraidd@.service"),
+    });
     if (web) addWebAssets(b, exe.root_module) catch |err| {
         const message = switch (err) {
             error.FileNotFound,

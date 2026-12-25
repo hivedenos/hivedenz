@@ -300,7 +300,7 @@ fn findSnapraiddExecutable(io: std.Io) ?[:0]const u8 {
     return null;
 }
 
-const snapraidd_unit_template = @embedFile("../packaging/snapraidd@.service");
+const snapraidd_unit_template = @embedFile("snapraidd_unit_template");
 
 fn extractNetAuthCredential(output: []const u8) ?[]const u8 {
     var lines = std.mem.splitScalar(u8, output, '\n');

@@ -30,6 +30,7 @@ COPY --from=zig /opt/zig /opt/zig
 COPY --from=zig /version /src/version
 COPY --from=frontend /src/web/dist /src/web/dist
 COPY build.zig build.zig.zon /src/
+COPY packaging/snapraidd@.service /src/packaging/snapraidd@.service
 COPY src/ /src/src/
 
 FROM archlinux:base-devel AS arch-base-amd64
