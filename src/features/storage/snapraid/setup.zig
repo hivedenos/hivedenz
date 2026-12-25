@@ -128,6 +128,7 @@ const TargetReview = struct {
 
 pub const Plan = struct {
     definition: engine.Definition,
+    targets: []const t.Target,
     review: []const TargetReview,
     digest: [32]u8,
     snapshot: ?catalog.Snapshot,
@@ -242,7 +243,7 @@ pub fn prepare(service: *storage.Service, a: A, input: Request) !Plan {
             .content = content_path,
         };
         try checkPools(a, live_branches, target.*);
-        const capacity = try host.inspect(target.*);
+        const capacity = try host.inspectSetup(target.*);
         if (capacity.parity_exists or capacity.content_exists) return error.SnapraidConflict;
         row.* = .{
             .id = entry.id,
@@ -293,7 +294,7 @@ pub fn prepare(service: *storage.Service, a: A, input: Request) !Plan {
     }, .{});
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(material, &digest, .{});
-    return .{ .definition = definition, .review = review, .digest = digest, .snapshot = snapshot };
+    return .{ .definition = definition, .targets = targets, .review = review, .digest = digest, .snapshot = snapshot };
 }
 
 test "snapraid setup confines role paths to the reviewed mount" {

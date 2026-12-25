@@ -217,7 +217,17 @@ export function SnapraidSetup({ id, open, busy, mutationKey, onClose, onSaved, o
     <Title ref={titleRef} tabIndex={-1} order={3} size="h5">Register targets for <Code>{id}</Code></Title>
     <Text size="sm" c="dimmed">Registration reserves whole physical disks and prepares a topology for this slot. Creating the array configuration and running sync are separate steps.</Text>
     {notice && <Alert color="yellow" role="alert">{notice}</Alert>}
-    {mutation.error && <ErrorNotice error={mutation.error} />}
+    {mutation.error && <>
+      <ErrorNotice error={mutation.error} />
+      {mutation.error instanceof ApiError && mutation.error.code === 'snapraid_target_mismatch' && (
+        <Alert color="yellow" title="How to resolve target mismatch">
+          <Text size="sm">Check the following before retrying:</Text>
+          <Text size="sm">• If you mounted or formatted a disk after opening this page, click <strong>Refresh mounts</strong>.</Text>
+          <Text size="sm">• Ensure the <strong>Parity disk</strong> has at least as much free space as the used space on your largest <strong>Data disk</strong>.</Text>
+          <Text size="sm">• Ensure any <strong>Data directory</strong> path is not an existing file, and no <strong>Parity</strong> or <strong>Content</strong> file already exists at that path.</Text>
+        </Alert>
+      )}
+    </>}
     {mutation.isPending && <Text size="sm" role="status">{mutation.variables && 'review' in mutation.variables ? 'Saving reviewed targets…' : 'Validating mount identities and paths…'}</Text>}
     {review ? <Stack gap="sm">
       <Title ref={reviewTitleRef} tabIndex={-1} order={4} size="h6">Review server-resolved paths</Title>
@@ -284,7 +294,7 @@ export function SnapraidSetup({ id, open, busy, mutationKey, onClose, onSaved, o
               }}
               disabled={blocked} />
             {item.role === 'data' && (
-              <TextInput label="Data directory" description="Existing folder on this mount to protect (relative path, no leading /)."
+              <TextInput label="Data directory" description="Folder on this mount to protect (relative path, no leading /; created automatically if missing)."
                 placeholder="files" value={item.data} onChange={(event) => update(item.mount, { data: event.currentTarget.value })} disabled={blocked} required />
             )}
             {item.role === 'parity' && <>

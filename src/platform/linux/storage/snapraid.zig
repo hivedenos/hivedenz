@@ -36,8 +36,10 @@ extern fn hv_snapraid_capacity(
     data: ?Z,
     parity: ?Z,
     content: ?Z,
+    allow_missing_data: c_int,
     result: *NativeCapacity,
 ) c_int;
+extern fn hv_snapraid_ensure_data_dir(fd: c_int, data: Z) c_int;
 
 fn canonical(path: []const u8) bool {
     if (path.len < 2 or path.len >= linux.PATH_MAX or path[0] != '/') return false;
@@ -357,16 +359,14 @@ fn relative(root: Path, path: ?Path, allow_root: bool) !?Z {
     return p[root.len + 1 ..].ptr;
 }
 
-/// Parity headroom for an existing file includes its allocated blocks, never
-/// its apparent size (a sparse parity file need not have backing blocks).
-pub fn inspect(target: t.Target) !Capacity {
+fn inspectWithOptions(target: t.Target, allow_missing_data: bool) !Capacity {
     const data = try relative(target.mountpoint, target.data, true);
     const parity = try relative(target.mountpoint, target.parity, false);
     const content = try relative(target.mountpoint, target.content, false);
     const mount = try Mount.open(target, true);
     defer _ = linux.close(mount.fd);
     var result: NativeCapacity = .{};
-    if (hv_snapraid_capacity(mount.fd, data, parity, content, &result) != 0 or
+    if (hv_snapraid_capacity(mount.fd, data, parity, content, @intFromBool(allow_missing_data), &result) != 0 or
         hv_snapraid_same_mount(mount.fd, target.mountpoint) == 0)
         return error.SnapraidTargetMismatch;
     return .{
@@ -377,6 +377,25 @@ pub fn inspect(target: t.Target) !Capacity {
         .parity_exists = result.parity_exists != 0,
         .content_exists = result.content_exists != 0,
     };
+}
+
+/// Parity headroom for an existing file includes its allocated blocks, never
+/// its apparent size (a sparse parity file need not have backing blocks).
+pub fn inspect(target: t.Target) !Capacity {
+    return inspectWithOptions(target, false);
+}
+
+pub fn inspectSetup(target: t.Target) !Capacity {
+    return inspectWithOptions(target, true);
+}
+
+pub fn ensureDataDirectory(target: t.Target) !void {
+    const data = try relative(target.mountpoint, target.data, false) orelse return;
+    const mount = try Mount.open(target, true);
+    defer _ = linux.close(mount.fd);
+    if (hv_snapraid_ensure_data_dir(mount.fd, data) != 0 or
+        hv_snapraid_same_mount(mount.fd, target.mountpoint) == 0)
+        return error.SnapraidTargetMismatch;
 }
 
 pub fn verify(target: t.Target) !void {
@@ -499,15 +518,27 @@ test "snapraid platform rejects nonempty replacements, unsafe metadata and stale
     try std.testing.expectError(error.Conflict, requireEmpty(base));
     var cap: NativeCapacity = .{};
     const fd = tmp.dir.handle;
-    try std.testing.expectEqual(0, hv_snapraid_capacity(fd, ".", "parity", "content", &cap));
+    try std.testing.expectEqual(0, hv_snapraid_capacity(fd, ".", "parity", "content", 0, &cap));
     try std.testing.expect(cap.total != 0 and cap.available <= cap.total and cap.parity_exists == 0);
+    try tmp.dir.writeFile(io, .{ .sub_path = "files", .data = "not-a-dir" });
+    try std.testing.expect(hv_snapraid_capacity(fd, "files", null, null, 1, &cap) != 0);
+    try std.testing.expect(hv_snapraid_ensure_data_dir(fd, "files") != 0);
+    try tmp.dir.deleteFile(io, "files");
+    try std.testing.expect(hv_snapraid_capacity(fd, "files", null, null, 0, &cap) != 0);
+    try std.testing.expectEqual(0, hv_snapraid_capacity(fd, "files", null, null, 1, &cap));
+    try std.testing.expectEqual(0, hv_snapraid_ensure_data_dir(fd, "media/files"));
+    try tmp.dir.writeFile(io, .{ .sub_path = "media/files/keep.txt", .data = "ok" });
+    try std.testing.expectEqual(0, hv_snapraid_ensure_data_dir(fd, "media/files"));
+    var buf: [8]u8 = undefined;
+    const kept = try tmp.dir.readFile(io, "media/files/keep.txt", &buf);
+    try std.testing.expectEqualStrings("ok", kept);
     try tmp.dir.writeFile(io, .{ .sub_path = "content.tmp", .data = "retain" });
-    try std.testing.expect(hv_snapraid_capacity(fd, null, null, "content", &cap) != 0);
+    try std.testing.expect(hv_snapraid_capacity(fd, null, null, "content", 0, &cap) != 0);
     try tmp.dir.deleteFile(io, "content.tmp");
     try tmp.dir.symLink(io, ".hidden", "content.lock", .{});
-    try std.testing.expect(hv_snapraid_capacity(fd, null, null, "content", &cap) != 0);
+    try std.testing.expect(hv_snapraid_capacity(fd, null, null, "content", 0, &cap) != 0);
     try tmp.dir.symLink(io, ".hidden", "parity", .{});
-    try std.testing.expect(hv_snapraid_capacity(fd, null, "parity", null, &cap) != 0);
+    try std.testing.expect(hv_snapraid_capacity(fd, null, "parity", null, 0, &cap) != 0);
     const target: t.Target = .{
         .id = "test",
         .mountpoint = base,

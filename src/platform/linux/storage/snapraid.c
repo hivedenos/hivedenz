@@ -346,8 +346,51 @@ static int metadata(int root, const char *path, int *exists, uint64_t *allocated
     return result;
 }
 
+static int walk_data_dir(int root, const char *data, int create, int allow_missing) {
+    int cur = root;
+    const char *p = data;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *slash = strchr(p, '/');
+        size_t len = slash ? (size_t)(slash - p) : strlen(p);
+        if (len == 0 || len > NAME_MAX) {
+            if (cur != root) close(cur);
+            return -1;
+        }
+        char seg[NAME_MAX + 1];
+        memcpy(seg, p, len);
+        seg[len] = 0;
+        int next = open_path(cur, seg, O_DIRECTORY | O_PATH);
+        if (next < 0 && errno == ENOENT) {
+            if (create) {
+                if (mkdirat(cur, seg, 0755) && errno != EEXIST) {
+                    if (cur != root) close(cur);
+                    return -1;
+                }
+                next = open_path(cur, seg, O_DIRECTORY | O_PATH);
+            } else if (allow_missing) {
+                int rc = faccessat(cur, "", W_OK | X_OK, AT_EMPTY_PATH | AT_EACCESS);
+                if (cur != root) close(cur);
+                return rc ? -1 : 0;
+            }
+        }
+        if (cur != root) close(cur);
+        if (next < 0) return -1;
+        cur = next;
+        p += len;
+    }
+    int rc = faccessat(cur, "", X_OK | R_OK, AT_EMPTY_PATH | AT_EACCESS);
+    if (cur != root) close(cur);
+    return rc ? -1 : 0;
+}
+
+int hv_snapraid_ensure_data_dir(int root, const char *data) {
+    return data ? walk_data_dir(root, data, 1, 0) : 0;
+}
+
 int hv_snapraid_capacity(int root, const char *data, const char *parity, const char *content,
-                         struct hv_capacity *out) {
+                         int allow_missing_data, struct hv_capacity *out) {
     struct statvfs stats;
     if (fstatvfs(root, &stats) || !stats.f_frsize || !stats.f_blocks ||
         stats.f_bavail > stats.f_bfree || stats.f_bfree > stats.f_blocks ||
@@ -356,13 +399,7 @@ int hv_snapraid_capacity(int root, const char *data, const char *parity, const c
     out->total = stats.f_blocks * stats.f_frsize;
     out->available = stats.f_bavail * stats.f_frsize;
     out->used = (stats.f_blocks - stats.f_bfree) * stats.f_frsize;
-    if (data) {
-        int fd = open_path(root, data, O_DIRECTORY | O_PATH);
-        if (fd < 0) return -1;
-        int rc = faccessat(fd, "", X_OK | R_OK, AT_EMPTY_PATH | AT_EACCESS);
-        close(fd);
-        if (rc) return -1;
-    }
+    if (data && walk_data_dir(root, data, 0, allow_missing_data)) return -1;
     if (parity && metadata(root, parity, &out->parity_exists, &out->parity)) return -1;
     if (content) {
         char file[PATH_MAX];

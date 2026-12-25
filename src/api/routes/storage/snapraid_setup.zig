@@ -2,6 +2,7 @@ const httpz = @import("httpz");
 const App = @import("../../../app.zig").App;
 const setup = @import("../../../features/storage/snapraid/setup.zig");
 const catalog = @import("../../../features/storage/snapraid/setup_catalog.zig");
+const host = @import("../../../platform/linux/storage/snapraid.zig");
 const paths = @import("../../../features/storage/types.zig");
 const mount = @import("mount.zig");
 
@@ -32,6 +33,9 @@ pub fn apply(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     var plan = try setup.prepare(&app.storage, req.arena, input);
     defer plan.deinit();
     try app.storage.snapraid_setup_confirmations.consume(app.io, token, plan.digest);
+    for (plan.targets) |target| {
+        if (target.data != null) try host.ensureDataDirectory(target);
+    }
     try app.storage.saveSnapraidCatalog(req.arena, &plan.snapshot);
     res.header("Cache-Control", "no-store");
     try res.json(.{ .id = input.id, .definition = plan.definition }, .{ .emit_null_optional_fields = false });
