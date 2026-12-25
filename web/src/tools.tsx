@@ -142,13 +142,21 @@ export function DiskImages() {
             <Table.Thead><Table.Tr><Table.Th>Image</Table.Th><Table.Th>Size</Table.Th><Table.Th>Device</Table.Th><Table.Th>Access</Table.Th><Table.Th>Mounts</Table.Th><Table.Th>Action</Table.Th></Table.Tr></Table.Thead>
             <Table.Tbody>{loops.data.items.map((attachment) => {
               const size = imageSizes.get(attachment.image);
+              const externalMounts = attachment.observed_mounts.filter((m) => m.owned_name === null);
+              const hasMounts = attachment.mounts.length > 0 || externalMounts.length > 0;
               return <Table.Tr key={attachment.id}>
                 <Table.Td><Text fw={600} size="sm" style={{ overflowWrap: 'anywhere' }}>{attachment.image}</Text></Table.Td>
                 <Table.Td><Text size="sm" c={size === undefined ? 'dimmed' : undefined}>{size !== undefined ? bytes(size) : '—'}</Text></Table.Td>
                 <Table.Td><Code>{attachment.device_path}</Code></Table.Td>
                 <Table.Td>{accessLabel(attachment.read_only)}</Table.Td>
-                <Table.Td>{attachment.mounts.length
-                  ? <Stack gap={2}>{attachment.mounts.map((m) => <Text size="xs" key={m.name}><Code>{m.name}</Code> ({m.mount_path})</Text>)}</Stack>
+                <Table.Td>{hasMounts
+                  ? <Stack gap={2}>
+                      {attachment.mounts.map((m) => <Text size="xs" key={`managed-${m.name}`}><Code>{m.name}</Code> ({m.mount_path})</Text>)}
+                      {externalMounts.map((m) => <Group gap={4} wrap="nowrap" key={`external-${m.mount_path}-${m.device}`}>
+                        <Badge size="xs" variant="light" color="yellow">External</Badge>
+                        <Text size="xs"><Code>{m.mount_path}</Code> ({m.device}, {m.fs_type})</Text>
+                      </Group>)}
+                    </Stack>
                   : <Text size="xs" c="dimmed">Not mounted</Text>}</Table.Td>
                 <Table.Td>{attachment.mounts.length
                   ? <Button variant="light" color="orange" size="xs" disabled={!live || busy} onClick={() => open({ kind: 'unmount_release', attachment })} aria-label={`Unmount and release ${attachment.image}`}>Unmount &amp; release</Button>
@@ -222,21 +230,27 @@ export function DiskImages() {
             [ 'Lifetime', 'Current Hivedenz process only' ],
           ]} />
           <Text size="sm">This attaches an existing regular image without creating, truncating or formatting it. {dialog.readOnly ? 'The attachment cannot write to the image.' : 'Writes through the loop device can modify the image.'}</Text>
-        </> : <>
-          <Details rows={[
-            [ 'Image', <Code>{dialog.attachment.image}</Code> ],
-            [ 'Observed device', <Code>{dialog.attachment.device_path}</Code> ],
-            [ 'Attachment ID', <Code>{dialog.attachment.id}</Code> ],
-            [ 'Access', accessLabel(dialog.attachment.read_only) ],
-            ...(dialog.attachment.mounts.length ? [[ 'Mounted as', <Stack gap={2}>{dialog.attachment.mounts.map((m) => <Code key={m.name}>{m.name} ({m.mount_path})</Code>)}</Stack> ] as [string, ReactNode]] : []),
-          ]} />
-          <Alert color="yellow" title="Release does not delete the image">
-            {dialog.kind === 'unmount_release'
-              ? 'This will unmount the listed Hivedenz filesystem(s) first and then request loop release. Busy mounts are never forced.'
-              : 'Unmount any Hivedenz-managed filesystem using this attachment first. Releasing it uses its unique ID, not the reusable loop number. An accepted release does not prove that the kernel has detached the device.'}
-          </Alert>
-          {noLongerListed && <Alert color="yellow" role="status">This attachment is no longer listed. Refresh the inventory before choosing another attachment.</Alert>}
-        </>}
+        </> : (() => {
+          const externalMounts = dialog.attachment.observed_mounts.filter((m) => m.owned_name === null);
+          return <>
+            <Details rows={[
+              [ 'Image', <Code>{dialog.attachment.image}</Code> ],
+              [ 'Observed device', <Code>{dialog.attachment.device_path}</Code> ],
+              [ 'Attachment ID', <Code>{dialog.attachment.id}</Code> ],
+              [ 'Access', accessLabel(dialog.attachment.read_only) ],
+              ...(dialog.attachment.mounts.length ? [[ 'Mounted as', <Stack gap={2}>{dialog.attachment.mounts.map((m) => <Code key={m.name}>{m.name} ({m.mount_path})</Code>)}</Stack> ] as [string, ReactNode]] : []),
+              ...(externalMounts.length ? [[ 'External mounts', <Stack gap={2}>{externalMounts.map((m) => <Text size="xs" key={`${m.mount_path}-${m.device}`}><Code>{m.mount_path}</Code> ({m.device}, {m.fs_type})</Text>)}</Stack> ] as [string, ReactNode]] : []),
+            ]} />
+            <Alert color="yellow" title="Release does not delete the image">
+              {dialog.kind === 'unmount_release'
+                ? 'This will unmount the listed Hivedenz filesystem(s) first and then request loop release. Busy mounts are never forced.'
+                : externalMounts.length
+                  ? 'External mounts are active on this loop device or its partitions. Hivedenz will not unmount external mounts; unmount them outside Hivedenz or the kernel may keep the loop device attached.'
+                  : 'Unmount any Hivedenz-managed filesystem using this attachment first. Releasing it uses its unique ID, not the reusable loop number. An accepted release does not prove that the kernel has detached the device.'}
+            </Alert>
+          </>;
+        })()}
+        {dialog.kind !== 'attach' && noLongerListed && <Alert color="yellow" role="status">This attachment is no longer listed. Refresh the inventory before choosing another attachment.</Alert>}
         <ErrorNotice error={change.error} />
         {uncertain && <Alert color="yellow" title="Check the attachment list">The request may have taken effect. Close this review and check the refreshed list before making another request.</Alert>}
         {change.error instanceof ApiError && change.error.code === 'loop_mounted' && <Button component={Link} to="/mounts" variant="light">Open mounts</Button>}

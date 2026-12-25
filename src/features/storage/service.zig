@@ -185,6 +185,13 @@ pub const LoopMount = struct {
     mount_path: []const u8,
 };
 
+pub const ObservedLoopMount = struct {
+    mount_path: []const u8,
+    device: []const u8,
+    fs_type: []const u8,
+    owned_name: ?[]const u8 = null,
+};
+
 pub const OwnedMountSnapshot = struct {
     name: []const u8,
     mount_path: []const u8,
@@ -198,6 +205,7 @@ pub const LoopView = struct {
     index: u32,
     read_only: bool,
     mounts: []const LoopMount = &.{},
+    observed_mounts: []const ObservedLoopMount = &.{},
 
     pub fn write(self: LoopView, json: *std.json.Stringify) !void {
         var path: ["/dev/".len + loop.name_max]u8 = undefined;
@@ -210,6 +218,7 @@ pub const LoopView = struct {
             .device_path = path[0 .. "/dev/".len + device_name.len],
             .read_only = self.read_only,
             .mounts = self.mounts,
+            .observed_mounts = self.observed_mounts,
         });
     }
 };
@@ -232,13 +241,20 @@ const LoopRecord = struct {
     image: [:0]u8,
     attachment: loop.Attachment,
 
-    fn view(self: LoopRecord, id: LoopId, image: []const u8, attached_mounts: []const LoopMount) LoopView {
+    fn view(
+        self: LoopRecord,
+        id: LoopId,
+        image: []const u8,
+        attached_mounts: []const LoopMount,
+        observed_mounts: []const ObservedLoopMount,
+    ) LoopView {
         return .{
             .id = id,
             .image = image,
             .index = self.attachment.index,
             .read_only = self.attachment.read_only,
             .mounts = attached_mounts,
+            .observed_mounts = observed_mounts,
         };
     }
 };
@@ -617,11 +633,112 @@ pub const Service = struct {
         const record: LoopRecord = .{ .image = stored_name, .attachment = attachment };
         entry.value_ptr.* = record;
         self.saveLoopState();
-        return record.view(id, filename, &.{});
+        return record.view(id, filename, &.{}, &.{});
+    }
+
+    const ResolvedObservedMount = struct {
+        mount_path: []const u8,
+        device: []const u8,
+        fs_type: []const u8,
+        mount_id: ?u64,
+        major: u32,
+        minor: u32,
+        dev_name: ?[]const u8,
+        parent_name: ?[]const u8,
+    };
+
+    fn resolveObservedMounts(self: *Service, scratch: std.mem.Allocator) ![]ResolvedObservedMount {
+        var listing = try mount_inventory.list(scratch, self.io, .{ .include_mount_ids = true });
+        defer listing.deinit(scratch);
+
+        var resolved: std.ArrayList(ResolvedObservedMount) = .empty;
+        errdefer {
+            for (resolved.items) |item| {
+                scratch.free(item.mount_path);
+                scratch.free(item.device);
+                scratch.free(item.fs_type);
+                if (item.dev_name) |name| scratch.free(name);
+                if (item.parent_name) |name| scratch.free(name);
+            }
+            resolved.deinit(scratch);
+        }
+
+        for (listing.items) |item| {
+            if (!std.mem.startsWith(u8, item.device, "/")) continue;
+            const target = mounts.inspect(item.mount_point) catch continue;
+            if (item.mount_id != null and item.mount_id.? != target.mnt_id) continue;
+            const major, const minor = if (std.mem.eql(u8, item.fs_type, "btrfs")) btrfs: {
+                var source_path: [linux.PATH_MAX]u8 = undefined;
+                const path = std.fmt.bufPrintSentinel(&source_path, "{s}", .{item.device}, 0) catch continue;
+                var source: linux.Statx = undefined;
+                if (linux.errno(linux.statx(linux.AT.FDCWD, path, 0, .{ .TYPE = true }, &source)) != .SUCCESS or
+                    !source.mask.TYPE or source.mode & linux.S.IFMT != linux.S.IFBLK)
+                    continue;
+                break :btrfs .{ source.rdev_major, source.rdev_minor };
+            } else .{ target.dev_major, target.dev_minor };
+            if (major == 0) continue;
+
+            const dev_name_buf = block.deviceName(self.io, major, minor, false) catch null;
+            const dev_name = if (dev_name_buf) |*buf|
+                try scratch.dupe(u8, std.mem.sliceTo(buf, 0))
+            else
+                null;
+            errdefer if (dev_name) |name| scratch.free(name);
+
+            const parent_name: ?[]const u8 = blk: {
+                var sys_path_buf: ["/sys/dev/block/".len + 21]u8 = undefined;
+                const sys_path = std.fmt.bufPrint(&sys_path_buf, "/sys/dev/block/{d}:{d}", .{ major, minor }) catch break :blk null;
+                const dir = std.Io.Dir.openDirAbsolute(self.io, sys_path, .{}) catch break :blk null;
+                defer dir.close(self.io);
+                var parent_buf: [linux.PATH_MAX]u8 = undefined;
+                const part = (drives.partitionLink(self.io, dir, &parent_buf) catch null) orelse break :blk null;
+                break :blk try scratch.dupe(u8, part.parent_name);
+            };
+            errdefer if (parent_name) |name| scratch.free(name);
+
+            const device = if (dev_name) |name|
+                try std.fmt.allocPrint(scratch, "/dev/{s}", .{name})
+            else
+                try scratch.dupe(u8, item.device);
+            errdefer scratch.free(device);
+
+            const mount_path = try scratch.dupe(u8, item.mount_point);
+            errdefer scratch.free(mount_path);
+            const fs_type = try scratch.dupe(u8, item.fs_type);
+            errdefer scratch.free(fs_type);
+
+            try resolved.append(scratch, .{
+                .mount_path = mount_path,
+                .device = device,
+                .fs_type = fs_type,
+                .mount_id = item.mount_id,
+                .major = major,
+                .minor = minor,
+                .dev_name = dev_name,
+                .parent_name = parent_name,
+            });
+        }
+
+        return resolved.toOwnedSlice(scratch);
     }
 
     pub fn listLoops(self: *Service, scratch: std.mem.Allocator) ![]LoopView {
         if (self.loop_root == null) return error.LoopDisabled;
+        const resolved_mounts = self.resolveObservedMounts(scratch) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => try scratch.alloc(ResolvedObservedMount, 0),
+        };
+        defer {
+            for (resolved_mounts) |item| {
+                scratch.free(item.mount_path);
+                scratch.free(item.device);
+                scratch.free(item.fs_type);
+                if (item.dev_name) |name| scratch.free(name);
+                if (item.parent_name) |name| scratch.free(name);
+            }
+            scratch.free(resolved_mounts);
+        }
+
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -635,6 +752,13 @@ pub const Service = struct {
                     scratch.free(m.mount_path);
                 }
                 scratch.free(item.mounts);
+                for (item.observed_mounts) |m| {
+                    scratch.free(m.mount_path);
+                    scratch.free(m.device);
+                    scratch.free(m.fs_type);
+                    if (m.owned_name) |name| scratch.free(name);
+                }
+                scratch.free(item.observed_mounts);
             }
             scratch.free(result);
         }
@@ -642,6 +766,10 @@ pub const Service = struct {
         while (entries.next()) |entry| {
             const record = entry.value_ptr.*;
             const loop_id = entry.key_ptr.*;
+            var loop_name_buf: [loop.name_max]u8 = undefined;
+            const loop_name = loop.name(record.attachment.index, &loop_name_buf);
+            const loop_dev: ?btrfs.Device = blockIdentity(record.attachment.fd) catch null;
+
             var attached: std.ArrayList(LoopMount) = .empty;
             errdefer {
                 for (attached.items) |m| {
@@ -650,6 +778,17 @@ pub const Service = struct {
                 }
                 attached.deinit(scratch);
             }
+            var observed: std.ArrayList(ObservedLoopMount) = .empty;
+            errdefer {
+                for (observed.items) |m| {
+                    scratch.free(m.mount_path);
+                    scratch.free(m.device);
+                    scratch.free(m.fs_type);
+                    if (m.owned_name) |name| scratch.free(name);
+                }
+                observed.deinit(scratch);
+            }
+
             var owned_it = self.owned.iterator();
             while (owned_it.next()) |owned_entry| {
                 if (owned_entry.value_ptr.loop_id) |mounted| {
@@ -664,7 +803,50 @@ pub const Service = struct {
                     }
                 }
             }
-            result[count] = record.view(loop_id, try scratch.dupe(u8, record.image), try attached.toOwnedSlice(scratch));
+
+            for (resolved_mounts) |rm| {
+                const matches_loop = (loop_dev != null and rm.major == loop_dev.?.major and rm.minor == loop_dev.?.minor) or
+                    (rm.dev_name != null and std.mem.eql(u8, rm.dev_name.?, loop_name)) or
+                    (rm.parent_name != null and std.mem.eql(u8, rm.parent_name.?, loop_name));
+                if (!matches_loop) continue;
+
+                var owned_name: ?[]const u8 = null;
+                var owned_match_it = self.owned.iterator();
+                while (owned_match_it.next()) |owned_entry| {
+                    const matched_by_id = rm.mount_id != null and
+                        owned_entry.value_ptr.mount_id != null and
+                        rm.mount_id.? == owned_entry.value_ptr.mount_id.?;
+                    var expected_buf: [linux.PATH_MAX]u8 = undefined;
+                    const expected_path = std.fmt.bufPrint(&expected_buf, "{s}/{s}", .{ self.root, owned_entry.key_ptr.* }) catch null;
+                    const matched_by_path = expected_path != null and std.mem.eql(u8, rm.mount_path, expected_path.?);
+                    if (matched_by_id or matched_by_path) {
+                        owned_name = try scratch.dupe(u8, owned_entry.key_ptr.*);
+                        break;
+                    }
+                }
+                errdefer if (owned_name) |name| scratch.free(name);
+
+                const mount_path = try scratch.dupe(u8, rm.mount_path);
+                errdefer scratch.free(mount_path);
+                const device = try scratch.dupe(u8, rm.device);
+                errdefer scratch.free(device);
+                const fs_type = try scratch.dupe(u8, rm.fs_type);
+                errdefer scratch.free(fs_type);
+
+                try observed.append(scratch, .{
+                    .mount_path = mount_path,
+                    .device = device,
+                    .fs_type = fs_type,
+                    .owned_name = owned_name,
+                });
+            }
+
+            result[count] = record.view(
+                loop_id,
+                try scratch.dupe(u8, record.image),
+                try attached.toOwnedSlice(scratch),
+                try observed.toOwnedSlice(scratch),
+            );
             count += 1;
         }
         return result;

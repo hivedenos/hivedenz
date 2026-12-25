@@ -3730,7 +3730,7 @@ components:
 
     LoopAttachment:
       type: object
-      required: [id, image, device_name, device_path, read_only, mounts]
+      required: [id, image, device_name, device_path, read_only, mounts, observed_mounts]
       properties:
         id:
           $ref: "#/components/schemas/LoopId"
@@ -3754,6 +3754,21 @@ components:
                 $ref: "#/components/schemas/Name"
               mount_path:
                 type: string
+        observed_mounts:
+          type: array
+          items:
+            type: object
+            required: [mount_path, device, fs_type, owned_name]
+            properties:
+              mount_path:
+                type: string
+              device:
+                type: string
+              fs_type:
+                type: string
+              owned_name:
+                type: string
+                nullable: true
 
     Error:
       type: object
