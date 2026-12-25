@@ -331,7 +331,7 @@ json 409 "$(mount_payload missing false false '[{"id":"transient"}]')" "$base/mo
 error_code mount_conflict
 rmdir "$work/mounts/backing"
 ro="$work/mounts/readonly"
-json 201 '{"fs_type":"mergerfs","name":"readonly","branches":[{"id":"a"},{"id":"b","mode":"RO"}],"create_policy":"ff"}' \
+json 201 '{"fs_type":"mergerfs","name":"readonly","branches":[{"id":"a"},{"id":"b","mode":"RO"}],"create_policy":"ff","read_only":true}' \
     "$base/mounts"
 jq -e --arg path "$ro" '.name == "readonly" and .mount_path == $path and .read_only and
     (.persistent | not) and (has("device_path") | not)' "$body" >/dev/null

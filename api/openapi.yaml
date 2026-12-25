@@ -1633,12 +1633,13 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [image, read_only]
+              required: [image]
               properties:
                 image:
                   $ref: "#/components/schemas/LoopImage"
                 read_only:
                   type: boolean
+                  default: false
             example: { image: ext4.img, read_only: false }
       responses:
         "201":
@@ -3487,7 +3488,7 @@ components:
         fs_type:
           $ref: "#/components/schemas/Name"
           not: {const: mergerfs}
-        read_only: {type: boolean, default: true}
+        read_only: {type: boolean, default: false}
         persistent: {type: boolean, default: false}
         subvolume_id:
           type: integer
@@ -3504,7 +3505,7 @@ components:
         fs_type: {const: mergerfs}
         branches: {$ref: "#/components/schemas/MergerfsBranchesInput"}
         create_policy: {$ref: "#/components/schemas/MergerfsCreatePolicy"}
-        read_only: {type: boolean, default: true}
+        read_only: {type: boolean, default: false}
         persistent: {type: boolean, default: false}
 
     MergerfsMountRef:
@@ -3537,7 +3538,7 @@ components:
                 $ref: "#/components/schemas/MergerfsBranchMode"
                 default: RW
         create_policy: {$ref: "#/components/schemas/MergerfsCreatePolicy"}
-        read_only: {type: boolean, default: true}
+        read_only: {type: boolean, default: false}
         persistent: {const: false, default: false}
 
     MergerfsBranchMode:

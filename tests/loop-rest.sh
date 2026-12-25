@@ -92,7 +92,6 @@ request 401 -X POST "$base/loops"
 request 401 -X DELETE "$base/loops/00000000000000000000000000000000"
 api 404 -X DELETE "$base/loops/00000000000000000000000000000000"
 api 415 --data 'image=disk.img' "$base/loops"
-json 400 '{"image":"disk.img"}' "$base/loops"
 json 400 '{"read_only":false}' "$base/loops"
 for invalid in /etc/passwd ../disk.img sub/disk.img symlink.img directory.img pipe.img; do
     json 400 "$(jq -nc --arg image "$invalid" '{image:$image,read_only:false}')" "$base/loops"
@@ -112,7 +111,7 @@ fi
 
 truncate -s 64M -- "$image"
 ln -- "$image" "$work/images/alias.img"
-json 201 '{"image":"disk.img","read_only":false}' "$base/loops"
+json 201 '{"image":"disk.img"}' "$base/loops"
 id=$(jq -er '.id | select(test("^[0-9a-f]{32}$"))' "$body")
 device=$(jq -er '.device_path | select(test("^/dev/loop[0-9]+$"))' "$body")
 name=${device##*/}

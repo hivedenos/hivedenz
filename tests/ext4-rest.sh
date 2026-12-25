@@ -265,6 +265,10 @@ for path in "$whole_path" "$part_path"; do
     jq -e '.error.code == "format_busy"' "$work/body" >/dev/null
     api 204 -X DELETE "$base/mounts/$mount_name"
     json 201 "$(jq -c 'del(.read_only)' <<<"$payload")" "$base/mounts"
+    jq -e '.read_only == false' "$work/body" >/dev/null
+    [[ $(<"$point/sentinel") == hivedenz-ext4 ]]
+    api 204 -X DELETE "$base/mounts/$mount_name"
+    json 201 "$(jq -c '.read_only = true' <<<"$payload")" "$base/mounts"
     jq -e '.read_only == true' "$work/body" >/dev/null
     [[ $(<"$point/sentinel") == hivedenz-ext4 ]]
     if (printf 'unexpected write\n' >"$point/readonly") 2>/dev/null; then

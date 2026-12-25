@@ -7,7 +7,7 @@ const Request = struct {
     device_name: Present([]const u8) = .{},
     name: JsonString,
     fs_type: JsonString,
-    read_only: bool = true,
+    read_only: bool = false,
     persistent: bool = false,
     subvolume_id: SubvolumeId = .{},
     branches: Present([]const BranchInput) = .{},

@@ -5,7 +5,7 @@ const errors = @import("../../errors.zig");
 
 const AttachRequest = struct {
     image: []const u8,
-    read_only: bool,
+    read_only: bool = false,
 };
 
 pub fn attach(app: *App, req: *httpz.Request, res: *httpz.Response) !void {

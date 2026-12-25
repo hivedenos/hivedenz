@@ -821,7 +821,7 @@ function MountDialog({ initialDevice, close }: { initialDevice: string | null; c
   const [device, setDevice] = useState(initialDevice);
   const [fs, setFs] = useState<string | null>(null);
   const [name, setName] = useState('');
-  const [readOnly, setReadOnly] = useState(true);
+  const [readOnly, setReadOnly] = useState(false);
   const [persistent, setPersistent] = useState(false);
   const [subvolume, setSubvolume] = useState('');
   const [review, setReview] = useState<{ body: MountRequest; path: string; image?: string }>();
@@ -1174,7 +1174,7 @@ function PoolDialog({ mode, mounted, configured, close }: {
   const [name, setName] = useState('');
   const [branches, setBranches] = useState<DraftBranch[]>([{ key: 0, id: '', mode: 'RW' }]);
   const [policy, setPolicy] = useState<CreatePolicy | null>(null);
-  const [readOnly, setReadOnly] = useState(true);
+  const [readOnly, setReadOnly] = useState(false);
   const [persistent, setPersistent] = useState(false);
   const [field, setField] = useState('create_policy');
   const [review, setReview] = useState(false);

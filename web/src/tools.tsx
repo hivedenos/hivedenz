@@ -56,7 +56,7 @@ export function DiskImages() {
   const queryClient = useQueryClient();
   const [dialog, setDialog] = useState<'attach' | LoopReview | null>(null);
   const [image, setImage] = useState('');
-  const [readOnly, setReadOnly] = useState(true);
+  const [readOnly, setReadOnly] = useState(false);
   const [notice, setNotice] = useState<{ release: boolean; message: string } | null>(null);
   const loops = useQuery({
     queryKey: loopKey,
@@ -133,7 +133,7 @@ export function DiskImages() {
           </Stack>
           <Group gap="xs">
             <Button variant="default" onClick={() => { void loops.refetch(); void loopImages.refetch(); }} loading={loops.isFetching || loopImages.isFetching}>Refresh</Button>
-            <Button onClick={() => { setImage(availableImages[0]?.name ?? ''); setReadOnly(true); open('attach'); }} disabled={!live || busy}>Attach existing image</Button>
+            <Button onClick={() => { setImage(availableImages[0]?.name ?? ''); setReadOnly(false); open('attach'); }} disabled={!live || busy}>Attach existing image</Button>
           </Group>
         </Group>
         <ReadState pending={loops.isPending} error={loops.error} fetchStatus={online ? loops.fetchStatus : 'paused'} retry={() => void loops.refetch()} />
@@ -176,7 +176,7 @@ export function DiskImages() {
               <Table.Td><Text fw={600} size="sm" style={{ overflowWrap: 'anywhere' }}>{item.name}</Text></Table.Td>
               <Table.Td><Text size="sm">{exactBytes(item.size_bytes)}</Text></Table.Td>
               <Table.Td><Button size="xs" variant="light" disabled={!live || busy}
-                onClick={() => { setImage(item.name); setReadOnly(true); open({ kind: 'attach', image: item.name, sizeBytes: item.size_bytes, readOnly: true }); }}
+                onClick={() => { setImage(item.name); setReadOnly(false); open({ kind: 'attach', image: item.name, sizeBytes: item.size_bytes, readOnly: false }); }}
                 aria-label={`Attach ${item.name}`}>Attach</Button></Table.Td>
             </Table.Tr>)}</Table.Tbody>
           </Table>

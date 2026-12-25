@@ -22,7 +22,7 @@ pub const MergerfsMountOptions = struct {
         mounted: []const MergerfsMountedBranch,
     },
     create_policy: ?[]const u8 = null,
-    read_only: bool = true,
+    read_only: bool = false,
     persistent: bool = false,
 };
 
@@ -77,7 +77,7 @@ pub const MountOptions = struct {
     device_name: []const u8,
     name: []const u8,
     fs_type: []const u8,
-    read_only: bool = true,
+    read_only: bool = false,
     persistent: bool = false,
     subvolume_id: ?u64 = null,
 };
