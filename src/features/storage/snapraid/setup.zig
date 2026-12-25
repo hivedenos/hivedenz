@@ -303,6 +303,82 @@ pub fn prepare(service: *storage.Service, a: A, input: Request) !Plan {
     return .{ .definition = definition, .targets = targets, .review = review, .digest = digest, .snapshot = snapshot };
 }
 
+pub const UpdateTargetRequest = struct {
+    id: ?Text = null,
+    disk_id: Text,
+    uuid: Text,
+    mountpoint: [:0]const u8,
+    data: ?[:0]const u8 = null,
+    parity: ?[:0]const u8 = null,
+    content: ?[:0]const u8 = null,
+};
+
+fn ensureTargetMutable(service: *storage.Service, a: A, target_id: Text) !t.Target {
+    try paths.validateName(target_id);
+    const existing = for (service.snapraid_targets) |target| {
+        if (sr.equal(target.id, target_id)) break target;
+    } else return error.SnapraidNotFound;
+    if (!service.snapraid_catalog.containsOwn(target_id)) return error.SnapraidForbidden;
+
+    for (service.snapraid_slots) |slot| {
+        sr.lock(service.io, slot);
+        defer sr.unlock(service.io, slot);
+        const j = try sr.Journal.load(a, service.snapraid_root, slot);
+        if (!j.state.stable()) return error.SnapraidConflict;
+        if (j.state.member) |member| if (sr.equal(member, target_id)) return error.SnapraidConflict;
+        if (j.state.replacement) |rep| if (sr.equal(rep, target_id)) return error.SnapraidConflict;
+        if (try host.read(a, slot.config_path)) |bytes| {
+            const def = try engine.parse(a, bytes, service.snapraid_targets);
+            if (sr.uses(def, target_id)) return error.SnapraidConflict;
+        }
+    }
+    return existing;
+}
+
+pub fn updateTarget(service: *storage.Service, a: A, target_id: Text, input: UpdateTargetRequest) !void {
+    const existing = try ensureTargetMutable(service, a, target_id);
+    const updated: t.Target = .{
+        .id = input.id orelse target_id,
+        .disk_id = input.disk_id,
+        .uuid = input.uuid,
+        .retired_disk_id = existing.retired_disk_id,
+        .replacement_min_bytes = existing.replacement_min_bytes,
+        .mountpoint = input.mountpoint,
+        .data = input.data,
+        .parity = input.parity,
+        .content = input.content,
+    };
+    var snapshot: ?catalog.Snapshot = service.snapraid_catalog.prepareUpdate(
+        service.allocator,
+        a,
+        service.snapraid_root,
+        service.snapraid_slots,
+        target_id,
+        updated,
+    ) catch |err| switch (err) {
+        error.InvalidConfiguration, error.InvalidName => return error.InvalidSnapraidConfig,
+        else => return err,
+    };
+    errdefer if (snapshot) |*s| s.deinit();
+    try service.saveSnapraidCatalog(a, &snapshot);
+}
+
+pub fn removeTarget(service: *storage.Service, a: A, target_id: Text) !void {
+    _ = try ensureTargetMutable(service, a, target_id);
+    var snapshot: ?catalog.Snapshot = service.snapraid_catalog.prepareRemove(
+        service.allocator,
+        a,
+        service.snapraid_root,
+        service.snapraid_slots,
+        target_id,
+    ) catch |err| switch (err) {
+        error.InvalidConfiguration, error.InvalidName => return error.InvalidSnapraidConfig,
+        else => return err,
+    };
+    errdefer if (snapshot) |*s| s.deinit();
+    try service.saveSnapraidCatalog(a, &snapshot);
+}
+
 test "snapraid setup confines role paths to the reviewed mount" {
     var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer scratch.deinit();

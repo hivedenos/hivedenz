@@ -212,17 +212,117 @@ function DefinitionView({ value }: { value?: Definition }) {
 }
 
 function Targets({ values }: { values: Target[] }) {
+  const { client, request } = useStorage();
+  const queryClient = useQueryClient();
+  const [editing, setEditing] = useState<Target | null>(null);
+  const [removing, setRemoving] = useState<Target | null>(null);
+  const [targetId, setTargetId] = useState('');
+  const [diskId, setDiskId] = useState('');
+  const [uuid, setUuid] = useState('');
+  const [mountpoint, setMountpoint] = useState('');
+  const [dataPath, setDataPath] = useState('');
+  const [parityPath, setParityPath] = useState('');
+  const [contentPath, setContentPath] = useState('');
+
+  const openEdit = (target: Target) => {
+    setEditing(target);
+    setTargetId(target.id);
+    setDiskId(target.disk_id);
+    setUuid(target.uuid);
+    setMountpoint(target.mountpoint);
+    setDataPath(target.data_path ?? '');
+    setParityPath(target.parity_path ?? '');
+    setContentPath(target.content_path ?? '');
+  };
+
+  const update = useMutation({
+    mutationFn: async (target: Target) => {
+      await request(client.PATCH('/storage/snapraid/targets/{id}', {
+        params: { path: { id: target.id } },
+        body: {
+          ...(targetId.trim() && targetId.trim() !== target.id ? { id: targetId.trim() } : {}),
+          disk_id: diskId.trim(),
+          uuid: uuid.trim(),
+          mountpoint: mountpoint.trim(),
+          data: dataPath.trim() || null,
+          parity: parityPath.trim() || null,
+          content: contentPath.trim() || null,
+        },
+      }));
+    },
+    onSuccess: () => {
+      setEditing(null);
+      void queryClient.invalidateQueries({ queryKey: ['storage'] });
+    },
+  });
+
+  const remove = useMutation({
+    mutationFn: async (target: Target) => {
+      await request(client.DELETE('/storage/snapraid/targets/{id}', {
+        params: { path: { id: target.id } },
+      }));
+    },
+    onSuccess: () => {
+      setRemoving(null);
+      void queryClient.invalidateQueries({ queryKey: ['storage'] });
+    },
+  });
+
   if (!values.length) return <Text c="dimmed" size="sm">No physical targets are provisioned.</Text>;
-  return <Table.ScrollContainer minWidth={650}><Table>
-    <Table.Thead><Table.Tr>{['Target', 'Physical disk / UUID', 'Approved roles', 'Mount and capacity', 'Arrays'].map((col) => <Table.Th key={col} scope="col">{col}</Table.Th>)}</Table.Tr></Table.Thead>
-    <Table.Tbody>{values.map((target) => <Table.Tr key={target.id}>
-      <Table.Td><Code>{target.id}</Code></Table.Td>
-      <Table.Td><Text size="sm">{target.disk_id}</Text><Code>{target.uuid}</Code></Table.Td>
-      <Table.Td>{(['data', 'parity', 'content'] as const).filter((role) => target[role]).join(', ') || '—'}</Table.Td>
-      <Table.Td>{target.mounted ? <>Mounted<br />{bytes(target.available_bytes)} free of {bytes(target.total_bytes)}</> : 'Not observed mounted'}</Table.Td>
-      <Table.Td>{target.arrays.join(', ') || 'No active references'}</Table.Td>
-    </Table.Tr>)}</Table.Tbody>
-  </Table></Table.ScrollContainer>;
+  return <>
+    <Table.ScrollContainer minWidth={720}><Table>
+      <Table.Thead><Table.Tr>{['Target', 'Physical disk / UUID', 'Approved roles', 'Mount and capacity', 'Arrays', 'Actions'].map((col) => <Table.Th key={col} scope="col">{col}</Table.Th>)}</Table.Tr></Table.Thead>
+      <Table.Tbody>{values.map((target) => {
+        const locked = !target.editable || target.arrays.length > 0;
+        const lockReason = !target.editable
+          ? 'Configured in host configuration'
+          : target.arrays.length > 0
+            ? 'Referenced by an array'
+            : undefined;
+        return <Table.Tr key={target.id}>
+          <Table.Td><Code>{target.id}</Code></Table.Td>
+          <Table.Td><Text size="sm">{target.disk_id}</Text><Code>{target.uuid}</Code></Table.Td>
+          <Table.Td>{(['data', 'parity', 'content'] as const).filter((role) => target[role]).join(', ') || '—'}</Table.Td>
+          <Table.Td>{target.mounted ? <>Mounted<br />{bytes(target.available_bytes)} free of {bytes(target.total_bytes)}</> : <><Text size="sm">Not observed mounted</Text><Code>{target.mountpoint}</Code></>}</Table.Td>
+          <Table.Td>{target.arrays.join(', ') || 'No active references'}</Table.Td>
+          <Table.Td>
+            <Group gap="xs" wrap="nowrap">
+              <Button size="xs" variant="default" disabled={locked} title={lockReason} onClick={() => { update.reset(); openEdit(target); }}>Edit</Button>
+              <Button size="xs" variant="light" color="red" disabled={locked} title={lockReason} onClick={() => { remove.reset(); setRemoving(target); }}>Remove</Button>
+            </Group>
+          </Table.Td>
+        </Table.Tr>;
+      })}</Table.Tbody>
+    </Table></Table.ScrollContainer>
+
+    <Modal opened={editing != null} onClose={() => setEditing(null)} title={editing ? `Edit target ${editing.id}` : 'Edit target'}>
+      {editing && <Stack gap="sm">
+        <TextInput label="Target ID" value={targetId} onChange={(e) => setTargetId(e.currentTarget.value)} disabled={update.isPending} />
+        <TextInput label="Physical disk ID" value={diskId} onChange={(e) => setDiskId(e.currentTarget.value)} disabled={update.isPending} />
+        <TextInput label="Filesystem UUID" value={uuid} onChange={(e) => setUuid(e.currentTarget.value)} disabled={update.isPending} />
+        <TextInput label="Mountpoint" value={mountpoint} onChange={(e) => setMountpoint(e.currentTarget.value)} disabled={update.isPending} />
+        <TextInput label="Data path (optional)" placeholder="Leave blank to clear" value={dataPath} onChange={(e) => setDataPath(e.currentTarget.value)} disabled={update.isPending} />
+        <TextInput label="Parity path (optional)" placeholder="Leave blank to clear" value={parityPath} onChange={(e) => setParityPath(e.currentTarget.value)} disabled={update.isPending} />
+        <TextInput label="Content path (optional)" placeholder="Leave blank to clear" value={contentPath} onChange={(e) => setContentPath(e.currentTarget.value)} disabled={update.isPending} />
+        {update.error && <ErrorNotice error={update.error} />}
+        <Group justify="flex-end">
+          <Button variant="default" onClick={() => setEditing(null)} disabled={update.isPending}>Cancel</Button>
+          <Button loading={update.isPending} onClick={() => update.mutate(editing)}>Save changes</Button>
+        </Group>
+      </Stack>}
+    </Modal>
+
+    <Modal opened={removing != null} onClose={() => setRemoving(null)} title={removing ? `Remove target ${removing.id}` : 'Remove target'}>
+      {removing && <Stack gap="sm">
+        <Text size="sm">Remove the SnapRAID target reservation for <Code>{removing.id}</Code> (<Code>{removing.mountpoint}</Code>)? Files on disk are not deleted.</Text>
+        {remove.error && <ErrorNotice error={remove.error} />}
+        <Group justify="flex-end">
+          <Button variant="default" onClick={() => setRemoving(null)} disabled={remove.isPending}>Cancel</Button>
+          <Button color="red" loading={remove.isPending} onClick={() => remove.mutate(removing)}>Remove reservation</Button>
+        </Group>
+      </Stack>}
+    </Modal>
+  </>;
 }
 
 function Observation({ instance, detail, pending, error, retry }: {

@@ -134,6 +134,66 @@ pub const Catalog = struct {
         return Snapshot.parse(gpa, self.base, raw, root, slots, self.discovered);
     }
 
+    pub fn containsOwn(self: *const Catalog, target_id: []const u8) bool {
+        const registered = if (self.snapshot) |snapshot| snapshot.own else return false;
+        for (registered) |entry| {
+            if (std.mem.eql(u8, entry.id, target_id)) return true;
+        }
+        return false;
+    }
+
+    pub fn prepareUpdate(
+        self: *const Catalog,
+        gpa: A,
+        scratch: A,
+        root: [:0]const u8,
+        slots: []const t.Slot,
+        target_id: []const u8,
+        updated: t.Target,
+    ) !Snapshot {
+        const registered = if (self.snapshot) |snapshot| snapshot.own else return error.SnapraidNotFound;
+        const next = try scratch.alloc(t.Target, registered.len);
+        var found = false;
+        for (registered, next) |entry, *out| {
+            if (std.mem.eql(u8, entry.id, target_id)) {
+                out.* = updated;
+                found = true;
+            } else {
+                out.* = entry;
+            }
+        }
+        if (!found) return error.SnapraidNotFound;
+        const raw = try std.json.Stringify.valueAlloc(scratch, Document{ .version = 1, .targets = next }, .{});
+        return Snapshot.parse(gpa, self.base, raw, root, slots, self.discovered);
+    }
+
+    pub fn prepareRemove(
+        self: *const Catalog,
+        gpa: A,
+        scratch: A,
+        root: [:0]const u8,
+        slots: []const t.Slot,
+        target_id: []const u8,
+    ) !Snapshot {
+        const registered = if (self.snapshot) |snapshot| snapshot.own else return error.SnapraidNotFound;
+        if (registered.len == 0) return error.SnapraidNotFound;
+        const next = try scratch.alloc(t.Target, registered.len - 1);
+        var count: usize = 0;
+        var found = false;
+        for (registered) |entry| {
+            if (!found and std.mem.eql(u8, entry.id, target_id)) {
+                found = true;
+                continue;
+            }
+            if (count == next.len) return error.SnapraidNotFound;
+            next[count] = entry;
+            count += 1;
+        }
+        if (!found) return error.SnapraidNotFound;
+        const raw = try std.json.Stringify.valueAlloc(scratch, Document{ .version = 1, .targets = next }, .{});
+        return Snapshot.parse(gpa, self.base, raw, root, slots, self.discovered);
+    }
+
     pub fn write(self: *const Catalog, a: A, root: [:0]const u8, pending: *const Snapshot) !void {
         const dir = try directory(a, root);
         try host.initRoot(dir);
@@ -192,4 +252,40 @@ test "snapraid setup catalog survives restart and never overrides explicit reser
     try std.testing.expectEqualStrings(registered.data.?, restored.snapshot.?.effective[0].data.?);
     var explicit: Catalog = .{ .base = &.{registered} };
     try std.testing.expectError(error.SnapraidConflict, explicit.load(a, io, root, &.{}));
+}
+
+test "snapraid setup catalog supports updating and removing registered targets" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+
+    const first: t.Target = .{ .id = "data1", .disk_id = "wwn-a", .uuid = "uuid-a", .mountpoint = "/mnt/data1", .data = "/mnt/data1/files" };
+    const second: t.Target = .{ .id = "parity1", .disk_id = "wwn-b", .uuid = "uuid-b", .mountpoint = "/mnt/parity1", .parity = "/mnt/parity1/snapraid.parity" };
+    var cat: Catalog = .{};
+    defer cat.deinit();
+    const s1 = try cat.prepare(a, scratch.allocator(), root, &.{}, &.{ first, second });
+    try cat.write(scratch.allocator(), root, &s1);
+    cat.install(s1);
+
+    try std.testing.expect(cat.containsOwn("data1"));
+    try std.testing.expect(!cat.containsOwn("missing"));
+
+    const edited: t.Target = .{ .id = "data1", .disk_id = "wwn-a-new", .uuid = "uuid-a", .mountpoint = "/mnt/data1", .data = "/mnt/data1/media", .content = "/mnt/data1/snapraid.content" };
+    const s2 = try cat.prepareUpdate(a, scratch.allocator(), root, &.{}, "data1", edited);
+    try cat.write(scratch.allocator(), root, &s2);
+    cat.install(s2);
+    try std.testing.expectEqualStrings("wwn-a-new", cat.snapshot.?.effective[0].disk_id);
+    try std.testing.expectEqualStrings("/mnt/data1/snapraid.content", cat.snapshot.?.effective[0].content.?);
+
+    const s3 = try cat.prepareRemove(a, scratch.allocator(), root, &.{}, "data1");
+    try cat.write(scratch.allocator(), root, &s3);
+    cat.install(s3);
+    try std.testing.expectEqual(@as(usize, 1), cat.snapshot.?.effective.len);
+    try std.testing.expectEqualStrings("parity1", cat.snapshot.?.effective[0].id);
+    try std.testing.expectError(error.SnapraidNotFound, cat.prepareRemove(a, scratch.allocator(), root, &.{}, "data1"));
 }

@@ -40,3 +40,18 @@ pub fn apply(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     res.header("Cache-Control", "no-store");
     try res.json(.{ .id = input.id, .definition = plan.definition }, .{ .emit_null_optional_fields = false });
 }
+
+pub fn updateTarget(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    const id = req.param("id") orelse return error.InvalidRequest;
+    const input = try mount.parseJson(setup.UpdateTargetRequest, req);
+    try setup.updateTarget(&app.storage, req.arena, id, input);
+    res.header("Cache-Control", "no-store");
+    res.status = 204;
+}
+
+pub fn removeTarget(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    const id = req.param("id") orelse return error.InvalidRequest;
+    try setup.removeTarget(&app.storage, req.arena, id);
+    res.header("Cache-Control", "no-store");
+    res.status = 204;
+}

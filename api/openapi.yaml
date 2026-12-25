@@ -2149,18 +2149,57 @@ paths:
                     type: array
                     items:
                       type: object
-                      required: [id, disk_id, uuid, mounted, total_bytes, available_bytes, data, parity, content, arrays]
+                      required: [id, disk_id, uuid, mountpoint, mounted, total_bytes, available_bytes, data, parity, content, data_path, parity_path, content_path, editable, arrays]
                       properties:
                         id: {$ref: "#/components/schemas/Name"}
                         disk_id: {type: string}
                         uuid: {type: string}
+                        mountpoint: {type: string}
                         mounted: {type: boolean}
                         data: {type: boolean, description: Approved data directory configured.}
                         parity: {type: boolean, description: Approved parity file configured.}
                         content: {type: boolean, description: Approved content file configured.}
+                        data_path: {type: [string, "null"]}
+                        parity_path: {type: [string, "null"]}
+                        content_path: {type: [string, "null"]}
+                        editable: {type: boolean, description: True when persisted in setup catalog and removable/editable via API.}
                         arrays: {type: array, items: {type: string}, description: Array IDs currently referencing the target.}
                         total_bytes: {type: [integer, "null"], minimum: 0}
                         available_bytes: {type: [integer, "null"], minimum: 0}
+        default: {$ref: "#/components/responses/Error"}
+
+  /storage/snapraid/targets/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: {$ref: "#/components/schemas/Name"}
+    patch:
+      operationId: updateSnapraidTarget
+      description: Update a registered physical target in the setup catalog when not referenced by any array.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [disk_id, uuid, mountpoint]
+              properties:
+                id: {$ref: "#/components/schemas/Name"}
+                disk_id: {type: string}
+                uuid: {type: string}
+                mountpoint: {type: string}
+                data: {type: [string, "null"]}
+                parity: {type: [string, "null"]}
+                content: {type: [string, "null"]}
+      responses:
+        "204": {description: Target updated.}
+        default: {$ref: "#/components/responses/Error"}
+    delete:
+      operationId: removeSnapraidTarget
+      description: Remove a registered physical target from the setup catalog when not referenced by any array.
+      responses:
+        "204": {description: Target removed.}
         default: {$ref: "#/components/responses/Error"}
 
   /storage/snapraid/setup-candidates:

@@ -70,6 +70,8 @@ pub fn register(
     const item = collection ++ "/:id";
     try router.tryGet(base ++ "/slots", arrays.slots, .{});
     try router.tryGet(base ++ "/targets", arrays.targets, .{});
+    try router.tryPatch(base ++ "/targets/:id", setup.updateTarget, .{ .dispatcher = App.dispatchSnapraidSetup });
+    try router.tryDelete(base ++ "/targets/:id", setup.removeTarget, .{ .dispatcher = App.dispatchSnapraidSetup });
     try router.tryGet(base ++ "/setup-candidates", setup.candidates, .{});
     try router.tryPost(base ++ "/setup-previews", setup.preview, .{});
     try router.tryPost(base ++ "/setup", setup.apply, .{ .dispatcher = App.dispatchSnapraidSetup });

@@ -38,7 +38,23 @@ pub fn slots(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     try res.json(.{ .items = items }, .{});
 }
 pub fn targets(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
-    const Item = struct { id: Text, disk_id: Text, uuid: Text, mounted: bool, total_bytes: ?u64, available_bytes: ?u64, data: bool, parity: bool, content: bool, arrays: []const Text };
+    const Item = struct {
+        id: Text,
+        disk_id: Text,
+        uuid: Text,
+        mountpoint: Text,
+        mounted: bool,
+        total_bytes: ?u64,
+        available_bytes: ?u64,
+        data: bool,
+        parity: bool,
+        content: bool,
+        data_path: ?Text,
+        parity_path: ?Text,
+        content_path: ?Text,
+        editable: bool,
+        arrays: []const Text,
+    };
     const items = try req.arena.alloc(Item, app.storage.snapraid_targets.len);
     const memberships = try req.arena.alloc(std.ArrayList(Text), items.len);
     @memset(memberships, .empty);
@@ -51,7 +67,23 @@ pub fn targets(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     }
     for (app.storage.snapraid_targets, items, memberships) |target, *item, ids| {
         const info = host.inspect(target) catch null;
-        item.* = .{ .id = target.id, .disk_id = target.disk_id, .uuid = target.uuid, .mounted = info != null, .total_bytes = if (info) |v| v.total_bytes else null, .available_bytes = if (info) |v| v.available_bytes else null, .data = target.data != null, .parity = target.parity != null, .content = target.content != null, .arrays = ids.items };
+        item.* = .{
+            .id = target.id,
+            .disk_id = target.disk_id,
+            .uuid = target.uuid,
+            .mountpoint = target.mountpoint,
+            .mounted = info != null,
+            .total_bytes = if (info) |v| v.total_bytes else null,
+            .available_bytes = if (info) |v| v.available_bytes else null,
+            .data = target.data != null,
+            .parity = target.parity != null,
+            .content = target.content != null,
+            .data_path = target.data,
+            .parity_path = target.parity,
+            .content_path = target.content,
+            .editable = app.storage.snapraid_catalog.containsOwn(target.id),
+            .arrays = ids.items,
+        };
     }
     try res.json(.{ .items = items }, .{});
 }
