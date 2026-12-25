@@ -596,6 +596,14 @@ fn readDiskId(io: std.Io, dir: Dir, target: *Target) !void {
     target.wwn = try optionalText(io, dir, &.{ "wwid", "device/wwid" });
     target.serial = try optionalText(io, dir, &.{ "serial", "device/serial" });
     target.disk_id = if (target.wwn[0] != 0) target.wwn else target.serial;
+    if (target.disk_id[0] == 0) {
+        const backing = try optionalText(io, dir, &.{"loop/backing_file"});
+        const backing_slice = std.mem.sliceTo(&backing, 0);
+        if (backing_slice.len > 0 and backing_slice.len <= target.disk_id.len - 1 - "loop:".len) {
+            setLoopDiskId(&target.disk_id, backing_slice);
+            target.serial = target.disk_id;
+        }
+    }
 }
 
 fn matchesDiskId(disk: *const Target, id: []const u8) bool {
@@ -606,6 +614,7 @@ fn matchesDiskId(disk: *const Target, id: []const u8) bool {
 /// In contrast to destructive authorization, a secondary ID collision is
 /// sufficient to reserve a disk, but never sufficient to identify a member.
 pub fn findDisk(io: std.Io, id: []const u8) !KernelName {
+    const is_loop = std.mem.startsWith(u8, id, "loop:");
     const root = try Dir.openDirAbsolute(io, "/sys/block", .{ .iterate = true });
     defer root.close(io);
     var result: ?KernelName = null;
@@ -620,7 +629,11 @@ pub fn findDisk(io: std.Io, id: []const u8) !KernelName {
             return error.TargetMetadataUnavailable;
         var link: [linux.PATH_MAX]u8 = undefined;
         const n = try root.readLink(io, entry.name, &link);
-        if (!try physicalPath(link[0..n], "../devices/") or try hasEntries(dir, io, "slaves"))
+        const valid_type = if (is_loop)
+            std.mem.startsWith(u8, entry.name, "loop") and (try readDevice(io, dir)).major == 7
+        else
+            try physicalPath(link[0..n], "../devices/");
+        if (!valid_type or try hasEntries(dir, io, "slaves"))
             return error.UnsupportedTarget;
         result = try kernelName(entry.name);
     }
@@ -1771,4 +1784,30 @@ test "partition-table checks protect MBR EFI and reject unmatched partition geom
     mbr[type_offset] = 0xef;
     try file.writePositionalAll(io, &mbr, 0);
     try std.testing.expect(try primaryMbrEfi(file.handle, true));
+}
+
+test "readDiskId derives loop:<backing_file> when wwid and serial are absent" {
+    const io = std.testing.io;
+    var fixture = std.testing.tmpDir(.{});
+    defer fixture.cleanup();
+    try fixture.dir.createDirPath(io, "loop");
+    const backing = try fixture.dir.createFile(io, "loop/backing_file", .{});
+    defer backing.close(io);
+    try backing.writePositionalAll(io, "/var/lib/hivedenz/loops/disk1.img\n", 0);
+
+    var target: Target = .{};
+    try readDiskId(io, fixture.dir, &target);
+    try std.testing.expectEqualStrings("loop:/var/lib/hivedenz/loops/disk1.img", std.mem.sliceTo(&target.disk_id, 0));
+    try std.testing.expectEqualStrings("loop:/var/lib/hivedenz/loops/disk1.img", std.mem.sliceTo(&target.serial, 0));
+
+    // A managed loop image name in disk_id still matches a backing_file reservation via serial.
+    setLoopDiskId(&target.disk_id, "disk1.img");
+    const reservations: Reservations = .{ .targets = &.{.{
+        .id = "d1",
+        .disk_id = "loop:/var/lib/hivedenz/loops/disk1.img",
+        .uuid = "uuid",
+        .mountpoint = "/mnt/d1",
+        .data = "/mnt/d1/files",
+    }} };
+    try std.testing.expect(reservations.protects(&target));
 }

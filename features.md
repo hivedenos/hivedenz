@@ -279,9 +279,13 @@ active engine file. Keep its parent directory private and outside the array.
 The daemon's reported `engine_conf` must match the pinned path. Hivedenz
 does not trust returned paths as write destinations.
 
-Add the following to the existing Hivedenz startup configuration. Omit
-`snapraid_slots` and `snapraid_targets` to disable the integration. The four
-permissions default to false; grant each only where needed.
+When `snapraid_slots` is omitted and no `/etc/snapraid/*.conf` files exist yet,
+Hivedenz automatically provisions a `default` slot on `127.0.0.1:7627`
+(generating `/etc/hivedenz/default.auth`, `/etc/snapraidd/default.conf`, and
+`snapraidd@default.service`) whenever `snapraidd` is installed, so the UI
+setup wizard works without manual daemon configuration. To configure explicit
+slots instead, add the following to the Hivedenz startup configuration. The
+four permissions default to false; grant each only where needed.
 
 ```json
 {
@@ -330,8 +334,10 @@ Use the whole disk's WWID (serial only if no WWID is present), filesystem UUID
 and **exact mountpoint**. The target's optional role paths are absolute: a
 data directory, parity filename and/or content filename. Prepare the data
 directories and metadata parents first. Use independent physical filesystems
-(ext4, XFS or single-device Btrfs roots), not loop images, symlinks, stacked
-devices, subvolumes, nested mounts or the merged view of a mergerfs pool.
+(ext4, XFS or single-device Btrfs roots) — or loop-backed filesystems when
+`enable_loop_format: true` (identified by `loop:<backing_file>`) — not
+symlinks, stacked devices, subvolumes, nested mounts or the merged view of a
+mergerfs pool.
 Allow room on each parity level for the largest data filesystem, including
 filesystem overhead. Keep at least one more content copy than parity levels
 on distinct disks. Never share writable paths across instances.

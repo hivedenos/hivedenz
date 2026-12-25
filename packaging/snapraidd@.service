@@ -1,0 +1,23 @@
+[Unit]
+Description=SnapRAID Daemon (%i)
+Documentation=https://www.snapraid.it
+After=local-fs.target network-online.target
+Wants=local-fs.target network-online.target
+ConditionPathExists=/etc/snapraid/%i.conf
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/snapraidd -f -i %i -C /etc/snapraid/%i.conf -c /etc/snapraidd/%i.conf -p /run/snapraidd-%i.pid
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+Nice=19
+IOSchedulingClass=idle
+User=root
+Group=root
+NoNewPrivileges=no
+ProtectHome=no
+ProtectSystem=yes
+
+[Install]
+WantedBy=multi-user.target

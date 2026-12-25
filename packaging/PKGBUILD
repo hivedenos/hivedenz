@@ -4,8 +4,8 @@ pkgrel=1
 pkgdesc='Linux storage manager with an embedded web interface'
 arch=('x86_64' 'aarch64')
 license=('LicenseRef-NotProvided')
-depends=('glibc' 'btrfs-progs' 'curl' 'e2fsprogs' 'systemd-libs' 'util-linux-libs')
-optdepends=('mergerfs: mergerfs pool management')
+depends=('glibc' 'btrfs-progs' 'curl' 'e2fsprogs' 'snapraid' 'systemd-libs' 'util-linux-libs')
+optdepends=('mergerfs: mergerfs pool management' 'snapraid-daemon: SnapRAID daemon management')
 install=hivedenz.install
 backup=('etc/hivedenz/config.json')
 options=('!strip' '!debug')
@@ -13,6 +13,7 @@ options=('!strip' '!debug')
 package() {
     install -Dm755 "$startdir/zig-out/bin/hivedenz" "$pkgdir/usr/bin/hivedenz"
     install -Dm644 "$startdir/hivedenz.service" "$pkgdir/usr/lib/systemd/system/hivedenz.service"
+    install -Dm644 "$startdir/snapraidd@.service" "$pkgdir/usr/lib/systemd/system/snapraidd@.service"
     install -Dm644 "$startdir/config.json" "$pkgdir/etc/hivedenz/config.json"
     install -Dm755 "$startdir/generate-token" "$pkgdir/usr/lib/hivedenz/generate-token"
 }

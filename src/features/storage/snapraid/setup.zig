@@ -56,13 +56,13 @@ pub fn candidate(service: *storage.Service, a: A, item: mounts.Mount) !Candidate
         return result;
     }
     const id = item.mount_id orelse return result;
-    if (std.mem.startsWith(u8, item.device, "/dev/loop")) {
+    if (!service.enable_loop_format and std.mem.startsWith(u8, item.device, "/dev/loop")) {
         result.status = .loop_backed;
         return result;
     }
     const stat = linux_mounts.inspect(item.mount_point) catch return result;
     if (stat.mnt_id != id) return result;
-    if (stat.dev_major == 7) { // LOOP_MAJOR, including partitions on a loop device.
+    if (!service.enable_loop_format and stat.dev_major == 7) { // LOOP_MAJOR, including partitions on a loop device.
         result.status = .loop_backed;
         return result;
     }
@@ -321,4 +321,35 @@ test "snapraid setup rejects parity and content exposure through live pool branc
     try checkPools(a, &.{"/mnt/d1/files"}, target);
     try std.testing.expectError(error.SnapraidProtected, checkPools(a, &.{"/mnt/d1"}, target));
     try std.testing.expectError(error.SnapraidProtected, checkPools(a, &.{"/mnt/d1/content.lock"}, target));
+}
+
+test "snapraid setup gates loop_backed status on enable_loop_format" {
+    var service: storage.Service = .{
+        .allocator = std.testing.allocator,
+        .io = std.testing.io,
+        .root = "/mnt/hivedenz",
+        .allowed_filesystems = &.{"ext4"},
+        .mergerfs_executable = null,
+        .mergerfs_branches = &.{},
+        .snapraid_slots = &.{},
+        .snapraid_targets = &.{},
+        .snapraid_root = "/var/lib/hivedenz/snapraid",
+        .loop_root = null,
+    };
+    const item: mounts.Mount = .{
+        .mount_id = 1,
+        .device = "/dev/loop0",
+        .mount_point = "/mnt/hivedenz/nonexistent-loop0",
+        .fs_type = "ext4",
+        .filesystem_root = true,
+        .capacity = .unavailable,
+    };
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+
+    service.enable_loop_format = false;
+    try std.testing.expectEqual(.loop_backed, (try candidate(&service, scratch.allocator(), item)).status);
+
+    service.enable_loop_format = true;
+    try std.testing.expectEqual(.unverified, (try candidate(&service, scratch.allocator(), item)).status);
 }

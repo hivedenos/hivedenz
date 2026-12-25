@@ -57,7 +57,8 @@ pub fn discover(allocator: std.mem.Allocator, io: std.Io, base: Config) !Discove
         cfg.mergerfs_branches = discoverMergerfsBranches(a, io, cfg.mount_root) catch &.{};
     }
 
-    // 5. Auto-discover SnapRAID slots from /etc/snapraid/*.conf if none configured.
+    // 5. Auto-discover SnapRAID slots from /etc/snapraid/*.conf if none configured,
+    //    or auto-provision a default slot when snapraidd is installed.
     if (cfg.snapraid_slots.len == 0) {
         cfg.snapraid_slots = discoverSnapraidSlots(a, io) catch &.{};
     }
@@ -285,45 +286,177 @@ fn fstabHasMountpoint(fstab_bytes: []const u8, mountpoint: []const u8) bool {
     return false;
 }
 
+fn findSnapraiddExecutable(io: std.Io) ?[:0]const u8 {
+    const candidates = [_][:0]const u8{
+        "/usr/bin/snapraidd",
+        "/bin/snapraidd",
+        "/usr/local/bin/snapraidd",
+    };
+    for (candidates) |path| {
+        if (std.Io.Dir.cwd().access(io, path, .{})) |_| {
+            return path;
+        } else |_| {}
+    }
+    return null;
+}
+
+const snapraidd_unit_template = @embedFile("../packaging/snapraidd@.service");
+
+fn extractNetAuthCredential(output: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, output, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (std.mem.startsWith(u8, line, "net_auth_credential")) {
+            return line;
+        }
+    }
+    return null;
+}
+
+fn renderSnapraiddConfig(a: std.mem.Allocator, port: u16, credential_line: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a,
+        \\sys_log_retention_days = 120
+        \\net_enabled = 1
+        \\net_port = 127.0.0.1:{d}
+        \\net_security_headers = 1
+        \\net_allowed_origin = self
+        \\net_config_full_access = 0
+        \\{s}
+        \\maintenance_schedule =
+        \\sync_threshold_deletes = 50
+        \\sync_threshold_updates = 100
+        \\
+    , .{ port, credential_line });
+}
+
+fn ensurePrivateFile(io: std.Io, path: [:0]const u8, contents: []const u8) !void {
+    const file = std.Io.Dir.cwd().createFile(io, path, .{
+        .exclusive = true,
+        .permissions = .fromMode(0o600),
+    }) catch |err| switch (err) {
+        error.PathAlreadyExists => return,
+        else => return err,
+    };
+    defer file.close(io);
+    try file.writeStreamingAll(io, contents);
+}
+
+fn ensureSnapraiddUnit(a: std.mem.Allocator, io: std.Io) void {
+    const unit_paths = [_][:0]const u8{
+        "/usr/lib/systemd/system/snapraidd@.service",
+        "/etc/systemd/system/snapraidd@.service",
+    };
+    for (unit_paths) |path| {
+        if (std.Io.Dir.cwd().access(io, path, .{})) |_| return else |_| {}
+    }
+    std.Io.Dir.cwd().createDirPath(io, "/etc/systemd/system") catch return;
+    const file = std.Io.Dir.cwd().createFile(io, "/etc/systemd/system/snapraidd@.service", .{
+        .exclusive = true,
+        .permissions = .fromMode(0o644),
+    }) catch return;
+    defer file.close(io);
+    file.writeStreamingAll(io, snapraidd_unit_template) catch return;
+    _ = std.process.run(a, io, .{
+        .argv = &.{ "systemctl", "daemon-reload" },
+        .stdout_limit = .limited(1024),
+        .stderr_limit = .limited(4096),
+    }) catch {};
+}
+
+fn provisionDefaultSnapraidSlot(a: std.mem.Allocator, io: std.Io) ![]const snapraid.Slot {
+    const exe = findSnapraiddExecutable(io) orelse return &.{};
+    try std.Io.Dir.cwd().createDirPath(io, "/etc/snapraid");
+    try std.Io.Dir.cwd().createDirPath(io, "/etc/snapraidd");
+    try std.Io.Dir.cwd().createDirPath(io, "/etc/hivedenz");
+
+    const auth_path: [:0]const u8 = "/etc/hivedenz/default.auth";
+    if (std.Io.Dir.cwd().access(io, auth_path, .{})) |_| {} else |_| {
+        var raw: [16]u8 = undefined;
+        try io.randomSecure(&raw);
+        const hex = std.fmt.bytesToHex(raw, .lower);
+        const auth_line = try std.fmt.allocPrint(a, "hivedenz:{s}\n", .{hex});
+        try ensurePrivateFile(io, auth_path, auth_line);
+    }
+
+    const daemon_conf_path: [:0]const u8 = "/etc/snapraidd/default.conf";
+    if (std.Io.Dir.cwd().access(io, daemon_conf_path, .{})) |_| {} else |_| {
+        var auth_buf: [256]u8 = undefined;
+        const auth_raw = try std.Io.Dir.cwd().readFile(io, auth_path, &auth_buf);
+        const credentials = std.mem.trim(u8, auth_raw, " \t\r\n");
+        const gen = try std.process.run(a, io, .{
+            .argv = &.{ exe, "-g", credentials },
+            .stdout_limit = .limited(4096),
+            .stderr_limit = .limited(4096),
+        });
+        if (gen.term != .exited or gen.term.exited != 0) return error.SnapraiddProvisionFailed;
+        const cred_line = extractNetAuthCredential(gen.stdout) orelse return error.SnapraiddProvisionFailed;
+        const conf_body = try renderSnapraiddConfig(a, 7627, cred_line);
+        try ensurePrivateFile(io, daemon_conf_path, conf_body);
+    }
+
+    ensureSnapraiddUnit(a, io);
+    std.log.info("Auto-provisioned default SnapRAID daemon slot 'default' on 127.0.0.1:7627", .{});
+
+    const slots = try a.alloc(snapraid.Slot, 1);
+    slots[0] = .{
+        .id = "default",
+        .config_path = "/etc/snapraid/default.conf",
+        .origin = "http://127.0.0.1:7627",
+        .credentials_file = auth_path,
+        .unit = "snapraidd@default.service",
+        .allow_management = true,
+        .allow_jobs = true,
+        .allow_settings = true,
+        .allow_recovery = false,
+    };
+    return slots;
+}
+
 fn discoverSnapraidSlots(a: std.mem.Allocator, io: std.Io) ![]const snapraid.Slot {
     var slots: std.ArrayList(snapraid.Slot) = .empty;
-    var dir = std.Io.Dir.openDirAbsolute(io, "/etc/snapraid", .{ .iterate = true }) catch return &.{};
-    defer dir.close(io);
+    var maybe_dir: ?std.Io.Dir = std.Io.Dir.openDirAbsolute(io, "/etc/snapraid", .{ .iterate = true }) catch null;
+    if (maybe_dir) |*dir| {
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (slots.items.len >= 16) break;
+            if (entry.kind != .file) continue;
+            if (!std.mem.endsWith(u8, entry.name, ".conf")) continue;
+            const stem = entry.name[0 .. entry.name.len - ".conf".len];
+            if (stem.len == 0) continue;
+            storage_types.validateName(stem) catch continue;
 
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        if (slots.items.len >= 16) break;
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.name, ".conf")) continue;
-        const stem = entry.name[0 .. entry.name.len - ".conf".len];
-        if (stem.len == 0) continue;
-        storage_types.validateName(stem) catch continue;
+            const conf_path = try a.printSentinel("/etc/snapraid/{s}", .{entry.name}, 0);
+            const unit_name = try a.printSentinel("snapraidd@{s}.service", .{stem}, 0);
+            const auth_path_candidate = try a.printSentinel("/etc/hivedenz/{s}.auth", .{stem}, 0);
+            const creds_file: ?[:0]const u8 = if (std.Io.Dir.cwd().access(io, auth_path_candidate, .{})) |_|
+                auth_path_candidate
+            else |_|
+                null;
 
-        const conf_path = try a.printSentinel("/etc/snapraid/{s}", .{entry.name}, 0);
-        const unit_name = try a.printSentinel("snapraidd@{s}.service", .{stem}, 0);
-        const auth_path_candidate = try a.printSentinel("/etc/hivedenz/{s}.auth", .{stem}, 0);
-        const creds_file: ?[:0]const u8 = if (std.Io.Dir.cwd().access(io, auth_path_candidate, .{})) |_|
-            auth_path_candidate
-        else |_|
-            null;
+            const port: u16 = 7627 + @as(u16, @intCast(slots.items.len));
+            const origin = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port});
 
-        const port: u16 = 7627 + @as(u16, @intCast(slots.items.len));
-        const origin = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port});
-
-        try slots.append(a, .{
-            .id = try a.dupe(u8, stem),
-            .config_path = conf_path,
-            .origin = origin,
-            .credentials_file = creds_file,
-            .unit = unit_name,
-            .allow_management = true,
-            .allow_jobs = true,
-            .allow_settings = true,
-            .allow_recovery = false,
-        });
+            try slots.append(a, .{
+                .id = try a.dupe(u8, stem),
+                .config_path = conf_path,
+                .origin = origin,
+                .credentials_file = creds_file,
+                .unit = unit_name,
+                .allow_management = true,
+                .allow_jobs = true,
+                .allow_settings = true,
+                .allow_recovery = false,
+            });
+        }
     }
-    return slots.toOwnedSlice(a);
+    if (slots.items.len > 0) return slots.toOwnedSlice(a);
+    return provisionDefaultSnapraidSlot(a, io) catch |err| {
+        std.log.warn("Failed to auto-provision default SnapRAID slot: {s}", .{@errorName(err)});
+        return &.{};
+    };
 }
+
 
 const MountEntry = struct {
     major_minor: []const u8,
@@ -676,4 +809,27 @@ test "parseSnapraidTargets discovers data, parity, and content targets from snap
     try std.testing.expectEqualStrings("/srv/disk1/files", targets[1].data.?);
     try std.testing.expectEqualStrings("/srv/disk1/snapraid.content", targets[1].content.?);
     try std.testing.expectEqual(@as(?[:0]const u8, null), targets[1].parity);
+}
+
+test "extractNetAuthCredential and renderSnapraiddConfig format snapraidd.conf" {
+    const sample =
+        \\Generated credential line for snapraidd.conf:
+        \\
+        \\net_auth_credential = hivedenz:$argon2id$v=19$m=65536,t=3,p=1$salt$hash
+        \\
+        \\Copy the 'net_auth_credential' line above.
+    ;
+    const cred = extractNetAuthCredential(sample).?;
+    try std.testing.expectEqualStrings(
+        "net_auth_credential = hivedenz:$argon2id$v=19$m=65536,t=3,p=1$salt$hash",
+        cred,
+    );
+    try std.testing.expectEqual(@as(?[]const u8, null), extractNetAuthCredential("no credentials here"));
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const conf = try renderSnapraiddConfig(arena.allocator(), 7627, cred);
+    try std.testing.expect(std.mem.indexOf(u8, conf, "net_port = 127.0.0.1:7627\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, conf, cred) != null);
+    try std.testing.expect(std.mem.indexOf(u8, conf, "maintenance_schedule =\n") != null);
 }

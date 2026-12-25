@@ -10,6 +10,7 @@
 !packaging/generate-token
 !packaging/hivedenz.install
 !packaging/hivedenz.service
+!packaging/snapraidd@.service
 !packaging/hivedenz.spec
 !src/
 !src/**
