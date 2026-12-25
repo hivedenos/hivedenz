@@ -390,7 +390,8 @@ pub fn inspectSetup(target: t.Target) !Capacity {
 }
 
 pub fn ensureDataDirectory(target: t.Target) !void {
-    const data = try relative(target.mountpoint, target.data, false) orelse return;
+    const data = try relative(target.mountpoint, target.data, true) orelse return;
+    if (std.mem.eql(u8, std.mem.span(data), ".")) return;
     const mount = try Mount.open(target, true);
     defer _ = linux.close(mount.fd);
     if (hv_snapraid_ensure_data_dir(mount.fd, data) != 0 or

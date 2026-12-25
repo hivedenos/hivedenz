@@ -347,6 +347,9 @@ static int metadata(int root, const char *path, int *exists, uint64_t *allocated
 }
 
 static int walk_data_dir(int root, const char *data, int create, int allow_missing) {
+    if (!strcmp(data, ".")) {
+        return faccessat(root, "", X_OK | R_OK, AT_EMPTY_PATH | AT_EACCESS) ? -1 : 0;
+    }
     int cur = root;
     const char *p = data;
     while (*p) {

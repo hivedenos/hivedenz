@@ -254,7 +254,7 @@ export function SnapraidSetup({ id, open, busy, mutationKey, onClose, onSaved, o
             ref: mount.mount_ref,
             id,
             role,
-            data: role === 'data' ? 'files' : '',
+            data: role === 'data' ? '.' : '',
             parity: role === 'parity' ? defaultParityFile('1') : '',
             level: '1',
             content: 'snapraid.content',
@@ -287,15 +287,15 @@ export function SnapraidSetup({ id, open, busy, mutationKey, onClose, onSaved, o
                 const role = event.currentTarget.value as Role;
                 update(item.mount, {
                   role,
-                  data: role === 'data' ? (item.data || 'files') : '',
+                  data: role === 'data' ? (item.data || '.') : '',
                   parity: role === 'parity' ? (item.parity || defaultParityFile(item.level)) : '',
                   content: item.content || 'snapraid.content',
                 });
               }}
               disabled={blocked} />
             {item.role === 'data' && (
-              <TextInput label="Data directory" description="Folder on this mount to protect (relative path, no leading /; created automatically if missing)."
-                placeholder="files" value={item.data} onChange={(event) => update(item.mount, { data: event.currentTarget.value })} disabled={blocked} required />
+              <TextInput label="Data directory" description="Folder on this mount to protect (use . for the entire mount, or a subfolder like files; created if missing)."
+                placeholder="." value={item.data} onChange={(event) => update(item.mount, { data: event.currentTarget.value })} disabled={blocked} required />
             )}
             {item.role === 'parity' && <>
               <TextInput label="Parity file" description="Parity file path on this mount (relative path, no leading /)."

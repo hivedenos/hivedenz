@@ -148,6 +148,12 @@ fn rolePath(a: A, mountpoint: Text, relative: ?Text) !?[:0]const u8 {
     return path;
 }
 
+fn dataRolePath(a: A, mountpoint: Text, relative: ?Text) !?[:0]const u8 {
+    const name = relative orelse return null;
+    if (sr.equal(name, ".")) return try a.dupeSentinel(u8, mountpoint, 0);
+    return rolePath(a, mountpoint, name);
+}
+
 fn overlaps(a: Text, b: Text) bool {
     return paths.pathWithin(a, b) or paths.pathWithin(b, a);
 }
@@ -225,13 +231,13 @@ pub fn prepare(service: *storage.Service, a: A, input: Request) !Plan {
         if (observed.status == .already_reserved) return error.SnapraidProtected;
         if (observed.status != .eligible or !sr.equal(observed.mount_ref.?, entry.mount_ref))
             return error.SnapraidTargetMismatch;
-        const data_path = try rolePath(a, item.mount_point, entry.data);
+        const data_path = try dataRolePath(a, item.mount_point, entry.data);
         const parity_path = try rolePath(a, item.mount_point, if (entry.parity) |p| p.path else null);
         const content_path = try rolePath(a, item.mount_point, entry.content);
         if (data_path != null and parity_path != null) return error.InvalidRequest;
         if (data_path == null and parity_path == null and content_path == null) return error.InvalidRequest;
         if (data_path) |path| if (content_path) |file| {
-            if (overlaps(path, file)) return error.InvalidRequest;
+            if (paths.pathWithin(path, file)) return error.InvalidRequest;
         };
         target.* = .{
             .id = entry.id,
