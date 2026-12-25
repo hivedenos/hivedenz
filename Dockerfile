@@ -101,6 +101,7 @@ COPY packaging/hivedenz.spec packaging/config.json packaging/generate-token pack
 RUN --mount=type=cache,id=zig-fedora-${TARGETARCH},target=/root/.cache/zig \
     /opt/zig/zig build -Dcpu=baseline -Dweb=true -Doptimize=ReleaseSafe \
     && install -Dm644 hivedenz.service /src/zig-out/bin/hivedenz.service \
+    && install -Dm644 snapraidd@.service /src/zig-out/bin/snapraidd@.service \
     && install -Dm644 config.json /src/zig-out/bin/config.json \
     && install -Dm644 generate-token /src/zig-out/bin/generate-token \
     && rpmbuild -bb --define "hivedenz_version $(cat version)" --define '_rpmfilename %{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm' \
