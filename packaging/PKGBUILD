@@ -13,7 +13,6 @@ options=('!strip' '!debug')
 package() {
     install -Dm755 "$startdir/zig-out/bin/hivedenz" "$pkgdir/usr/bin/hivedenz"
     install -Dm644 "$startdir/hivedenz.service" "$pkgdir/usr/lib/systemd/system/hivedenz.service"
-    install -Dm644 "$startdir/snapraidd@.service" "$pkgdir/usr/lib/systemd/system/snapraidd@.service"
     install -Dm644 "$startdir/config.json" "$pkgdir/etc/hivedenz/config.json"
     install -Dm755 "$startdir/generate-token" "$pkgdir/usr/lib/hivedenz/generate-token"
 }
