@@ -6,6 +6,7 @@ arch=$(dpkg --print-architecture)
 root=debian/hivedenz
 install -Dm755 zig-out/bin/hivedenz "$root/usr/bin/hivedenz"
 install -Dm644 hivedenz.service "$root/usr/lib/systemd/system/hivedenz.service"
+install -Dm644 snapraidd@.service "$root/etc/systemd/system/snapraidd@.service"
 install -Dm644 config.json "$root/etc/hivedenz/config.json"
 install -Dm755 generate-token "$root/usr/lib/hivedenz/generate-token"
 mkdir -p "$root/DEBIAN" /out
@@ -31,7 +32,7 @@ Depends: ${shlibs#shlibs:Depends=}, snapraid
 Suggests: mergerfs, snapraid-daemon
 Description: Linux storage manager with an embedded web interface
 EOF
-printf '%s\n' '/etc/hivedenz/config.json' > "$root/DEBIAN/conffiles"
+printf '%s\n' '/etc/hivedenz/config.json' '/etc/systemd/system/snapraidd@.service' > "$root/DEBIAN/conffiles"
 
 cat > "$root/DEBIAN/postinst" <<'EOF'
 #!/bin/sh

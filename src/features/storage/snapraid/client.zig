@@ -336,6 +336,27 @@ pub fn binding(a: Allocator, io: std.Io, slot: t.Slot) !Value {
 
 /// Failure of one daemon does not make the entire inventory unavailable.
 pub fn capability(a: Allocator, io: std.Io, slot: t.Slot) !Value {
+    const configured = blk: {
+        std.Io.Dir.cwd().access(io, slot.config_path, .{}) catch |err| switch (err) {
+            error.FileNotFound => break :blk false,
+            else => {},
+        };
+        break :blk true;
+    };
+    if (!configured) {
+        var result: Value = .{ .object = .empty };
+        try result.object.put(a, "id", .{ .string = slot.id });
+        try result.object.put(a, "configured", .{ .bool = false });
+        try result.object.put(a, "reachable", .{ .bool = false });
+        try result.object.put(a, "compatible", .{ .bool = false });
+        try result.object.put(a, "health", .null);
+        try result.object.put(a, "observed_at", .{ .integer = std.Io.Clock.real.now(io).toSeconds() });
+        try result.object.put(a, "stale", .{ .bool = false });
+        try result.object.put(a, "error", .null);
+        try result.object.put(a, "permitted_operations", .{ .array = std.json.Array.init(a) });
+        try result.object.put(a, "recovery_enabled", .{ .bool = false });
+        return result;
+    }
     var failure: ?anyerror = null;
     const state = request(a, io, slot, .GET, "/v1/state", null) catch |err| blk: {
         if (err == error.OutOfMemory) return err;
@@ -449,4 +470,26 @@ test "snapraid oversized and deeply nested daemon responses are rejected" {
     var response: Response = .{};
     try std.testing.expectEqual(0, Response.receive("", 1, response_limit + 1, &response));
     try std.testing.expectError(error.SnapraidIncompatible, parse(std.testing.allocator, "[[[[[[[[[[[[[[[[[[[[["));
+}
+
+test "snapraid capability reports unconfigured when config_path is missing" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const slot: t.Slot = .{
+        .id = "default",
+        .config_path = "/nonexistent/snapraid/default.conf",
+        .origin = "http://127.0.0.1:1",
+    };
+    const cap = try capability(a, io, slot);
+    try std.testing.expectEqualStrings("default", cap.object.get("id").?.string);
+    try std.testing.expect(!cap.object.get("configured").?.bool);
+    try std.testing.expect(!cap.object.get("reachable").?.bool);
+    try std.testing.expect(!cap.object.get("compatible").?.bool);
+    try std.testing.expect(!cap.object.get("stale").?.bool);
+    try std.testing.expect(cap.object.get("health").? == .null);
+    try std.testing.expect(cap.object.get("error").? == .null);
+    try std.testing.expectEqual(@as(usize, 0), cap.object.get("permitted_operations").?.array.items.len);
+    try std.testing.expect(!cap.object.get("recovery_enabled").?.bool);
 }
