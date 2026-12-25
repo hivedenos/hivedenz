@@ -157,6 +157,63 @@ pub fn attach(io: std.Io, image: Image, read_only: bool) !Attachment {
     return claimWithRetry(&context, Claim.attempt);
 }
 
+pub fn findAttached(io: std.Io, identity: Identity, read_only: bool) ?Attachment {
+    var sys = std.Io.Dir.openDirAbsolute(io, "/sys/block", .{ .iterate = true }) catch return null;
+    defer sys.close(io);
+
+    var it = sys.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (!std.mem.startsWith(u8, entry.name, "loop")) continue;
+        const suffix = entry.name["loop".len..];
+        if (suffix.len == 0) continue;
+        const index = std.fmt.parseInt(u32, suffix, 10) catch continue;
+
+        var path: ["/dev/".len + name_max + 1]u8 = undefined;
+        const device_path = std.mem.printSentinel(&path, "/dev/loop{d}", .{index}, 0) catch continue;
+        const fd = openAt(linux.AT.FDCWD, device_path, .{
+            .ACCMODE = .RDWR,
+            .NOFOLLOW = true,
+            .NONBLOCK = true,
+        }) catch continue;
+
+        const candidate: Attachment = .{
+            .fd = fd,
+            .index = index,
+            .identity = identity,
+            .read_only = read_only,
+        };
+        candidate.verify() catch {
+            close(fd);
+            continue;
+        };
+        verifyBlockDevice(io, sys, fd, index) catch {
+            close(fd);
+            continue;
+        };
+        return candidate;
+    }
+    return null;
+}
+
+fn verifyBlockDevice(io: std.Io, sys: std.Io.Dir, fd: linux.fd_t, index: u32) !void {
+    const stat = try inspect(fd);
+    if (stat.mode & linux.S.IFMT != linux.S.IFBLK or stat.rdev_major != 7) {
+        return error.LoopUnavailable;
+    }
+    var path: [name_max + "/dev".len]u8 = undefined;
+    const sys_path = std.fmt.bufPrint(&path, "loop{d}/dev", .{index}) catch unreachable;
+    var text: [32]u8 = undefined;
+    const device = try sys.readFile(io, sys_path, &text);
+    var expected: [32]u8 = undefined;
+    const canonical = std.fmt.bufPrint(&expected, "{d}:{d}", .{
+        stat.rdev_major,
+        stat.rdev_minor,
+    }) catch unreachable;
+    if (!std.mem.eql(u8, std.mem.trimEnd(u8, device, "\n"), canonical)) {
+        return error.LoopUnavailable;
+    }
+}
+
 const Claim = struct {
     io: std.Io,
     sys: std.Io.Dir,
@@ -194,22 +251,7 @@ const Claim = struct {
     }
 
     fn verifyDevice(self: *const Claim, fd: linux.fd_t, index: u32) !void {
-        const stat = try inspect(fd);
-        if (stat.mode & linux.S.IFMT != linux.S.IFBLK or stat.rdev_major != 7) {
-            return error.LoopUnavailable;
-        }
-        var path: [name_max + "/dev".len]u8 = undefined;
-        const sys_path = std.fmt.bufPrint(&path, "loop{d}/dev", .{index}) catch unreachable;
-        var text: [32]u8 = undefined;
-        const device = try self.sys.readFile(self.io, sys_path, &text);
-        var expected: [32]u8 = undefined;
-        const canonical = std.fmt.bufPrint(&expected, "{d}:{d}", .{
-            stat.rdev_major,
-            stat.rdev_minor,
-        }) catch unreachable;
-        if (!std.mem.eql(u8, std.mem.trimEnd(u8, device, "\n"), canonical)) {
-            return error.LoopUnavailable;
-        }
+        return verifyBlockDevice(self.io, self.sys, fd, index);
     }
 };
 

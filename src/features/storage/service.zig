@@ -419,6 +419,7 @@ pub const Service = struct {
             .snapraid_root = config.snapraid_root,
         };
         errdefer service.deinit();
+        service.restoreLoops();
         service.adoptLoopMounts();
         return service;
     }
@@ -615,6 +616,7 @@ pub const Service = struct {
         const attachment = try loop.attach(self.io, image, read_only);
         const record: LoopRecord = .{ .image = stored_name, .attachment = attachment };
         entry.value_ptr.* = record;
+        self.saveLoopState();
         return record.view(id, filename, &.{});
     }
 
@@ -837,6 +839,7 @@ pub const Service = struct {
         try record.attachment.release();
         _ = self.loops.remove(id);
         self.allocator.free(record.image);
+        self.saveLoopState();
     }
 
     fn checkDuplicateLoop(self: *Service, identity: loop.Identity) !void {
@@ -1029,8 +1032,8 @@ pub const Service = struct {
         }
 
         self.owned.getPtr(key).?.mount_id = stat.mnt_id;
-        if (loop_id != null) {
-            self.saveLoopMountState(options.name, stat.mnt_id);
+        if (loop_id) |lid| {
+            self.saveLoopMountState(options.name, stat.mnt_id, lid);
         }
         if (options.persistent) {
             fstab.system.add(&requested.?) catch |err| {
@@ -1977,12 +1980,164 @@ pub const Service = struct {
         self.removeLoopMountState(name);
     }
 
+    const loop_state_filename = ".hivedenz-loops.json";
+    const loop_state_tmp_filename = ".hivedenz-loops.json.tmp";
+
+    const PersistedLoop = struct {
+        id: []const u8,
+        image: []const u8,
+        read_only: bool,
+    };
+
+    const PersistedLoops = struct {
+        items: []const PersistedLoop,
+    };
+
+    fn parseLoopId(text: []const u8) ?LoopId {
+        if (text.len != @sizeOf(LoopId)) return null;
+        for (text) |byte| {
+            if (!((byte >= '0' and byte <= '9') or (byte >= 'a' and byte <= 'f'))) return null;
+        }
+        return text[0..@sizeOf(LoopId)].*;
+    }
+
+    fn saveLoopState(self: *Service) void {
+        const root = self.loop_root orelse return;
+        var dir = loop.openIterableRoot(root) catch |err| {
+            std.log.warn("Unable to open loop_image_root for state update: {s}", .{@errorName(err)});
+            return;
+        };
+        defer dir.close(self.io);
+
+        if (self.loops.count() == 0) {
+            dir.deleteFile(self.io, loop_state_filename) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => std.log.warn("Unable to remove loop state file: {s}", .{@errorName(err)}),
+            };
+            return;
+        }
+
+        const items = self.allocator.alloc(PersistedLoop, self.loops.count()) catch return;
+        defer self.allocator.free(items);
+        var count: usize = 0;
+        var it = self.loops.iterator();
+        while (it.next()) |entry| {
+            items[count] = .{
+                .id = entry.key_ptr,
+                .image = entry.value_ptr.image,
+                .read_only = entry.value_ptr.attachment.read_only,
+            };
+            count += 1;
+        }
+
+        const file = dir.createFile(self.io, loop_state_tmp_filename, .{ .truncate = true }) catch |err| {
+            std.log.warn("Unable to stage loop state: {s}", .{@errorName(err)});
+            return;
+        };
+        var closed = false;
+        defer if (!closed) file.close(self.io);
+
+        var payload: std.Io.Writer.Allocating = .init(self.allocator);
+        defer payload.deinit();
+        var json: std.json.Stringify = .{ .writer = &payload.writer };
+        json.write(PersistedLoops{ .items = items[0..count] }) catch return;
+        file.writeStreamingAll(self.io, payload.written()) catch |err| {
+            std.log.warn("Unable to write loop state: {s}", .{@errorName(err)});
+            return;
+        };
+        file.close(self.io);
+        closed = true;
+        dir.rename(loop_state_tmp_filename, dir, loop_state_filename, self.io) catch |err| {
+            std.log.warn("Unable to commit loop state: {s}", .{@errorName(err)});
+            dir.deleteFile(self.io, loop_state_tmp_filename) catch {};
+        };
+    }
+
+    fn restoreLoops(self: *Service) void {
+        const root = self.loop_root orelse return;
+        var dir = loop.openIterableRoot(root) catch |err| {
+            std.log.warn("Unable to open loop_image_root for restore: {s}", .{@errorName(err)});
+            return;
+        };
+        defer dir.close(self.io);
+
+        const bytes = dir.readFileAlloc(self.io, loop_state_filename, self.allocator, .limited(256 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => {
+                std.log.warn("Unable to read loop state: {s}", .{@errorName(err)});
+                return;
+            },
+        };
+        defer self.allocator.free(bytes);
+
+        const parsed = std.json.parseFromSlice(PersistedLoops, self.allocator, bytes, .{
+            .ignore_unknown_fields = true,
+        }) catch |err| {
+            std.log.warn("Unable to parse loop state: {s}", .{@errorName(err)});
+            return;
+        };
+        defer parsed.deinit();
+
+        var pruned = false;
+        for (parsed.value.items) |item| {
+            const id = parseLoopId(item.id) orelse {
+                std.log.warn("Skipping persisted loop with invalid ID", .{});
+                pruned = true;
+                continue;
+            };
+            loop.validateImageName(item.image) catch {
+                std.log.warn("Skipping persisted loop with invalid image name '{s}'", .{item.image});
+                pruned = true;
+                continue;
+            };
+            if (self.loops.contains(id)) {
+                pruned = true;
+                continue;
+            }
+
+            const stored_name = self.allocator.dupeSentinel(u8, item.image, 0) catch continue;
+            const image = loop.Image.open(root, stored_name, item.read_only) catch |err| {
+                std.log.warn("Unable to reopen persisted loop image '{s}': {s}", .{ item.image, @errorName(err) });
+                self.allocator.free(stored_name);
+                pruned = true;
+                continue;
+            };
+            defer image.deinit();
+
+            self.checkDuplicateLoop(image.identity) catch {
+                std.log.warn("Skipping duplicate persisted loop image '{s}'", .{item.image});
+                self.allocator.free(stored_name);
+                pruned = true;
+                continue;
+            };
+
+            const attachment = loop.findAttached(self.io, image.identity, item.read_only) orelse
+                loop.attach(self.io, image, item.read_only) catch |err| {
+                    std.log.warn("Unable to reattach persisted loop image '{s}': {s}", .{ item.image, @errorName(err) });
+                    self.allocator.free(stored_name);
+                    continue;
+                };
+
+            self.loops.put(self.allocator, id, .{
+                .image = stored_name,
+                .attachment = attachment,
+            }) catch {
+                attachment.deinit();
+                self.allocator.free(stored_name);
+                continue;
+            };
+        }
+
+        if (pruned) self.saveLoopState();
+    }
+
     const LoopMountState = struct {
         name: []const u8,
         mount_id: u64,
+        loop_id: ?[]const u8 = null,
     };
 
-    fn saveLoopMountState(self: *Service, name: []const u8, mount_id: u64) void {
+    fn saveLoopMountState(self: *Service, name: []const u8, mount_id: u64, loop_id: LoopId) void {
         const state_dir = self.loop_mount_state_dir orelse return;
         var dir = std.Io.Dir.openDirAbsolute(self.io, state_dir, .{}) catch |err| {
             std.log.warn("Unable to open loop mount state dir {s}: {s}", .{ state_dir, @errorName(err) });
@@ -2002,7 +2157,7 @@ pub const Service = struct {
         var payload: std.Io.Writer.Allocating = .init(self.allocator);
         defer payload.deinit();
         var json: std.json.Stringify = .{ .writer = &payload.writer };
-        json.write(LoopMountState{ .name = name, .mount_id = mount_id }) catch return;
+        json.write(LoopMountState{ .name = name, .mount_id = mount_id, .loop_id = &loop_id }) catch return;
         file.writeStreamingAll(self.io, payload.written()) catch |err| {
             std.log.warn("Unable to write loop mount state for {s}: {s}", .{ name, @errorName(err) });
             return;
@@ -2068,8 +2223,12 @@ pub const Service = struct {
                 continue;
             }
             if (self.owned.contains(saved.name)) continue;
+            const restored_loop_id: ?LoopId = if (saved.loop_id) |raw_id| blk: {
+                const parsed_id = parseLoopId(raw_id) orelse break :blk null;
+                break :blk if (self.loops.contains(parsed_id)) parsed_id else null;
+            } else null;
             const key = self.allocator.dupe(u8, saved.name) catch continue;
-            self.owned.put(self.allocator, key, .{ .mount_id = stat.mnt_id }) catch {
+            self.owned.put(self.allocator, key, .{ .mount_id = stat.mnt_id, .loop_id = restored_loop_id }) catch {
                 self.allocator.free(key);
                 continue;
             };
@@ -2342,4 +2501,68 @@ test "listLoopImages filters by extension, regular files, and attached identity"
     try std.testing.expectEqualStrings("c.ISO", images[2].name);
     try std.testing.expectEqual(@as(u64, 4), images[2].size_bytes);
     try std.testing.expect(!images[2].attached);
+}
+
+test "saveLoopState persists attachments and restoreLoops prunes missing or invalid entries" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.img", .data = "12345" });
+    const attached_info = try loop.inspectImage(tmp.dir.handle, "a.img");
+
+    var service: Service = .{
+        .loop_root = tmp.dir.handle,
+        .loop_mount_state_dir = null,
+        .allocator = allocator,
+        .io = io,
+        .root = "/mnt/hivedenz",
+        .allowed_filesystems = &.{},
+        .mergerfs_executable = null,
+        .mergerfs_branches = &.{},
+        .snapraid_slots = &.{},
+        .snapraid_targets = &.{},
+        .snapraid_root = "/var/lib/hivedenz/snapraid",
+    };
+    defer service.loops.deinit(allocator);
+
+    const id: LoopId = "0123456789abcdef0123456789abcdef".*;
+    try service.loops.put(allocator, id, .{
+        .image = try allocator.dupeSentinel(u8, "a.img", 0),
+        .attachment = .{
+            .fd = -1,
+            .index = 0,
+            .identity = attached_info.identity,
+            .read_only = true,
+        },
+    });
+    defer allocator.free(service.loops.get(id).?.image);
+
+    service.saveLoopState();
+    const saved = try tmp.dir.readFileAlloc(io, Service.loop_state_filename, allocator, .limited(4096));
+    defer allocator.free(saved);
+    try std.testing.expect(std.mem.indexOf(u8, saved, "\"id\":\"0123456789abcdef0123456789abcdef\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved, "\"image\":\"a.img\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved, "\"read_only\":true") != null);
+
+    // State file is ignored by listLoopImages.
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const images = try service.listLoopImages(arena.allocator());
+    try std.testing.expectEqual(@as(usize, 1), images.len);
+
+    // Clearing loops and saving removes the state file.
+    allocator.free(service.loops.fetchRemove(id).?.value.image);
+    service.saveLoopState();
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, Service.loop_state_filename, .{}));
+
+    // restoreLoops prunes invalid IDs and missing images.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = Service.loop_state_filename,
+        .data = "{\"items\":[{\"id\":\"bad\",\"image\":\"a.img\",\"read_only\":false},{\"id\":\"0123456789abcdef0123456789abcdef\",\"image\":\"missing.img\",\"read_only\":false}]}",
+    });
+    service.restoreLoops();
+    try std.testing.expectEqual(@as(usize, 0), service.loops.count());
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, Service.loop_state_filename, .{}));
 }
