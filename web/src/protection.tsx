@@ -93,18 +93,25 @@ const jobHint: Record<JobName, string> = {
 const readOnlyOps = ['diff', 'check', 'refresh'] as const;
 const writeOps = ['sync', 'scrub', 'maintenance', 'undelete', 'heal'] as const;
 const settingFields = [
-  { key: 'sync_threshold_deletes', label: 'Deletion threshold', min: 1, max: 10000, scale: 0 },
-  { key: 'sync_threshold_updates', label: 'Update threshold', min: 1, max: 10000, scale: 0 },
-  { key: 'scrub_percentage', label: 'Scrub percentage', min: 0, max: 100, scale: 2 },
-  { key: 'scrub_older_than', label: 'Scrub blocks older than (days)', min: 0, max: 1000, scale: 0 },
+  { key: 'sync_threshold_deletes', label: 'Deletion threshold', min: 1, max: 10000, scale: 0, placeholder: '100', hint: 'Abort sync if more than this many files are deleted (1–10000).' },
+  { key: 'sync_threshold_updates', label: 'Update threshold', min: 1, max: 10000, scale: 0, placeholder: '100', hint: 'Abort sync if more than this many files are updated (1–10000).' },
+  { key: 'scrub_percentage', label: 'Scrub percentage', min: 0, max: 100, scale: 2, placeholder: '8', hint: 'Percentage of the array to scrub during maintenance (0–100).' },
+  { key: 'scrub_older_than', label: 'Scrub blocks older than (days)', min: 0, max: 1000, scale: 0, placeholder: '10', hint: 'Minimum block age in days before re-scrubbing (0–1000).' },
 ] as const;
 const sectionNames = { data: 'Data members', parity: 'Parity levels', content: 'Content copies', rules: 'File rules', options: 'Engine options' } as const;
 const sectionKeys = ['data', 'parity', 'content', 'rules', 'options'] as const;
 const baseKey = ['storage', 'snapraid'] as const;
 const emptyDefinition: Required<Sections> = {
-  data: [{ name: '', target_id: '' }], parity: [{ level: 1, targets: [], z_parity: false }],
+  data: [{ name: 'd1', target_id: '' }], parity: [{ level: 1, targets: [], z_parity: false }],
   content: [], rules: [], options: { snapshot: false, nohidden: false },
 };
+
+function nextDataMemberName(existing: { name: string }[]) {
+  const used = new Set(existing.map((item) => item.name.trim()));
+  let index = 1;
+  while (used.has(`d${index}`)) index++;
+  return `d${index}`;
+}
 const stable = (stage: Stage) => stage === 'active' || stage === 'external' || stage === 'archived';
 const terms = (input: string) => input.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
 const daemonTime = (time?: string) => time ? `${time.replace('T', ' ')} (daemon time)` : '—';
@@ -299,9 +306,10 @@ function SettingsEditor({ current, busy, onPreview }: { current: Settings; busy:
     setError(''); onPreview(patch);
   }}><Stack gap="sm">
     <SimpleGrid cols={{ base: 1, sm: 2 }}>
-      <TextInput label="Daily maintenance time" description="HH:MM in daemon time. Empty disables scheduling." value={edits.maintenance_schedule ?? current.maintenance_schedule ?? ''}
+      <TextInput label="Daily maintenance time" description="HH:MM in daemon time. Empty disables scheduling." placeholder="03:00" value={edits.maintenance_schedule ?? current.maintenance_schedule ?? ''}
         onChange={(event) => setEdits({ ...edits, maintenance_schedule: event.currentTarget.value })} />
-      {settingFields.map(({ key, label, scale }) => <TextInput key={key} label={label} inputMode={scale ? 'decimal' : 'numeric'} value={edits[key] ?? current[key] ?? ''}
+      {settingFields.map(({ key, label, scale, placeholder, hint }) => <TextInput key={key} label={label} description={hint} placeholder={placeholder}
+        inputMode={scale ? 'decimal' : 'numeric'} value={edits[key] ?? current[key] ?? ''}
         onChange={(event) => setEdits({ ...edits, [key]: event.currentTarget.value })} />)}
     </SimpleGrid>
     {error && <Alert color="red" role="alert">{error}</Alert>}
@@ -371,18 +379,19 @@ function DefinitionEditor({ value, sections, targets, onChange }: {
     {sections.includes('data') && <Stack gap="xs">
       <Text fw={600}>Data members</Text>
       {data.map((member, index) => <Group key={index} align="end">
-        <TextInput label={`Logical name ${index + 1}`} value={member.name} maxLength={64} onChange={(event) => {
+        <TextInput label={`Logical name ${index + 1}`} placeholder={`d${index + 1}`} value={member.name} maxLength={64} onChange={(event) => {
           const name = event.currentTarget.value;
           update('data', data.map((item, i) => i === index ? { ...item, name } : item));
         }} />
-        <NativeSelect label={`Data target ${index + 1}`} data={['', ...targetsFor(targets, 'data', member.target_id ? [member.target_id] : [])]}
+        <NativeSelect label={`Data target ${index + 1}`}
+          data={[{ value: '', label: 'Select a target' }, ...targetsFor(targets, 'data', member.target_id ? [member.target_id] : []).map((id) => ({ value: id, label: id }))]}
           value={member.target_id} onChange={(event) => {
             const target_id = event.currentTarget.value;
             update('data', data.map((item, i) => i === index ? { ...item, target_id } : item));
           }} />
         <Button type="button" variant="subtle" disabled={data.length <= 1} aria-label={`Remove data member ${index + 1}`} onClick={() => update('data', data.filter((_, i) => i !== index))}>Remove</Button>
       </Group>)}
-      <Group><Button type="button" variant="default" onClick={() => update('data', [...data, { name: '', target_id: '' }])}>Add data member</Button></Group>
+      <Group><Button type="button" variant="default" onClick={() => update('data', [...data, { name: nextDataMemberName(data), target_id: '' }])}>Add data member</Button></Group>
     </Stack>}
     {sections.includes('parity') && <Stack gap="xs">
       <Text fw={600}>Parity levels</Text>
@@ -403,7 +412,7 @@ function DefinitionEditor({ value, sections, targets, onChange }: {
     {sections.includes('content') && <MultiSelect label="Content copies" description="At least one more copy than parity levels, on independent disks."
       data={targetsFor(targets, 'content', value.content)} value={value.content} onChange={(ids) => update('content', ids)} searchable />}
     {sections.includes('rules') && <Stack gap="xs">
-      <Text fw={600}>File rules</Text><Text size="sm" c="dimmed">Rules are evaluated in the order shown.</Text>
+      <Text fw={600}>File rules</Text><Text size="sm" c="dimmed">Rules are evaluated in the order shown. Use SnapRAID patterns such as *.tmp or /lost+found/.</Text>
       {rules.map((rule, index) => <Group key={index} align="end">
         <NativeSelect label={`Rule ${index + 1}`} data={['Include', 'Exclude']} value={rule.include != null ? 'Include' : 'Exclude'}
           onChange={(event) => {
@@ -411,7 +420,7 @@ function DefinitionEditor({ value, sections, targets, onChange }: {
             const row = event.currentTarget.value === 'Include' ? { include: pattern } : { exclude: pattern };
             update('rules', rules.map((item, i) => i === index ? row : item));
           }} />
-        <TextInput label={`Pattern ${index + 1}`} value={rule.include ?? rule.exclude ?? ''} maxLength={4087}
+        <TextInput label={`Pattern ${index + 1}`} placeholder="e.g. *.tmp or /lost+found/" value={rule.include ?? rule.exclude ?? ''} maxLength={4087}
           onChange={(event) => {
             const pattern = event.currentTarget.value;
             const row = rule.include != null ? { include: pattern } : { exclude: pattern };
@@ -433,9 +442,12 @@ function DefinitionEditor({ value, sections, targets, onChange }: {
         <NativeSelect label="Hash size" data={[{ value: '', label: 'Engine default' }, '4', '8', '16']} value={options.hashsize?.toString() ?? ''}
           onChange={(event) => update('options', { ...options, hashsize: ({ '4': 4, '8': 8, '16': 16 } as const)[event.currentTarget.value as '4' | '8' | '16'] ?? null })} />
         {([
-          ['blocksize', 'Block size (KiB, power of two)', 1, 16384], ['autosave', 'Autosave interval (GB)', 0, 4294967295],
-          ['temp_limit', 'Temperature limit (°C)', 40, 70], ['temp_sleep', 'Temperature pause (minutes)', 3, 120],
-        ] as const).map(([key, label, min, max]) => <NumberInput key={key} label={label} value={options[key] ?? ''} min={min} max={max} allowDecimal={false} allowNegative={false}
+          ['blocksize', 'Block size (KiB, power of two)', 1, 16384, '256', 'Engine default: 256 KiB.'],
+          ['autosave', 'Autosave interval (GB)', 0, 4294967295, '500', 'Save sync progress every N GB (0 disables).'],
+          ['temp_limit', 'Temperature limit (°C)', 40, 70, '45', 'Pause if a disk reaches this temperature (40–70 °C).'],
+          ['temp_sleep', 'Temperature pause (minutes)', 3, 120, '5', 'Minutes to wait before resuming (3–120).'],
+        ] as const).map(([key, label, min, max, placeholder, description]) => <NumberInput key={key} label={label} placeholder={placeholder} description={description}
+          value={options[key] ?? ''} min={min} max={max} allowDecimal={false} allowNegative={false}
           onChange={(number) => update('options', { ...options, [key]: typeof number === 'number' ? number : null })} />)}
       </SimpleGrid>
     </Stack></details>}

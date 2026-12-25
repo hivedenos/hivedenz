@@ -14,8 +14,22 @@ type Preview = ResponseBody<'previewSnapraidSetup'>;
 type Saved = ResponseBody<'applySnapraidSetup'>;
 export type RegisteredDefinition = Saved['definition'];
 type SetupRequest = RequestBodyOption<operations['previewSnapraidSetup']>['body'];
-type Selection = { mount: string; ref: string; id: string; data: string; parity: string; level: string; content: string };
+type Role = 'data' | 'parity' | 'content';
+type Selection = { mount: string; ref: string; id: string; role: Role; data: string; parity: string; level: string; content: string };
 type Review = { body: SetupRequest; preview: Preview; expires: number };
+
+function defaultParityFile(level: string) {
+  return level === '1' ? 'snapraid.parity' : `snapraid.${level}-parity`;
+}
+
+function suggestTargetId(mountPath: string, existing: Set<string>) {
+  const segment = mountPath.split('/').filter(Boolean).pop() ?? 'target';
+  const cleaned = segment.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 58) || 'target';
+  if (!existing.has(cleaned)) return cleaned;
+  let suffix = 2;
+  while (existing.has(`${cleaned}-${suffix}`)) suffix++;
+  return `${cleaned}-${suffix}`;
+}
 type Submission = { body: SetupRequest } | { review: Review };
 
 const candidateLabels: Record<Candidate['status'], string> = {
@@ -222,12 +236,24 @@ export function SnapraidSetup({ id, open, busy, mutationKey, onClose, onSaved, o
         setSelections((items) => {
           if (items.some((item) => item.mount === mount.mount_path)) return items.filter((item) => item.mount !== mount.mount_path);
           if (mount.status !== 'eligible' || !mount.mount_ref) return items;
-          return [...items, { mount: mount.mount_path, ref: mount.mount_ref, id: '', data: '', parity: '', level: '1', content: '' }];
+          const existing = new Set(items.map((entry) => entry.id.trim()).filter(Boolean));
+          const id = suggestTargetId(mount.mount_path, existing);
+          const role: Role = items.length >= 1 && !items.some((entry) => entry.role === 'parity') ? 'parity' : 'data';
+          return [...items, {
+            mount: mount.mount_path,
+            ref: mount.mount_ref,
+            id,
+            role,
+            data: role === 'data' ? 'files' : '',
+            parity: role === 'parity' ? defaultParityFile('1') : '',
+            level: '1',
+            content: 'snapraid.content',
+          }];
         });
         clearDraftNotices();
       }} />
       <form onSubmit={previewSetup}><Stack gap="md">
-        {!!selections.length && <Text size="sm" c="dimmed">Enter paths relative to each mount, without a leading slash. Leave unused roles blank. Keep at least one more content copy than parity levels, on separate physical disks.</Text>}
+        {!!selections.length && <Text size="sm" c="dimmed">Defaults are prefilled for a standard array: one parity disk, one or more data disks, and a content copy on each disk. Paths are relative to each mount without a leading slash.</Text>}
         {selections.map((item) => <Stack key={item.mount} gap="xs">
           <Divider />
           <Group justify="space-between"><Text fw={600}><Code style={pathStyle}>{item.mount}</Code></Text>
@@ -238,12 +264,43 @@ export function SnapraidSetup({ id, open, busy, mutationKey, onClose, onSaved, o
           </Group>
           {query.data && mountChanged(item) && <Alert color="yellow" role="alert">This mount is no longer eligible or its identity changed. Remove it and select the current mount before previewing.</Alert>}
           <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
-            <TextInput label="Target ID" value={item.id} onChange={(event) => update(item.mount, { id: event.currentTarget.value })} disabled={blocked} required />
-            <TextInput label="Data directory" placeholder="files" value={item.data} onChange={(event) => update(item.mount, { data: event.currentTarget.value })} disabled={blocked} />
-            <TextInput label="Parity file" placeholder="snapraid.parity" value={item.parity} onChange={(event) => update(item.mount, { parity: event.currentTarget.value })} disabled={blocked} />
-            <NativeSelect label="Parity level" data={['1', '2', '3', '4', '5', '6']} value={item.level}
-              onChange={(event) => update(item.mount, { level: event.currentTarget.value })} disabled={blocked || !item.parity.trim()} />
-            <TextInput label="Content file" placeholder="snapraid.content" value={item.content} onChange={(event) => update(item.mount, { content: event.currentTarget.value })} disabled={blocked} />
+            <TextInput label="Target ID" description="Short unique name for this disk (e.g. disk1, parity1)." placeholder="disk1"
+              value={item.id} onChange={(event) => update(item.mount, { id: event.currentTarget.value })} disabled={blocked} required />
+            <NativeSelect label="Disk role" description="Each disk is either data or parity, not both."
+              data={[
+                { value: 'data', label: 'Data disk' },
+                { value: 'parity', label: 'Parity disk' },
+                { value: 'content', label: 'Content-only disk' },
+              ]}
+              value={item.role}
+              onChange={(event) => {
+                const role = event.currentTarget.value as Role;
+                update(item.mount, {
+                  role,
+                  data: role === 'data' ? (item.data || 'files') : '',
+                  parity: role === 'parity' ? (item.parity || defaultParityFile(item.level)) : '',
+                  content: item.content || 'snapraid.content',
+                });
+              }}
+              disabled={blocked} />
+            {item.role === 'data' && (
+              <TextInput label="Data directory" description="Existing folder on this mount to protect (relative path, no leading /)."
+                placeholder="files" value={item.data} onChange={(event) => update(item.mount, { data: event.currentTarget.value })} disabled={blocked} required />
+            )}
+            {item.role === 'parity' && <>
+              <TextInput label="Parity file" description="Parity file path on this mount (relative path, no leading /)."
+                placeholder={defaultParityFile(item.level)} value={item.parity} onChange={(event) => update(item.mount, { parity: event.currentTarget.value })} disabled={blocked} required />
+              <NativeSelect label="Parity level" description="Use 1 for single parity, 2 for dual parity, etc."
+                data={['1', '2', '3', '4', '5', '6']} value={item.level}
+                onChange={(event) => {
+                  const level = event.currentTarget.value;
+                  const wasDefault = item.parity === defaultParityFile(item.level);
+                  update(item.mount, { level, ...(wasDefault ? { parity: defaultParityFile(level) } : {}) });
+                }}
+                disabled={blocked} />
+            </>}
+            <TextInput label="Content file" description="Metadata copy path. Keep at least one more copy than parity levels, on separate disks."
+              placeholder="snapraid.content" value={item.content} onChange={(event) => update(item.mount, { content: event.currentTarget.value })} disabled={blocked} />
           </SimpleGrid>
         </Stack>)}
         <Group>
