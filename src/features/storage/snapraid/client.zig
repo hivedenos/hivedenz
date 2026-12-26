@@ -1,4 +1,4 @@
-//! SnapRAID Daemon 2.2. The origin belongs to a validated local slot, never to a request.
+//! SnapRAID Daemon 2.2 and 2.3. The origin belongs to a validated local slot, never to a request.
 const std = @import("std");
 const c = @import("linux_libc");
 const linux = std.os.linux;
@@ -292,8 +292,9 @@ fn decode(
         .array => {
             const version = (try field(obj, "daemon_version", .string)).string;
             const path = (try field(obj, "engine_conf", .string)).string;
-            if (!same(version, "2.2") or !same(path, slot.config_path))
-                return error.SnapraidIncompatible;
+            // Both releases publish the same REST contract. Keep unknown versions fail-closed.
+            if (!same(version, "2.2") and !same(version, "2.3")) return error.SnapraidIncompatible;
+            if (!same(path, slot.config_path)) return error.SnapraidIncompatible;
             try checkHealth(obj);
         },
         .disks => {
@@ -397,6 +398,31 @@ pub fn capability(a: Allocator, io: std.Io, slot: t.Slot) !Value {
     try result.object.put(a, "permitted_operations", .{ .array = ops });
     try result.object.put(a, "recovery_enabled", .{ .bool = compatible and slot.allow_jobs and slot.allow_recovery });
     return result;
+}
+
+test "snapraid daemon accepts 2.2 and 2.3 only with the approved array binding" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const slot: t.Slot = .{ .id = "a", .config_path = "/a", .origin = "http://127.0.0.1" };
+    const endpoint = try Endpoint.parse(.GET, binding_path);
+    for ([_][]const u8{ "2.2", "2.3", "2.4" }) |version| {
+        const payload = try std.json.Stringify.valueAlloc(a, .{
+            .daemon_version = version,
+            .engine_conf = "/a",
+            .health = "passed",
+        }, .{});
+        const result = decode(a, slot, .GET, endpoint, 200, payload);
+        if (same(version, "2.4")) {
+            try std.testing.expectError(error.SnapraidIncompatible, result);
+        } else {
+            const array = try result;
+            try std.testing.expectEqualStrings(version, array.object.get("daemon_version").?.string);
+        }
+    }
+
+    const wrong = "{\"daemon_version\":\"2.3\",\"engine_conf\":\"/other\",\"health\":\"passed\"}";
+    try std.testing.expectError(error.SnapraidIncompatible, decode(a, slot, .GET, endpoint, 200, wrong));
 }
 
 test "snapraid daemon rejects wrong bindings, redirects, malformed payloads and lost acks" {

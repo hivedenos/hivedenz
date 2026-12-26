@@ -250,12 +250,13 @@ partial-persistence errors.
 ## SnapRAID arrays
 
 SnapRAID is opt-in. Hivedenz manages the local engine configuration
-(`snapraid.conf`) and uses [SnapRAID Daemon 2.2](https://github.com/amadvance/snapraid-daemon/releases/tag/v2.2)
-for operations. The compatibility baseline is daemon 2.2 with SnapRAID 15.2.
-Only `snapraidd` needs access to the matching SnapRAID engine.
+(`snapraid.conf`) and uses SnapRAID Daemon
+[2.2](https://github.com/amadvance/snapraid-daemon/releases/tag/v2.2) or
+[2.3](https://github.com/amadvance/snapraid-daemon/releases/tag/v2.3) for operations.
+Only `snapraidd` needs access to a compatible SnapRAID engine.
 Hivedenz neither invokes that executable nor falls back to parsing command
 output. It never edits `snapraidd.conf`; runtime settings go through the
-[daemon's versioned REST API](https://github.com/amadvance/snapraid-daemon/blob/v2.2/snapraidd.yaml).
+[daemon's versioned REST API](https://github.com/amadvance/snapraid-daemon/blob/v2.3/snapraidd.yaml).
 Build and run with libcurl, libsystemd, libmount and libblkid (include their
 development headers when building).
 
@@ -425,7 +426,7 @@ original target. An absent disk is never an empty disk. Retire only the highest 
 level; keep retired parity files out of reuse. For a failed disk use recovery,
 not replacement or a sync of an empty directory.
 
-**Daemon 2.2 limitation:** when the content records a member UUID, changing it
+**Daemon limitation:** when the content records a member UUID, changing it
 makes the array degraded. The daemon then refuses even `diff` and scoped `fix`.
 A replacement or recovery preview returns `422 snapraid_uuid_change_unsupported`
 before editing the file in this case. Keep the original disks and backups.
@@ -565,7 +566,7 @@ This mode needs neither privileges nor a daemon. The optional second argument
 selects a binary instead of `zig-out/bin/hivedenz`.
 
 Run the real integration test **only in a disposable systemd VM**, as root.
-Install SnapRAID Daemon 2.2, its compatible engine, Python 3, a C compiler,
+Install SnapRAID Daemon 2.2 or 2.3, its compatible engine, Python 3, a C compiler,
 e2fsprogs, mergerfs and util-linux. Enable seccomp, FUSE and loop devices.
 Install smartmontools and give each
 array disk its own NVMe controller with SMART support, namespace 1 and the

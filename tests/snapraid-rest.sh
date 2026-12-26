@@ -632,7 +632,7 @@ advance "$media" needs_sync
 expect_stage "$media" active
 [[ -s $root/p1/parity && -s $root/d1/content && -s $root/p1/content ]]
 api 200 GET "$media?limit_diffs=1&limit_fixes=0"
-check '.differences_cached and .array.daemon_version=="2.2" and (.array|has("engine_conf")|not) and .disks.data_disks[0].name=="d1"'
+check '.differences_cached and (.array.daemon_version=="2.2" or .array.daemon_version=="2.3") and (.array|has("engine_conf")|not) and .disks.data_disks[0].name=="d1"'
 for route in drives partitions; do
     api 200 GET "/$route?include_snapraid_info=true"
     check 'any(.items[].snapraid_info[]; .array_id=="media" and .logical_name=="d1" and .role=="data")'

@@ -44,7 +44,7 @@ pub fn from(res: *httpz.Response, err: anyerror) void {
         error.SnapraidTimeout => send(res, 504, "snapraid_timeout", "SnapRAID Daemon did not respond in time."),
         error.SnapraidUnreachable => send(res, 503, "snapraid_unreachable", "SnapRAID Daemon is unavailable."),
         error.SnapraidConflict => send(res, 409, "snapraid_conflict", "Check the array revision, ownership and current operation."),
-        error.SnapraidUuidChange => send(res, 422, "snapraid_uuid_change_unsupported", "SnapRAID Daemon 2.2 blocks tasks when a member UUID differs from stored content. Configuration unchanged."),
+        error.SnapraidUuidChange => send(res, 422, "snapraid_uuid_change_unsupported", "SnapRAID Daemon blocks tasks when a member UUID differs from stored content. Configuration unchanged."),
         error.SnapraidOutcomeUnknown => send(res, 502, "snapraid_outcome_unknown", "Check daemon tasks, settings and configuration before retrying."),
         error.SnapraidNotFound => send(res, 404, "snapraid_not_found", "SnapRAID resource not found."),
         error.SnapraidForbidden => send(res, 403, "snapraid_forbidden", "Operation disabled for this instance."),
