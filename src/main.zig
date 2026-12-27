@@ -87,6 +87,7 @@ pub fn main(init: std.process.Init) !void {
 test {
     _ = @import("config.zig");
     _ = @import("features/shares/service.zig");
+    _ = @import("features/shares/settings.zig");
     _ = @import("discovery.zig");
     _ = @import("features/auth/service.zig");
     _ = @import("features/storage/snapraid/state.zig");

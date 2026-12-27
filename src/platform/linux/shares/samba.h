@@ -1,6 +1,7 @@
 #pragma once
 
 /* Serialize calls; Samba's loadparm and registry libraries hold process globals. */
+int hv_samba_unit_detect(const char *unit);
 int hv_samba_status(const char *conf, const char *unit, int *running);
 int hv_samba_setup(const char *conf, const char *unit);
 int hv_samba_shares(const char *conf,

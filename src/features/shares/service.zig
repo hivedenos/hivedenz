@@ -88,6 +88,45 @@ pub fn setup(config: ?Config) !void {
     try check(hv_samba_setup(cfg.config_path, cfg.unit));
 }
 
+pub fn eligibleMount(path: [:0]const u8) bool {
+    if (!validPath(path) or paths.isSystemPath(path)) return false;
+    _ = mountIdentity(path, path) catch return false;
+    return true;
+}
+
+pub fn validateApprovalChanges(
+    current: ?Config,
+    proposed: Config,
+    arena: Allocator,
+) !void {
+    for (proposed.mounts) |path| {
+        if (current) |cfg| {
+            if (includesMount(cfg.mounts, path)) continue;
+        }
+        if (!eligibleMount(path)) return error.SambaMountUnavailable;
+    }
+    const cfg = current orelse return;
+    for (cfg.mounts) |path| {
+        if (!includesMount(proposed.mounts, path)) break;
+    } else return;
+    const shares = listShares(cfg, arena) catch |err| switch (err) {
+        error.SambaSetupRequired => return,
+        else => return err,
+    };
+    for (shares) |share| {
+        const path = share.mount orelse continue;
+        if (includesMount(cfg.mounts, path) and !includesMount(proposed.mounts, path))
+            return error.SambaMountInUse;
+    }
+}
+
+fn includesMount(mounts: []const [:0]const u8, path: []const u8) bool {
+    for (mounts) |mount| {
+        if (std.mem.eql(u8, mount, path)) return true;
+    }
+    return false;
+}
+
 fn ready(config: ?Config) !Config {
     const cfg = config orelse return error.SambaDisabled;
     var running: c_int = 0;

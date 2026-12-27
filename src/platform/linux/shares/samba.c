@@ -553,6 +553,14 @@ static int registry_globals(struct samba *s) {
     return 0;
 }
 
+int hv_samba_unit_detect(const char *name) {
+    struct unit unit = {0};
+    int running;
+    int rc = unit_open(&unit, name, &running);
+    unit_close(&unit);
+    return rc == 0;
+}
+
 int hv_samba_status(const char *conf, const char *name, int *running) {
     if (!running) return -EINVAL;
     *running = 0;

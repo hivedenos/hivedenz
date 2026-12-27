@@ -523,6 +523,7 @@ pub fn list(
     allocator: std.mem.Allocator,
     io: std.Io,
     options: struct {
+        include_capacity: bool = true,
         include_mount_ids: bool = false,
         include_xfs_geometry: bool = false,
         include_btrfs_info: bool = false,
@@ -542,7 +543,7 @@ pub fn list(
     var listing: Listing = .{ .items = items };
     errdefer listing.deinit(allocator);
     for (items) |*mount| {
-        mount.capacity = readCapacity(mount.mount_point);
+        if (options.include_capacity) mount.capacity = readCapacity(mount.mount_point);
         if (mount.mount_id) |id| {
             if (options.include_xfs_geometry and std.mem.eql(u8, mount.fs_type, "xfs")) {
                 mount.xfs_geometry = if (readXfsGeometry(mount.mount_point, id)) |geometry|

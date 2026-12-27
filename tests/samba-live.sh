@@ -9,9 +9,14 @@ if [[ ${1:-} != --disposable || $EUID != 0 ]] || ! systemd-detect-virt --contain
 fi
 
 umask 077
+unit=smb.service
+conf=/etc/samba/smb.conf
+if [[ -e $conf || -L $conf || -e /run/systemd/system/$unit ]] || systemctl is-active --quiet "$unit"; then
+    echo 'The disposable Samba test requires a fresh host with no Samba configuration.' >&2
+    exit 2
+fi
 work=$(mktemp -d /run/hivedenz-samba-live.XXXXXXXX)
 mountpoint=$(mktemp -d /srv/hivedenz-samba-live.XXXXXXXX)
-unit=hivedenz-samba-live.service
 port=${HIVEDENZ_TEST_PORT:-18985}
 api="http://127.0.0.1:$port/api/v1"
 server= device=
@@ -46,7 +51,8 @@ chmod 0644 "$mountpoint/data/README.txt"
 ln -s data "$mountpoint/alias"
 mkdir "$work/state" "$work/private" "$work/cache" "$work/lock" "$work/pid"
 
-cat > "$work/smb.conf" <<EOF
+mkdir -p /etc/samba
+cat > "$conf" <<EOF
 [global]
     server role = standalone server
     passdb backend = tdbsam
@@ -62,10 +68,10 @@ cat > "$work/smb.conf" <<EOF
     path = $mountpoint/data
     read only = yes
 EOF
-cp "$work/smb.conf" "$work/original.conf"
+cp "$conf" "$work/original.conf"
 cat > "/run/systemd/system/$unit" <<EOF
 [Service]
-ExecStart=/usr/bin/smbd --foreground --no-process-group --configfile=$work/smb.conf
+ExecStart=/usr/bin/smbd --foreground --no-process-group --configfile=$conf
 ExecReload=/usr/bin/kill -HUP \$MAINPID
 EOF
 systemctl daemon-reload
@@ -74,13 +80,14 @@ systemctl start "$unit"
 read -r token </proc/sys/kernel/random/uuid
 printf '%s\n' "$token" > "$work/token"
 chmod 0600 "$work/token"
-jq -n --arg token "$work/token" --arg conf "$work/smb.conf" --arg unit "$unit" \
-    --arg path "$mountpoint" --argjson port "$port" \
+jq -n --arg token "$work/token" --argjson port "$port" \
     '{port:$port,token_file:$token,mount_root:"/mnt/hivedenz-samba-test",allowed_filesystems:["ext4"],
-      enable_ext4_format:false,enable_loop_format:false,enable_partition_edits:false,
-      shares:{config_path:$conf,unit:$unit,mounts:[$path]}}' > "$work/config.json"
-/usr/bin/hivedenz serve "$work/config.json" > "$work/server.log" 2>&1 &
-server=$!
+      enable_ext4_format:false,enable_loop_format:false,enable_partition_edits:false}' > "$work/config.json"
+start_server() {
+    /usr/bin/hivedenz serve "$work/config.json" >> "$work/server.log" 2>&1 &
+    server=$!
+}
+start_server
 
 request() {
     local want=$1 got
@@ -94,13 +101,33 @@ body() {
     rest "$want" -X "$method" -H 'Content-Type: application/json' --data "$data" "$url"
 }
 base="$api/shares/samba"
-request 401 --retry-connrefused --retry 5 --retry-delay 1 "$base"
+request 401 --retry-connrefused --retry 5 --retry-delay 1 "$base/settings"
+rest 200 "$base"
+jq -e '.state == "disabled"' "$work/response" >/dev/null
+rest 200 "$base/settings"
+jq -e --arg mount "$mountpoint" --arg unit "$unit" \
+    '.unit == null and .approved_mounts == [] and .eligible_mounts == [$mount]
+    and any(.service_units[]; .name == $unit and .installed)' "$work/response" >/dev/null
+settings=$(jq -c --arg mount "$mountpoint" --arg unit "$unit" \
+    '{revision,unit:$unit,mounts:[$mount]}' "$work/response")
+body 422 PUT "$base/settings" "$(jq -c '.unit="docker.service"' <<<"$settings")"
+body 409 PUT "$base/settings" "$(jq -c --arg mount "$mountpoint/data" '.mounts=[$mount]' <<<"$settings")"
+body 204 PUT "$base/settings" "$settings"
+body 409 PUT "$base/settings" "$settings"
 rest 200 "$base"
 jq -e '.state == "setup_required"' "$work/response" >/dev/null
+jq -e --arg mount "$mountpoint" --arg unit "$unit" --argjson port "$port" \
+    '.port == $port and .shares.unit == $unit and .shares.mounts == [$mount]' "$work/config.json" >/dev/null
+kill "$server"
+wait "$server" 2>/dev/null || true
+start_server
+rest 200 --retry-connrefused --retry 5 --retry-delay 1 "$base/settings"
+jq -e --arg mount "$mountpoint" --arg unit "$unit" \
+    '.unit == $unit and .approved_mounts == [$mount]' "$work/response" >/dev/null
 rest 204 -X POST "$base/setup"
 rest 204 -X POST "$base/setup"
-[[ $(grep -ic '^[[:space:]]*include[[:space:]]*=[[:space:]]*registry' "$work/smb.conf") == 1 ]]
-backups=("$work"/smb.conf.hivedenz-backup.*)
+[[ $(grep -ic '^[[:space:]]*include[[:space:]]*=[[:space:]]*registry' "$conf") == 1 ]]
+backups=("$conf".hivedenz-backup.*)
 [[ ${#backups[@]} == 1 ]]
 cmp "$work/original.conf" "${backups[0]}"
 rest 200 "$base"
@@ -122,6 +149,9 @@ share=$(jq -n --arg path "$mountpoint/data" --arg mount "$mountpoint" \
       access:[{username:"hvreader",mode:"read"},{username:"hvwriter",mode:"write"}]}')
 body 409 POST "$base/shares" "$(jq --arg path "$mountpoint/alias" '.path=$path' <<<"$share")"
 body 204 POST "$base/shares" "$share"
+rest 200 "$base/settings"
+body 409 PUT "$base/settings" "$(jq -c '{revision,unit,mounts:[]}' "$work/response")"
+jq -e '.error.code == "samba_mount_in_use"' "$work/response" >/dev/null
 rest 200 "$api/storage/mounts"
 mount_id=$(jq -er --arg path "$mountpoint" '.items[] | select(.mount_path == $path) | .mount_id' "$work/response")
 body 409 POST "$api/storage/external-mounts/unmount" \
@@ -129,7 +159,7 @@ body 409 POST "$api/storage/external-mounts/unmount" \
 jq -e '.error.code == "samba_mount_in_use"' "$work/response" >/dev/null
 printf 'username = hvreader\npassword = Test-reader-2026\n' > "$work/reader.auth"
 printf 'username = hvwriter\npassword = Test-writer-2026\n' > "$work/writer.auth"
-smb() { local whom=$1; shift; smbclient -s "$work/smb.conf" //127.0.0.1/shared-data -A "$work/$whom.auth" "$@"; }
+smb() { local whom=$1; shift; smbclient -s "$conf" //127.0.0.1/shared-data -A "$work/$whom.auth" "$@"; }
 smb reader -c 'get README.txt /dev/null'
 printf 'write test\n' > "$work/payload"
 if smb reader -c "put $work/payload denied.txt"; then echo 'Read-only account could write' >&2; exit 1; fi

@@ -134,7 +134,13 @@ by the Dockerz release.
 
 Install standalone Samba (`smbd`, `testparm`, `pdbedit`, `smbpasswd` and
 `libsmbconf.so.0`) on the Hivedenz host. The server must use `tdbsam` and
-systemd. Add an opt-in `shares` block to Hivedenz’s configuration:
+systemd. In **Network Shares → Samba**, select **Configure Samba**, choose the
+detected service, approve any mounted filesystems you want to share, and save.
+The settings persist in Hivedenz’s configuration and apply without restarting.
+You can approve more mounts later under **Samba settings**. Remove or move any
+shares that use a mount before removing its approval.
+
+Hosts with custom Samba paths or units can still use a `shares` block:
 
 ```json
 {
@@ -151,7 +157,7 @@ packaged `/usr/bin/hivedenz` on the same host and in the same mount namespace as
 Samba. Configure the SMB listener and firewall separately. Use the Hivedenz API
 over verified HTTPS or trusted loopback when submitting passwords.
 
-Open **Network Shares → Samba → Set up Samba**. Setup backs up the main Samba
+After saving, select **Set up Samba**. Setup backs up the main Samba
 configuration, adds `include = registry` in `[global]` if needed and validates
 the configuration before applying it. Existing shares can be listed but are
 not adopted. Samba must be running to serve files; Hivedenz does not start it

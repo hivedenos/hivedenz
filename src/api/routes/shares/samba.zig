@@ -1,10 +1,28 @@
+const std = @import("std");
 const httpz = @import("httpz");
 const App = @import("../../../app.zig").App;
 const samba = @import("../../../features/shares/service.zig");
+const settings = @import("../../../features/shares/settings.zig");
 const parseJson = @import("../storage/mount.zig").parseJson;
 
 pub fn overview(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     try res.json(try samba.overview(app.shares, req.arena), .{});
+}
+
+pub fn getSettings(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    res.header("Cache-Control", "no-store");
+    try res.json(try settings.get(app.io, req.arena, app.storage.config_path, app.shares), .{});
+}
+
+pub fn saveSettings(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
+    const input = try parseJson(settings.Input, req);
+    var owned = std.heap.ArenaAllocator.init(app.allocator);
+    errdefer owned.deinit();
+    const next = try settings.save(app.io, req.arena, owned.allocator(), app.storage.config_path, app.shares, input);
+    if (app.shares_arena) |*old| old.deinit();
+    app.shares_arena = owned;
+    app.shares = next;
+    res.status = 204;
 }
 
 pub fn setup(app: *App, _: *httpz.Request, res: *httpz.Response) !void {

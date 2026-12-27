@@ -21,6 +21,27 @@ paths:
               schema: { $ref: "#/components/schemas/SambaOverview" }
         default: { $ref: "#/components/responses/Error" }
 
+  /shares/samba/settings:
+    get:
+      operationId: getSambaSettings
+      responses:
+        "200":
+          description: Setup options and current approvals for the local Samba host.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SambaSettings" }
+        default: { $ref: "#/components/responses/Error" }
+    put:
+      operationId: saveSambaSettings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SambaSettingsInput" }
+      responses:
+        "204": { description: Settings saved and active without restarting Hivedenz. }
+        default: { $ref: "#/components/responses/Error" }
+
   /shares/samba/setup:
     post:
       operationId: setupSambaRegistry
@@ -2891,6 +2912,39 @@ components:
           schema: {$ref: "#/components/schemas/SnapraidProposal"}
 
   schemas:
+    SambaSettings:
+      type: object
+      required: [revision, unit, service_units, approved_mounts, eligible_mounts]
+      properties:
+        revision: { type: string }
+        unit:
+          type: [string, "null"]
+          description: Samba unit already pinned in Hivedenz, if any.
+        service_units:
+          type: array
+          items:
+            type: object
+            required: [name, installed]
+            properties:
+              name: { type: string }
+              installed: { type: boolean }
+        approved_mounts:
+          type: array
+          items: { type: string }
+        eligible_mounts:
+          type: array
+          items: { type: string }
+    SambaSettingsInput:
+      type: object
+      additionalProperties: false
+      required: [revision, unit, mounts]
+      properties:
+        revision: { type: string }
+        unit: { type: string }
+        mounts:
+          type: array
+          maxItems: 32
+          items: { type: string }
     SambaOverview:
       type: object
       required: [state, running, mounts, shares, users]

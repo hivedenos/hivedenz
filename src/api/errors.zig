@@ -39,7 +39,11 @@ pub fn sendDocker(res: *httpz.Response, diag: *const docker.Diagnostic) void {
 
 pub fn from(res: *httpz.Response, err: anyerror) void {
     switch (err) {
-        error.SambaDisabled => send(res, 403, "samba_disabled", "Configure Network Shares on the host first."),
+        error.SambaDisabled => send(res, 403, "samba_disabled", "Open Samba settings in Network Shares to enable management."),
+        error.SambaSettingsChanged => send(res, 409, "samba_settings_changed", "Reload Samba settings and review your changes. If you edited the Samba block on disk, restart Hivedenz first."),
+        error.SambaSettingsUnavailable => send(res, 503, "samba_settings_unavailable", "Cannot safely read or write the Hivedenz configuration file. Check its location, ownership and permissions."),
+        error.SambaSettingsUncertain => send(res, 500, "samba_settings_uncertain", "Settings may have been saved. Check the Hivedenz configuration file and restart the service before retrying."),
+        error.SambaUnitUnsupported => send(res, 422, "samba_unit_unsupported", "Select a standard Samba service, or retain the service configured on the host."),
         error.SambaUnavailable => send(res, 503, "samba_unavailable", "Install Samba server tools and its configuration library on the host."),
         error.SambaSetupRequired => send(res, 409, "samba_setup_required", "Set up Samba registry integration before making changes."),
         error.SambaNotFound => send(res, 404, "samba_not_found", "The Samba share or account was not found."),

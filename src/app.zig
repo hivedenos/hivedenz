@@ -11,12 +11,14 @@ const middleware = @import("api/middleware.zig");
 const errors = @import("api/errors.zig");
 
 pub const App = struct {
+    allocator: std.mem.Allocator,
     io: std.Io,
     listen_address: std.Io.net.IpAddress,
     auth: Auth,
     storage: Storage,
     docker: Docker,
     shares: ?Samba.Config,
+    shares_arena: ?std.heap.ArenaAllocator = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -32,6 +34,7 @@ pub const App = struct {
         const docker = try Docker.init(allocator, io, config.docker);
 
         return .{
+            .allocator = allocator,
             .io = io,
             .listen_address = listen_address,
             .auth = auth,
@@ -42,6 +45,7 @@ pub const App = struct {
     }
 
     pub fn deinit(self: *App) void {
+        if (self.shares_arena) |*arena| arena.deinit();
         self.docker.deinit();
         self.storage.deinit();
     }

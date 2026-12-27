@@ -1,4 +1,4 @@
-import { Alert, Badge, Button, Group, Modal, NativeSelect, Paper, PasswordInput, Radio, Stack, Table, Tabs, Text, TextInput } from '@mantine/core';
+import { Alert, Badge, Button, Checkbox, Group, Modal, NativeSelect, Paper, PasswordInput, Radio, Stack, Table, Tabs, Text, TextInput } from '@mantine/core';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { FolderOpen, Plus, Users } from 'lucide-react';
 import { useState } from 'react';
@@ -14,9 +14,11 @@ type Grant = components['schemas']['SambaGrant'];
 type ShareInput = components['schemas']['SambaShareInput'];
 type Enroll = components['schemas']['SambaEnroll'];
 type AccountChange = components['schemas']['SambaAccountChange'];
+type Settings = components['schemas']['SambaSettings'];
+type SettingsInput = components['schemas']['SambaSettingsInput'];
 
 type Dialog =
-  | { kind: 'setup' | 'enroll' }
+  | { kind: 'settings' | 'setup' | 'enroll' }
   | { kind: 'edit'; share?: Share }
   | { kind: 'access'; username: string }
   | { kind: 'remove-share'; share: Share }
@@ -24,6 +26,8 @@ type Dialog =
 
 type SubmitState = { pending: boolean; cancel: () => void };
 const overviewKey = ['shares', 'samba'] as const;
+const settingsKey = [...overviewKey, 'settings'] as const;
+const settingsPath = '/shares/samba/settings';
 const shareCollection = '/shares/samba/shares';
 const shareItem = '/shares/samba/shares/{name}';
 const userCollection = '/shares/samba/users';
@@ -34,7 +38,7 @@ const usernamePattern = String.raw`[a-z_][a-z0-9_\-]*`;
 const pathPattern = String.raw`\/[a-zA-Z0-9\/_\-.]*`;
 
 const status: Record<Overview['state'], { label: string; color: string; description: string }> = {
-  disabled: { label: 'Disabled', color: 'gray', description: 'Samba management is disabled on this server.' },
+  disabled: { label: 'Not configured', color: 'gray', description: 'Choose a Samba service and approve the mounted filesystems you want to share.' },
   unavailable: { label: 'Unavailable', color: 'orange', description: 'Samba tools or a supported standalone configuration are unavailable.' },
   setup_required: { label: 'Setup required', color: 'orange', description: 'Set up registry-backed sharing for standalone Samba.' },
   ready: { label: 'Ready', color: 'green', description: 'Manage shares and Samba accounts on this server.' },
@@ -198,6 +202,58 @@ function AccountFields({ user, submit, pending, cancel }: SubmitState & { user?:
   </form>;
 }
 
+function SettingsFields({ settings, submit, pending, cancel }: SubmitState & {
+  settings: Settings;
+  submit: (body: SettingsInput) => void;
+}) {
+  const availableUnits = settings.service_units.filter(service => service.installed);
+  const [unit, setUnit] = useState(settings.unit ?? availableUnits[0]?.name ?? '');
+  const [selected, setSelected] = useState(settings.approved_mounts);
+  const options = [...new Set([...settings.eligible_mounts, ...settings.approved_mounts])].sort();
+  const canSave = !!unit && selected.length <= 32;
+  return <form onSubmit={event => {
+    event.preventDefault();
+    if (canSave && !pending) submit({ revision: settings.revision, unit, mounts: selected });
+  }}>
+    <Stack gap="sm">
+      {settings.unit ? <TextInput label="Samba service" value={settings.unit} readOnly /> :
+        <NativeSelect label="Samba service" required value={unit} disabled={pending || availableUnits.length === 0}
+          onChange={event => setUnit(event.currentTarget.value)}
+          data={[{ value: '', label: 'Choose a service', disabled: true }, ...availableUnits.map(service => service.name)]} />}
+      {!settings.unit && availableUnits.length === 0 &&
+        <Alert color="orange" title="Samba service not found">Install standalone Samba on the server, then reopen settings.</Alert>}
+      <fieldset className="samba-access" disabled={pending}>
+        <legend>Approved mounts</legend>
+        <Stack gap="xs">
+          <Text size="sm" c="dimmed">Approval lets you create shares on the selected filesystems. It does not publish any directories.</Text>
+          {options.length === 0 && <Text size="sm">No eligible data filesystems are mounted. You can save now and approve mounts later.</Text>}
+          {options.map(path => <Checkbox key={path} label={path}
+            description={settings.eligible_mounts.includes(path) ? undefined : 'Not currently eligible'}
+            checked={selected.includes(path)} disabled={!selected.includes(path) && selected.length >= 32}
+            onChange={event => {
+              const checked = event.currentTarget.checked;
+              setSelected(current => checked ? [...current, path] : current.filter(item => item !== path));
+            }} />)}
+        </Stack>
+      </fieldset>
+      <Group justify="flex-end" mt="sm">
+        <Button type="button" variant="default" disabled={pending} onClick={cancel}>Cancel</Button>
+        <Button type="submit" disabled={!canSave} loading={pending}>Save settings</Button>
+      </Group>
+    </Stack>
+  </form>;
+}
+
+function SambaSettings({ submit, pending, cancel }: SubmitState & { submit: (body: SettingsInput) => void }) {
+  const { client, request } = useStorage();
+  const settings = useQuery({ queryKey: settingsKey, staleTime: 0, gcTime: 0,
+    queryFn: ({ signal }) => request(client.GET(settingsPath, { signal })) });
+  if (!settings.data || settings.isFetching || settings.isError) {
+    return <QueryState pending={settings.isFetching} error={settings.error} retry={() => void settings.refetch()} />;
+  }
+  return <SettingsFields key={settings.data.revision} settings={settings.data} submit={submit} pending={pending} cancel={cancel} />;
+}
+
 export default function SharesManager() {
   const { client, request } = useStorage();
   const cache = useQueryClient();
@@ -243,6 +299,10 @@ export default function SharesManager() {
   let content = null;
   let confirmation: { label: string; text: string; run: () => void; destructive?: boolean } | undefined;
   if (dialog) switch (dialog.kind) {
+    case 'settings':
+      title = 'Samba settings';
+      content = <SambaSettings {...formState} submit={body => change.mutate(() => request(client.PUT(settingsPath, { body })))} />;
+      break;
     case 'setup':
       title = 'Set up Samba';
       confirmation = { label: 'Set up Samba', text: 'Configure standalone Samba to load managed shares from its registry.', run: () => change.mutate(() => request(client.POST('/shares/samba/setup'))) };
@@ -308,7 +368,12 @@ export default function SharesManager() {
           </Group>
           <Text size="sm">{info.description}</Text>
         </Stack>
-        {data.state === 'setup_required' && <Button disabled={overview.isError || overview.isFetching} onClick={() => open({ kind: 'setup' })}>Set up Samba</Button>}
+        <Group gap="xs">
+          <Button variant={data.state === 'disabled' ? 'filled' : 'default'} onClick={() => open({ kind: 'settings' })}>
+            {data.state === 'disabled' ? 'Configure Samba' : 'Samba settings'}
+          </Button>
+          {data.state === 'setup_required' && <Button disabled={overview.isError || overview.isFetching} onClick={() => open({ kind: 'setup' })}>Set up Samba</Button>}
+        </Group>
       </Group>
     </Paper>
     {data.state === 'ready' && <Tabs defaultValue="shares" keepMounted={false}>
@@ -321,7 +386,7 @@ export default function SharesManager() {
           <Text size="sm" c="dimmed">Share existing directories on approved mounts.</Text>
           <Button size="sm" leftSection={<Plus size={16} aria-hidden="true" />} disabled={!canEdit || data.mounts.length === 0} onClick={() => open({ kind: 'edit' })}>Add share</Button>
         </Group>
-        {data.mounts.length === 0 && <Alert title="No approved mounts">Mount an approved filesystem in Storage Manager before adding a share.</Alert>}
+        {data.mounts.length === 0 && <Alert title="No approved mounts are available">Mount a data filesystem in Storage Manager, then approve it in Samba settings.</Alert>}
         {data.shares.length === 0 ? <Text size="sm" c="dimmed">No Samba shares have been added.</Text> : <Table.ScrollContainer minWidth={560}>
           <Table verticalSpacing="sm">
             <Table.Thead><Table.Tr><Table.Th scope="col">Share</Table.Th><Table.Th scope="col">Access</Table.Th><Table.Th scope="col">Actions</Table.Th></Table.Tr></Table.Thead>

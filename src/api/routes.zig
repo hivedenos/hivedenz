@@ -131,6 +131,8 @@ pub fn register(
     const samba = @import("routes/shares/samba.zig");
     const smb = "/api/v1/shares/samba";
     try router.tryGet(smb, samba.overview, .{ .dispatcher = exclusive });
+    try router.tryGet(smb ++ "/settings", samba.getSettings, .{ .dispatcher = exclusive });
+    try router.tryPut(smb ++ "/settings", samba.saveSettings, .{ .dispatcher = exclusive });
     try router.tryPost(smb ++ "/setup", samba.setup, .{ .dispatcher = exclusive });
     try router.tryPost(smb ++ "/shares", samba.createShare, .{ .dispatcher = exclusive });
     try router.tryPut(smb ++ "/shares/:name", samba.updateShare, .{ .dispatcher = exclusive });
