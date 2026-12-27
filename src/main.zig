@@ -36,6 +36,17 @@ pub fn main(init: std.process.Init) !void {
         return @import("api/server.zig").run(init.gpa, &app);
     }
 
+    if (std.mem.eql(u8, command, "shares-check")) {
+        const mount = args.next() orelse return error.InvalidArguments;
+        const path = args.next() orelse return error.InvalidArguments;
+        const uuid = args.next() orelse return error.InvalidArguments;
+        const root = args.next() orelse return error.InvalidArguments;
+        if (args.next() != null) return error.InvalidArguments;
+        @import("features/shares/service.zig").checkMount(mount, path, uuid, root) catch
+            std.process.exit(1);
+        return;
+    }
+
     if (args.next() != null) return error.InvalidArguments;
     const list_drives = std.mem.eql(u8, command, "drives");
     if (!list_drives and !std.mem.eql(u8, command, "filesystems"))
@@ -75,6 +86,7 @@ pub fn main(init: std.process.Init) !void {
 
 test {
     _ = @import("config.zig");
+    _ = @import("features/shares/service.zig");
     _ = @import("discovery.zig");
     _ = @import("features/auth/service.zig");
     _ = @import("features/storage/snapraid/state.zig");

@@ -2,7 +2,7 @@ import '@mantine/core/styles.css';
 import './desktop.css';
 import { ActionIcon, Alert, Anchor, AppShell, Badge, Box, Button, createTheme, Group, MantineProvider, NavLink, Paper, PasswordInput, Stack, Text, Title, Tooltip, useMantineColorScheme } from '@mantine/core';
 import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, ArrowUpRight, Bell, Boxes, CircleCheck, CircleHelp, Container, Database, Disc3, FolderOpen, Grid2X2, HardDrive, Info, Layers, LogOut, Maximize, Minus, Moon, Plus, RefreshCw, Settings, ShieldCheck, Sun, SunMoon, X } from 'lucide-react';
+import { AlertTriangle, ArrowUpRight, Bell, Boxes, CircleCheck, CircleHelp, Container, Database, Disc3, FolderOpen, Grid2X2, HardDrive, Info, Layers, LogOut, Maximize, Minus, Moon, Network, Plus, RefreshCw, Settings, ShieldCheck, Sun, SunMoon, X } from 'lucide-react';
 import { Component, lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { FormEvent, PointerEvent, ReactNode, RefObject } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -25,6 +25,7 @@ const DiskImages = lazy(() => import('./tools').then(m => ({ default: m.DiskImag
 const FormatStorage = lazy(() => import('./tools').then(m => ({ default: m.FormatStorage })));
 const Capabilities = lazy(() => import('./tools').then(m => ({ default: m.Capabilities })));
 const DockerManager = lazy(() => import('./docker'));
+const SharesManager = lazy(() => import('./shares'));
 
 const theme = createTheme({
   primaryColor: 'blue', primaryShade: 8, defaultRadius: 'md',
@@ -123,7 +124,7 @@ function clampBounds(bounds: WindowBounds): WindowBounds {
 function ManagerWindow({ name, icon: Icon, section, title, pathname, visible, focused, zIndex, stagger, onFocus, onMinimize, onClose, nav, children }: {
   name: string;
   icon: typeof HardDrive;
-  section: 'storage' | 'docker';
+  section: WindowId;
   title: string;
   pathname: string;
   visible: boolean;
@@ -208,13 +209,15 @@ function ManagerWindow({ name, icon: Icon, section, title, pathname, visible, fo
     aria-label={`${name} application`}
     hidden={!visible}
     style={windowStyle}
-    onPointerDownCapture={() => { if (!focused) onFocus(); }}
+    onPointerDownCapture={event => {
+      if (!focused && !(event.target instanceof Element && event.target.closest('.titlebar button'))) onFocus();
+    }}
   >
     <div className="titlebar" onPointerDown={startMove} onPointerMove={handlePointerMove} onLostPointerCapture={() => { drag.current = null; }} onDoubleClick={event => { if (event.target instanceof Element && !event.target.closest('button') && !matchMedia('(max-width: 700px)').matches) toggleMaximize(); }}>
       <Group gap="xs"><Icon aria-hidden="true" size={17} /><Text size="sm" fw={650}>{name}</Text></Group>
       <Group gap={4}>
         <ActionIcon variant="subtle" color="gray" aria-label={`Minimize ${name}`} title="Minimize" onClick={onMinimize}><Minus size={16} /></ActionIcon>
-        <ActionIcon className="maximize-button" variant="subtle" color="gray" aria-label={`${maximized ? 'Restore' : 'Maximize'} ${name}`} title={maximized ? 'Restore' : 'Maximize'} onClick={toggleMaximize}><Maximize size={15} /></ActionIcon>
+        <ActionIcon className="maximize-button" variant="subtle" color="gray" aria-label={`${maximized ? 'Restore' : 'Maximize'} ${name}`} title={maximized ? 'Restore' : 'Maximize'} onClick={() => { if (!focused) onFocus(); toggleMaximize(); }}><Maximize size={15} /></ActionIcon>
         <ActionIcon variant="subtle" color="gray" aria-label={`Close ${name}`} title="Close" onClick={() => { setBounds(defaultWindowBounds(stagger)); setMaximized(false); onClose(); }}><X size={17} /></ActionIcon>
       </Group>
     </div>
@@ -239,51 +242,54 @@ function ManagerWindow({ name, icon: Icon, section, title, pathname, visible, fo
   </section>;
 }
 
-type WindowId = 'storage' | 'docker';
+const windowIds = ['storage', 'docker', 'shares'] as const;
+type WindowId = typeof windowIds[number];
+const sambaPath = '/shares/samba';
+
+function managerForPath(pathname: string): WindowId | null {
+  if (pathname === '/desktop') return null;
+  if (pathname === '/docker' || pathname.startsWith('/docker/')) return 'docker';
+  if (pathname === '/shares' || pathname.startsWith('/shares/')) return 'shares';
+  return 'storage';
+}
 
 function DesktopWorkspace({ dirtyRef, hostAlerts }: { dirtyRef: RefObject<boolean>; hostAlerts: HostAlertsSnapshot }) {
   const location = useLocation();
   const navigate = useNavigate();
   const pins = usePinnedApps();
   const { pathname } = location;
-  const onHome = pathname === '/desktop';
-  const onDocker = pathname === '/docker' || pathname.startsWith('/docker/');
-  const onStorage = !onHome && !onDocker;
-  const [storageRoute, setStorageRoute] = useState<Location | null>(onStorage ? location : null);
-  const [dockerRoute, setDockerRoute] = useState<string | null>(onDocker ? `${pathname}${location.search}` : null);
-  const [minimized, setMinimized] = useState<Record<WindowId, boolean>>({ storage: false, docker: false });
-  const [order, setOrder] = useState<WindowId[]>(() => onDocker ? ['storage', 'docker'] : ['docker', 'storage']);
+  const activeRoute = managerForPath(pathname);
+  const onHome = activeRoute === null;
+  const [routes, setRoutes] = useState<Partial<Record<WindowId, Location>>>(() => activeRoute ? { [activeRoute]: location } : {});
+  const [minimized, setMinimized] = useState<Partial<Record<WindowId, boolean>>>({});
+  const [order, setOrder] = useState<WindowId[]>(() => activeRoute ? [...windowIds.filter(id => id !== activeRoute), activeRoute] : [...windowIds]);
   const homeHeading = useRef<HTMLHeadingElement>(null);
 
   useEffect(() => {
-    if (onStorage) {
-      setStorageRoute(location);
-      setMinimized(prev => prev.storage ? { ...prev, storage: false } : prev);
-      setOrder(['docker', 'storage']);
-    }
-    if (onDocker) {
-      setDockerRoute(`${pathname}${location.search}`);
-      setMinimized(prev => prev.docker ? { ...prev, docker: false } : prev);
-      setOrder(['storage', 'docker']);
-    }
-    if (onHome) {
+    if (activeRoute) {
+      setRoutes(prev => prev[activeRoute] === location ? prev : { ...prev, [activeRoute]: location });
+      setMinimized(prev => prev[activeRoute] ? { ...prev, [activeRoute]: false } : prev);
+      setOrder(prev => prev.at(-1) === activeRoute ? prev : [...prev.filter(id => id !== activeRoute), activeRoute]);
+    } else {
       homeHeading.current?.focus({ preventScroll: true });
       if (matchMedia('(max-width: 700px)').matches) window.scrollTo(0, 0);
     }
-  }, [location, onDocker, onHome, onStorage, pathname]);
+  }, [location, activeRoute]);
 
-  const storageVisible = !onHome && !!storageRoute && !minimized.storage;
-  const dockerVisible = !onHome && !!dockerRoute && !minimized.docker;
-  const focusedWindow: WindowId | null = !storageVisible && !dockerVisible
-    ? null
-    : order[1] === 'storage'
-      ? (storageVisible ? 'storage' : 'docker')
-      : (dockerVisible ? 'docker' : 'storage');
+  const storageRoute = routes.storage;
+  const dockerRoute = routes.docker;
+  const sharesRoute = routes.shares;
+  const visible = (id: WindowId) => !onHome && !!routes[id] && !minimized[id];
+  const storageVisible = visible('storage');
+  const dockerVisible = visible('docker');
+  const sharesVisible = visible('shares');
+  const focusedWindow = order.filter(visible).at(-1);
 
   const storageTitle = pages.find(page => page.path === storageRoute?.pathname)?.name ?? 'Page not found';
   const toolsOpen = toolPages.some(page => page.path === storageRoute?.pathname);
   const storageUrl = storageRoute ? `${storageRoute.pathname}${storageRoute.search}` : '/';
-  const dockerUrl = dockerRoute ?? '/docker/stacks';
+  const dockerUrl = dockerRoute ? `${dockerRoute.pathname}${dockerRoute.search}` : '/docker/stacks';
+  const windowUrls: Record<WindowId, string> = { storage: storageUrl, docker: dockerUrl, shares: sambaPath };
   const dockerPath = dockerUrl.split('?')[0];
   const containerDetailPage = dockerPath.startsWith('/docker/containers/');
   const containerPage = dockerPath === '/docker/containers' || containerDetailPage;
@@ -292,37 +298,26 @@ function DesktopWorkspace({ dirtyRef, hostAlerts }: { dirtyRef: RefObject<boolea
     storageDockerPage ? 'Disk usage' : dockerPath === '/docker/stacks/new' ? 'New stack' : 'Compose stacks';
 
   function focusWindow(id: WindowId) {
-    setMinimized(prev => ({ ...prev, [id]: false }));
-    setOrder(id === 'storage' ? ['docker', 'storage'] : ['storage', 'docker']);
-    const target = id === 'storage' ? storageUrl : dockerUrl;
+    const target = windowUrls[id];
     if (`${pathname}${location.search}` !== target) navigate(target);
+  }
+
+  function focusRemaining(id: WindowId) {
+    if (focusedWindow !== id) return;
+    const next = order.filter(other => other !== id && visible(other)).at(-1);
+    navigate(next ? windowUrls[next] : '/desktop');
   }
 
   function minimizeWindow(id: WindowId) {
     setMinimized(prev => ({ ...prev, [id]: true }));
-    const other: WindowId = id === 'storage' ? 'docker' : 'storage';
-    const otherOpen = other === 'storage' ? !!storageRoute : !!dockerRoute;
-    if (otherOpen && !minimized[other]) {
-      setOrder(other === 'storage' ? ['docker', 'storage'] : ['storage', 'docker']);
-      navigate(other === 'storage' ? storageUrl : dockerUrl);
-    } else {
-      navigate('/desktop');
-    }
+    focusRemaining(id);
   }
 
   function closeWindow(id: WindowId) {
     if (id === 'docker' && dirtyRef.current && !window.confirm('Close Docker Manager and discard unsaved Compose edits?')) return;
-    if (id === 'storage') setStorageRoute(null);
-    else setDockerRoute(null);
+    setRoutes(prev => ({ ...prev, [id]: undefined }));
     setMinimized(prev => ({ ...prev, [id]: false }));
-    const other: WindowId = id === 'storage' ? 'docker' : 'storage';
-    const otherOpen = other === 'storage' ? !!storageRoute : !!dockerRoute;
-    if (otherOpen && !minimized[other]) {
-      setOrder(other === 'storage' ? ['docker', 'storage'] : ['storage', 'docker']);
-      navigate(other === 'storage' ? storageUrl : dockerUrl);
-    } else {
-      navigate('/desktop');
-    }
+    focusRemaining(id);
   }
 
   const renderNav = (page: typeof pages[number]) => <NavLink key={page.path} component={Link} to={page.path} label={page.name} leftSection={<page.icon size={17} />}
@@ -333,6 +328,7 @@ function DesktopWorkspace({ dirtyRef, hostAlerts }: { dirtyRef: RefObject<boolea
       {!onHome && <aside className="desktop-shortcuts" aria-label="Desktop applications">
         <Link className="desktop-shortcut" to={storageUrl}><span className="app-icon"><HardDrive aria-hidden="true" /></span>Storage Manager</Link>
         <Link className="desktop-shortcut" to={dockerUrl}><span className="app-icon docker-icon"><Container aria-hidden="true" /></span>Docker Manager</Link>
+        <Link className="desktop-shortcut" to={sambaPath}><span className="app-icon shares-icon"><Network aria-hidden="true" /></span>Network Shares</Link>
         <Link className="desktop-shortcut" to="/guide"><span className="app-icon help-icon"><CircleHelp aria-hidden="true" /></span>Quick guide</Link>
       </aside>}
       {onHome && <main className="desktop-canvas" aria-label="Desktop">
@@ -355,6 +351,11 @@ function DesktopWorkspace({ dirtyRef, hostAlerts }: { dirtyRef: RefObject<boolea
                 <span className="app-icon docker-icon"><Container aria-hidden="true" /></span>
                 <span className="desktop-tile-name">Docker Manager</span>
                 <span className="desktop-tile-meta">Stacks &amp; containers</span>
+              </Link>
+              <Link className="desktop-tile" to={sambaPath}>
+                <span className="app-icon shares-icon"><Network aria-hidden="true" /></span>
+                <span className="desktop-tile-name">Network Shares</span>
+                <span className="desktop-tile-meta">Samba shares &amp; users</span>
               </Link>
               <Link className="desktop-tile" to="/guide">
                 <span className="app-icon help-icon"><CircleHelp aria-hidden="true" /></span>
@@ -411,7 +412,7 @@ function DesktopWorkspace({ dirtyRef, hostAlerts }: { dirtyRef: RefObject<boolea
           </aside>
         </div>
       </main>}
-      {storageRoute && <ManagerWindow name="Storage Manager" icon={HardDrive} section="storage" pathname={storageRoute.pathname} title={storageTitle} visible={storageVisible} focused={focusedWindow === 'storage'} zIndex={order[1] === 'storage' ? 3 : 2} stagger={-24} onFocus={() => focusWindow('storage')} onMinimize={() => minimizeWindow('storage')} onClose={() => closeWindow('storage')} nav={<>
+      {storageRoute && <ManagerWindow name="Storage Manager" icon={HardDrive} section="storage" pathname={storageRoute.pathname} title={storageTitle} visible={storageVisible} focused={focusedWindow === 'storage'} zIndex={order.indexOf('storage') + 1} stagger={-24} onFocus={() => focusWindow('storage')} onMinimize={() => minimizeWindow('storage')} onClose={() => closeWindow('storage')} nav={<>
         {primaryPages.map(renderNav)}
         <details key={toolsOpen ? 'tools open' : 'tools closed'} open={toolsOpen}><summary>Storage tools</summary>{toolPages.map(renderNav)}</details>
         {renderNav(guidePage)}
@@ -422,13 +423,22 @@ function DesktopWorkspace({ dirtyRef, hostAlerts }: { dirtyRef: RefObject<boolea
           </Routes>
         </Suspense></ContentBoundary>
       </ManagerWindow>}
-      {dockerRoute && <ManagerWindow name="Docker Manager" icon={Container} section="docker" pathname={dockerPath} title={dockerTitle} visible={dockerVisible} focused={focusedWindow === 'docker'} zIndex={order[1] === 'docker' ? 3 : 2} stagger={24} onFocus={() => focusWindow('docker')} onMinimize={() => minimizeWindow('docker')} onClose={() => closeWindow('docker')} nav={<>
+      {dockerRoute && <ManagerWindow name="Docker Manager" icon={Container} section="docker" pathname={dockerPath} title={dockerTitle} visible={dockerVisible} focused={focusedWindow === 'docker'} zIndex={order.indexOf('docker') + 1} stagger={24} onFocus={() => focusWindow('docker')} onMinimize={() => minimizeWindow('docker')} onClose={() => closeWindow('docker')} nav={<>
         <NavLink component={Link} to="/docker/stacks" label="Stacks" leftSection={<Layers size={17} />} active={!containerPage && !storageDockerPage} aria-current={!containerPage && !storageDockerPage ? 'page' : undefined} />
         <NavLink component={Link} to="/docker/containers" label="Containers" leftSection={<Container size={17} />} active={containerPage} aria-current={containerPage ? 'page' : undefined} />
         <NavLink component={Link} to="/docker/storage" label="Disk usage" leftSection={<HardDrive size={17} />} active={storageDockerPage} aria-current={storageDockerPage ? 'page' : undefined} />
       </>}>
         <ContentBoundary section="Docker"><Suspense fallback={<Text role="status">Loading Docker Manager…</Text>}>
           <DockerManager dirtyRef={dirtyRef} pinApp={pins.pinDockerApp} />
+        </Suspense></ContentBoundary>
+      </ManagerWindow>}
+      {sharesRoute && <ManagerWindow name="Network Shares" icon={Network} section="shares" pathname={sharesRoute.pathname} title="Samba" visible={sharesVisible} focused={focusedWindow === 'shares'} zIndex={order.indexOf('shares') + 1} stagger={0} onFocus={() => focusWindow('shares')} onMinimize={() => minimizeWindow('shares')} onClose={() => closeWindow('shares')} nav={<>
+        <NavLink component={Link} to={sambaPath} label="Samba" leftSection={<Network size={17} />} active aria-current="page" />
+        <NavLink component="button" type="button" disabled aria-disabled="true" tabIndex={-1} label="NFS" description="Coming soon" />
+        <NavLink component="button" type="button" disabled aria-disabled="true" tabIndex={-1} label="SFTP" description="Coming soon" />
+      </>}>
+        <ContentBoundary section="Network Shares"><Suspense fallback={<Text role="status">Loading Samba…</Text>}>
+          <SharesManager />
         </Suspense></ContentBoundary>
       </ManagerWindow>}
     </div>
@@ -462,8 +472,17 @@ function DesktopWorkspace({ dirtyRef, hostAlerts }: { dirtyRef: RefObject<boolea
           <span className="dock-dot" aria-hidden="true" />
         </Link>
       </Tooltip>
+      <Tooltip label={sharesRoute ? (focusedWindow === 'shares' ? 'Network Shares (minimize)' : 'Network Shares (focus)') : 'Network Shares'} openDelay={150} position="top" withArrow>
+        <Link className={`dock-item${focusedWindow === 'shares' ? ' active' : ''}${sharesRoute ? ' running' : ''}`} to={sambaPath}
+          onClick={event => { if (sharesVisible && focusedWindow === 'shares') { event.preventDefault(); minimizeWindow('shares'); } else if (sharesRoute) { event.preventDefault(); focusWindow('shares'); } }}
+          aria-label="Network Shares" aria-current={focusedWindow === 'shares' ? 'page' : undefined}>
+          <span className="dock-tile dock-tile-shares"><Network size={20} aria-hidden="true" /></span>
+          <span className="dock-label">Shares</span>
+          <span className="dock-dot" aria-hidden="true" />
+        </Link>
+      </Tooltip>
       <Tooltip label="Quick guide" openDelay={150} position="top" withArrow>
-        <Link className={`dock-item${onStorage && storageRoute?.pathname === '/guide' ? ' active' : ''}`} to="/guide" aria-label="Open Quick guide">
+        <Link className={`dock-item${activeRoute === 'storage' && storageRoute?.pathname === '/guide' ? ' active' : ''}`} to="/guide" aria-label="Open Quick guide">
           <span className="dock-tile dock-tile-help"><CircleHelp size={20} aria-hidden="true" /></span>
           <span className="dock-label">Guide</span>
           <span className="dock-dot" aria-hidden="true" />
@@ -524,9 +543,10 @@ function ThemeToggle() {
 function ConnectedShell({ dirtyRef, onDisconnect }: { dirtyRef: RefObject<boolean>; onDisconnect: () => void }) {
   const hostAlerts = useHostAlerts();
   const location = useLocation();
-  const caption = location.pathname === '/desktop' ? 'Desktop'
-    : location.pathname === '/docker' || location.pathname.startsWith('/docker/') ? 'Docker Manager'
-    : 'Storage Manager';
+  const manager = managerForPath(location.pathname);
+  const caption = manager === null ? 'Desktop' : ({
+    storage: 'Storage Manager', docker: 'Docker Manager', shares: 'Network Shares',
+  })[manager];
   return <>
     <header className="desktop-bar">
       <Group gap="md">

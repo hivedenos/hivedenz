@@ -184,6 +184,7 @@ summary { cursor: pointer; }
 }
 .app-icon.help-icon { background: linear-gradient(145deg, oklch(62% .116 237), oklch(37% .118 247)); }
 .app-icon.docker-icon { background: linear-gradient(145deg, oklch(60% .143 243), oklch(37% .14 252)); }
+.app-icon.shares-icon, .dock-tile-shares { background: linear-gradient(145deg, oklch(58% .12 174), oklch(35% .10 183)); }
 .app-icon.pinned-icon { background: linear-gradient(145deg, oklch(58% .125 280), oklch(36% .12 290)); }
 .app-icon.add-icon { background: oklch(96% .015 232 / .1); border: 1px dashed oklch(96% .015 232 / .32); box-shadow: none; }
 .tile-badge, .dock-badge {
@@ -247,6 +248,9 @@ summary { cursor: pointer; }
 .storage-layout { display: grid; grid-template-columns: 174px minmax(0, 1fr); min-height: 0; }
 .storage-nav { background: var(--desktop-surface); border-right: 1px solid var(--desktop-edge); padding: 12px; overflow: auto; }
 .storage-nav .mantine-NavLink-root { border-radius: 6px; min-height: 39px; }
+.storage-nav .mantine-NavLink-root:disabled { text-align: start; }
+.samba-path { overflow-wrap: anywhere; }
+.samba-access { min-inline-size: 0; border: 1px solid var(--desktop-edge); border-radius: 6px; margin: 0; padding: 8px 12px 12px; }
 .storage-nav summary { padding: 8px 12px; font-size: .875rem; font-weight: 600; }
 .storage-nav details > a { padding-inline-start: 16px; }
 .storage-content { overflow: auto; min-width: 0; min-height: 0; }
@@ -387,6 +391,7 @@ summary { cursor: pointer; }
   .workspace, .workspace.workspace-desktop { display: block; padding: 14px 10px calc(98px + env(safe-area-inset-bottom)); }
   .desktop-grid { grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 10px; }
   .storage-window, .storage-window.maximized { position: static; width: 100% !important; height: auto !important; min-width: 0; min-height: 0; border-radius: 8px; }
+  .storage-window:not(.focused) { display: none; }
   .resize-handle { display: none; }
   .storage-layout { grid-template-columns: minmax(0, 1fr); }
   .storage-nav { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px; border-right: 0; border-bottom: 1px solid var(--desktop-edge); padding: 8px; }

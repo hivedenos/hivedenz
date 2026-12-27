@@ -39,6 +39,19 @@ pub fn sendDocker(res: *httpz.Response, diag: *const docker.Diagnostic) void {
 
 pub fn from(res: *httpz.Response, err: anyerror) void {
     switch (err) {
+        error.SambaDisabled => send(res, 403, "samba_disabled", "Configure Network Shares on the host first."),
+        error.SambaUnavailable => send(res, 503, "samba_unavailable", "Install Samba server tools and its configuration library on the host."),
+        error.SambaSetupRequired => send(res, 409, "samba_setup_required", "Set up Samba registry integration before making changes."),
+        error.SambaNotFound => send(res, 404, "samba_not_found", "The Samba share or account was not found."),
+        error.SambaConflict => send(res, 409, "samba_conflict", "This name is in use, or the share is managed outside Hivedenz."),
+        error.SambaUnsupported => send(res, 422, "samba_unsupported", "Check the standalone Samba configuration and confirm the Linux account is eligible."),
+        error.SambaUnknownUser => send(res, 422, "samba_unknown_user", "Enroll the selected Samba user before granting access."),
+        error.SambaMountNotApproved => send(res, 422, "samba_mount_not_approved", "Select an administrator-approved data mount."),
+        error.SambaMountUnavailable => send(res, 409, "samba_mount_unavailable", "Select a mounted data filesystem and an existing directory with administrator-controlled ancestors."),
+        error.SambaMountInUse => send(res, 409, "samba_mount_in_use", "Remove or move the managed Samba shares before unmounting this filesystem."),
+        error.SambaPermission => send(res, 403, "samba_permission", "The daemon does not have permission to change Samba or Linux accounts."),
+        error.SambaUncertain => send(res, 500, "samba_outcome_uncertain", "Samba may have changed. Refresh and inspect the host before retrying."),
+        error.SambaFailure => send(res, 500, "samba_failure", "Samba rejected the operation. Check the host configuration and service logs."),
         error.SnapraidAuth => send(res, 502, "snapraid_auth", "SnapRAID Daemon rejected the configured credentials."),
         error.SnapraidIncompatible => send(res, 502, "snapraid_incompatible", "Unexpected SnapRAID Daemon protocol or configuration binding."),
         error.SnapraidTimeout => send(res, 504, "snapraid_timeout", "SnapRAID Daemon did not respond in time."),

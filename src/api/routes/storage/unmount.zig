@@ -1,6 +1,8 @@
 const std = @import("std");
 const httpz = @import("httpz");
 const App = @import("../../../app.zig").App;
+const samba = @import("../../../features/shares/service.zig");
+const storage = @import("../../../features/storage/types.zig");
 
 pub fn handle(
     app: *App,
@@ -18,6 +20,11 @@ pub fn handle(
         false
     else
         return error.InvalidRequest;
+    if (app.shares != null) {
+        try storage.validateName(name);
+        const target = try req.arena.print("{s}/{s}", .{ app.storage.root, name });
+        try samba.protectUnmount(app.shares, req.arena, target);
+    }
     try app.storage.unmount(req.arena, name, remove_persistent);
     res.status = 204;
 }

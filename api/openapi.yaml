@@ -10,6 +10,92 @@ security:
   - apiToken: []
 
 paths:
+  /shares/samba:
+    get:
+      operationId: getSambaOverview
+      responses:
+        "200":
+          description: Samba setup state, selectable mounted filesystems, shares, and users.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SambaOverview" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /shares/samba/setup:
+    post:
+      operationId: setupSambaRegistry
+      responses:
+        "204": { description: Registry configuration is ready. }
+        default: { $ref: "#/components/responses/Error" }
+
+  /shares/samba/shares:
+    post:
+      operationId: createSambaShare
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SambaShareInput" }
+      responses:
+        "204": { description: Share created. }
+        default: { $ref: "#/components/responses/Error" }
+
+  /shares/samba/shares/{name}:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema: { type: string }
+    put:
+      operationId: updateSambaShare
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SambaShareInput" }
+      responses:
+        "204": { description: Share path and access replaced. }
+        default: { $ref: "#/components/responses/Error" }
+    delete:
+      operationId: removeSambaShare
+      responses:
+        "204": { description: Share removed without removing its files. }
+        default: { $ref: "#/components/responses/Error" }
+
+  /shares/samba/users:
+    post:
+      operationId: enrollSambaUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SambaEnroll" }
+      responses:
+        "204": { description: Samba account enrolled. }
+        default: { $ref: "#/components/responses/Error" }
+
+  /shares/samba/users/{username}:
+    parameters:
+      - name: username
+        in: path
+        required: true
+        schema: { type: string }
+    patch:
+      operationId: changeSambaUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SambaAccountChange" }
+      responses:
+        "204": { description: Samba password or sign-in status updated. }
+        default: { $ref: "#/components/responses/Error" }
+    delete:
+      operationId: removeSambaUser
+      responses:
+        "204": { description: Samba login and managed grants removed; Linux account and files retained. }
+        default: { $ref: "#/components/responses/Error" }
+
   /docker/system/ping:
     get:
       operationId: pingDocker
@@ -2805,6 +2891,78 @@ components:
           schema: {$ref: "#/components/schemas/SnapraidProposal"}
 
   schemas:
+    SambaOverview:
+      type: object
+      required: [state, running, mounts, shares, users]
+      properties:
+        state: { type: string, enum: [disabled, unavailable, setup_required, ready] }
+        running: { type: boolean }
+        mounts:
+          type: array
+          items: { type: string }
+        shares:
+          type: array
+          items: { $ref: "#/components/schemas/SambaShare" }
+        users:
+          type: array
+          items: { $ref: "#/components/schemas/SambaUser" }
+    SambaShare:
+      type: object
+      required: [name, path, mount, access]
+      properties:
+        name: { type: string }
+        path: { type: string }
+        mount:
+          type: [string, "null"]
+          description: Null for a share managed outside Hivedenz.
+        access:
+          type: array
+          items: { $ref: "#/components/schemas/SambaGrant" }
+    SambaShareInput:
+      type: object
+      additionalProperties: false
+      required: [name, path, mount, access]
+      properties:
+        name:
+          type: string
+          maxLength: 32
+          pattern: '^[a-z0-9][a-z0-9_-]*$'
+          description: Immutable across updates.
+        path: { type: string, description: Existing absolute directory on the selected mounted filesystem. }
+        mount: { type: string, description: Exact approved mountpoint. }
+        access:
+          type: array
+          maxItems: 64
+          items: { $ref: "#/components/schemas/SambaGrant" }
+    SambaGrant:
+      type: object
+      additionalProperties: false
+      required: [username, mode]
+      properties:
+        username: { type: string }
+        mode: { type: string, enum: [read, write] }
+    SambaUser:
+      type: object
+      required: [username, enabled]
+      properties:
+        username: { type: string }
+        enabled: { type: boolean }
+    SambaEnroll:
+      type: object
+      additionalProperties: false
+      required: [username, password, create_linux]
+      properties:
+        username: { type: string, maxLength: 32, pattern: '^[a-z_][a-z0-9_-]*$' }
+        password: { type: string, writeOnly: true, minLength: 1, maxLength: 127 }
+        create_linux: { type: boolean, description: Create a locked, no-home Linux account with a nologin shell. }
+    SambaAccountChange:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      maxProperties: 1
+      properties:
+        password: { type: string, writeOnly: true, minLength: 1, maxLength: 127 }
+        enabled: { type: boolean }
     DockerIdentifier:
       type: string
       minLength: 1

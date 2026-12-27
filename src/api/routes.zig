@@ -70,11 +70,12 @@ pub fn register(
     const item = collection ++ "/:id";
     try router.tryGet(base ++ "/slots", arrays.slots, .{});
     try router.tryGet(base ++ "/targets", arrays.targets, .{});
-    try router.tryPatch(base ++ "/targets/:id", setup.updateTarget, .{ .dispatcher = App.dispatchSnapraidSetup });
-    try router.tryDelete(base ++ "/targets/:id", setup.removeTarget, .{ .dispatcher = App.dispatchSnapraidSetup });
+    const exclusive = App.dispatchTopologyExclusive;
+    try router.tryPatch(base ++ "/targets/:id", setup.updateTarget, .{ .dispatcher = exclusive });
+    try router.tryDelete(base ++ "/targets/:id", setup.removeTarget, .{ .dispatcher = exclusive });
     try router.tryGet(base ++ "/setup-candidates", setup.candidates, .{});
     try router.tryPost(base ++ "/setup-previews", setup.preview, .{});
-    try router.tryPost(base ++ "/setup", setup.apply, .{ .dispatcher = App.dispatchSnapraidSetup });
+    try router.tryPost(base ++ "/setup", setup.apply, .{ .dispatcher = exclusive });
     try router.tryPost(base ++ "/array-previews", arrays.preview, .{});
     try router.tryGet(collection, daemon.list, .{});
     try router.tryPost(collection, arrays.create, .{});
@@ -118,12 +119,25 @@ pub fn register(
     try router.tryDelete(
         "/api/v1/storage/mounts/:name",
         @import("routes/storage/unmount.zig").handle,
-        .{},
+        .{ .dispatcher = exclusive },
     );
 
     const external_mounts = @import("routes/storage/external_mounts.zig");
     try router.tryPost("/api/v1/storage/external-mounts", external_mounts.mount, .{});
-    try router.tryPost("/api/v1/storage/external-mounts/unmount", external_mounts.unmount, .{});
+    try router.tryPost("/api/v1/storage/external-mounts/unmount", external_mounts.unmount, .{
+        .dispatcher = exclusive,
+    });
+
+    const samba = @import("routes/shares/samba.zig");
+    const smb = "/api/v1/shares/samba";
+    try router.tryGet(smb, samba.overview, .{ .dispatcher = exclusive });
+    try router.tryPost(smb ++ "/setup", samba.setup, .{ .dispatcher = exclusive });
+    try router.tryPost(smb ++ "/shares", samba.createShare, .{ .dispatcher = exclusive });
+    try router.tryPut(smb ++ "/shares/:name", samba.updateShare, .{ .dispatcher = exclusive });
+    try router.tryDelete(smb ++ "/shares/:name", samba.removeShare, .{ .dispatcher = exclusive });
+    try router.tryPost(smb ++ "/users", samba.enroll, .{ .dispatcher = exclusive });
+    try router.tryPatch(smb ++ "/users/:username", samba.changeUser, .{ .dispatcher = exclusive });
+    try router.tryDelete(smb ++ "/users/:username", samba.removeUser, .{ .dispatcher = exclusive });
 
     const docker_base = "/api/v1/docker";
     const docker_stacks = @import("routes/docker/stacks.zig");

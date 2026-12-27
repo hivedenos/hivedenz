@@ -6,6 +6,7 @@ const Config = config_mod.Config;
 const Storage = @import("features/storage/service.zig").Service;
 const Auth = @import("features/auth/service.zig").Service;
 const Docker = @import("features/docker/service.zig").Service;
+const Samba = @import("features/shares/service.zig");
 const middleware = @import("api/middleware.zig");
 const errors = @import("api/errors.zig");
 
@@ -15,6 +16,7 @@ pub const App = struct {
     auth: Auth,
     storage: Storage,
     docker: Docker,
+    shares: ?Samba.Config,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -35,6 +37,7 @@ pub const App = struct {
             .auth = auth,
             .storage = storage,
             .docker = docker,
+            .shares = config.shares,
         };
     }
 
@@ -59,7 +62,7 @@ pub const App = struct {
         action(self, req, res) catch |err| errors.from(res, err);
     }
 
-    pub fn dispatchSnapraidSetup(
+    pub fn dispatchTopologyExclusive(
         self: *App,
         action: httpz.Action(*App),
         req: *httpz.Request,

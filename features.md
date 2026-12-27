@@ -19,8 +19,7 @@ For the linux management it should support the following:
   - [x] formatting eligible whole disks and partitions as ext4
 
 - samba management
-  - add and remove samba users
-  - add and remove samba shares
+  - [x] manage standalone Samba users and registry shares from Network Shares
 
 - host monitoring
   - cpu
@@ -130,6 +129,52 @@ The [migration runbook](web/README.md#migrating-a-legacy-managed-stack-without-l
 covers the cutover. Keep a pre-upgrade copy of the stack records if you may
 need to restore the previous release; do not assume it can read records written
 by the Dockerz release.
+
+## Network Shares
+
+Install standalone Samba (`smbd`, `testparm`, `pdbedit`, `smbpasswd` and
+`libsmbconf.so.0`) on the Hivedenz host. The server must use `tdbsam` and
+systemd. Add an opt-in `shares` block to Hivedenz’s configuration:
+
+```json
+{
+  "shares": {
+    "mounts": ["/srv/media", "/mnt/hivedenz/archive"],
+    "unit": "smbd.service"
+  }
+}
+```
+
+Use `smb.service` on hosts that name the unit that way. `config_path` defaults to
+`/etc/samba/smb.conf` and must match the service’s configuration. Use the
+packaged `/usr/bin/hivedenz` on the same host and in the same mount namespace as
+Samba. Configure the SMB listener and firewall separately. Use the Hivedenz API
+over verified HTTPS or trusted loopback when submitting passwords.
+
+Open **Network Shares → Samba → Set up Samba**. Setup backs up the main Samba
+configuration, adds `include = registry` in `[global]` if needed and validates
+the configuration before applying it. Existing shares can be listed but are
+not adopted. Samba must be running to serve files; Hivedenz does not start it
+or change its boot policy. NFS and SFTP are visible but unavailable.
+
+Only mounted, UUID-bearing local block filesystems on the explicit allowlist
+can be selected. Specify an existing directory on the selected mount. Paths use
+ASCII letters, digits, `/`, `.`, `_` and `-`; directory ancestors must be
+root-owned and not writable by group or other users. Symlinks and nested mounts
+in the exported directory are rejected. Each new SMB connection verifies that
+the saved filesystem and mount root are still present before it can access the
+share. Remove or move managed shares before unmounting their filesystem through
+Hivedenz. Privileged changes made directly on the host are outside Hivedenz’s
+coordination. Removing a share retains its directory and files.
+
+Enroll an eligible existing Linux account or create one with a locked Linux
+password, a `nologin` shell and no home directory. Samba passwords remain
+separate. Share grants are explicit (read or read/write); no guests are allowed,
+and the underlying Linux permissions still apply. Removing a Samba account
+revokes its managed share grants but retains the Linux account and files. It
+also removes that account’s Samba login for shares managed outside Hivedenz.
+Clients with existing connections may need to disconnect and reconnect for
+account and access changes to take effect.
 
 ## Implemented storage listing
 

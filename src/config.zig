@@ -3,6 +3,7 @@ const types = @import("features/storage/types.zig");
 const snapraid = @import("features/storage/snapraid/types.zig");
 const docker = @import("features/docker/types.zig");
 const external = @import("platform/linux/storage/external_mounts.zig");
+const samba = @import("features/shares/service.zig");
 
 pub const MergerfsBranch = struct {
     id: []const u8,
@@ -34,6 +35,7 @@ pub const Config = struct {
     allow_mergerfs_mounted_branches: bool = true,
     allowed_filesystems: []const []const u8 = &.{},
     docker: ?docker.Config = null,
+    shares: ?samba.Config = null,
 };
 
 pub fn parseListenAddress(ip: []const u8, port: u16) !std.Io.net.IpAddress {
@@ -88,6 +90,11 @@ pub fn parseSlice(
     errdefer parsed.deinit();
 
     const config = parsed.value;
+    if (config.shares) |shares| {
+        samba.validate(shares) catch return error.InvalidConfiguration;
+        if (std.mem.eql(u8, shares.config_path, path) or
+            std.mem.eql(u8, shares.config_path, config.token_file)) return error.InvalidConfiguration;
+    }
     _ = try parseListenAddress(config.ip, config.port);
     try snapraid.validate(config.snapraid_root, config.snapraid_slots, config.snapraid_targets);
     if (config.docker) |docker_config| {

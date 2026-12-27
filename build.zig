@@ -123,6 +123,12 @@ pub fn build(b: *std.Build) void {
         .file = b.path("src/platform/linux/storage/snapraid.c"),
         .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
     });
+    for ([_][]const u8{ "samba.c", "mount_guard.c" }) |source| {
+        exe.root_module.addCSourceFile(.{
+            .file = b.path(b.fmt("src/platform/linux/shares/{s}", .{source})),
+            .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
+        });
+    }
     // systemd.pc describes installation paths; libsystemd.pc supplies sd-bus.
     exe.root_module.linkSystemLibrary("libsystemd", .{ .use_pkg_config = .force });
     for ([_][]const u8{ "mount", "blkid", "curl" }) |library| {
