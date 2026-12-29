@@ -2,6 +2,7 @@ const std = @import("std");
 const httpz = @import("httpz");
 const App = @import("../../../app.zig").App;
 const stacks = @import("../../../features/docker/stacks.zig");
+const stack_assets = @import("../../../features/docker/stack_assets.zig");
 const stack_engine = @import("../../../features/docker/stack_engine.zig");
 const Service = @import("../../../features/docker/service.zig").Service;
 const jobs = @import("../../../features/docker/jobs.zig");
@@ -19,7 +20,7 @@ pub fn get(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const store = app.docker.stacks orelse return error.DockerStackStoreDisabled;
     const project = try http.pathParam(req, "project");
     const detail = try store.get(req.arena, project);
-    try http.writeJson(res, 200, StackJson{ .summary = detail.summary, .yaml = detail.yaml, .variables = detail.variables });
+    try http.writeJson(res, 200, StackJson{ .summary = detail.summary, .yaml = detail.yaml, .variables = detail.variables, .files = detail.files });
 }
 
 pub fn save(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
@@ -29,9 +30,10 @@ pub fn save(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
         yaml: []const u8,
         revision: u32,
         variables: []const Variable = &.{},
+        files: ?[]const stack_assets.File = null,
     });
-    const detail = try store.save(req.arena, project, body.revision, body.yaml, body.variables);
-    try http.writeJson(res, 200, StackJson{ .summary = detail.summary, .yaml = detail.yaml, .variables = detail.variables });
+    const detail = try store.saveWithFiles(req.arena, project, body.revision, body.yaml, body.variables, body.files);
+    try http.writeJson(res, 200, StackJson{ .summary = detail.summary, .yaml = detail.yaml, .variables = detail.variables, .files = detail.files });
 }
 
 pub fn inspectDefinition(_: *App, req: *httpz.Request, res: *httpz.Response) !void {
@@ -49,11 +51,11 @@ pub fn listSources(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
 pub fn readSource(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
     const store = app.docker.stacks orelse return error.DockerStackStoreDisabled;
     const project = try http.pathParam(req, "project");
-    const yaml = store.readSource(req.arena, project) catch |err| switch (err) {
+    const source = store.readSource(req.arena, project) catch |err| switch (err) {
         error.DockerStackNotFound => return error.DockerComposeSourceNotFound,
         else => return err,
     };
-    try http.writeJson(res, 200, .{ .yaml = yaml });
+    try http.writeJson(res, 200, .{ .yaml = source.yaml, .files = source.files });
 }
 
 pub fn preview(app: *App, req: *httpz.Request, res: *httpz.Response) !void {
@@ -71,8 +73,12 @@ fn previewService(service: *Service, req: *httpz.Request, res: *httpz.Response) 
         return;
     };
     defer lease.release();
-    const result = stack_engine.review(req.arena, lease.client, deployment) catch |err| {
-        http.fail(res, lease.captureError(err, &diag), &diag);
+    var assets_dir = try store.openAssets(project, body.revision, .deploy);
+    defer if (assets_dir) |*dir| dir.close(store.io);
+    var diagnostic: @import("dockerz").engine.RequestDiagnostic = .{};
+    defer diagnostic.deinit();
+    const result = stack_engine.reviewWithAssets(req.arena, lease.client.requestScope(&diagnostic), deployment, store.io, assets_dir) catch |err| {
+        http.fail(res, lease.captureScopedError(err, &diagnostic, &diag), &diag);
         return;
     };
     try http.writeJson(res, 200, result);
@@ -95,16 +101,24 @@ fn submit(service: *Service, req: *httpz.Request, res: *httpz.Response, action: 
     var arena = std.heap.ArenaAllocator.init(service.allocator);
     var submitted = false;
     defer if (!submitted) arena.deinit();
+    var assets_dir = try store.openAssets(project, body.revision, action);
+    defer if (!submitted) if (assets_dir) |*dir| dir.close(store.io);
     var loaded = if (action == .deploy) blk: {
         const proposed = try store.preview(req.arena, project, body.revision);
-        break :blk stack_engine.load(service.allocator, proposed, null) catch |err| switch (err) {
+        break :blk stack_engine.loadWithAssets(service.allocator, proposed, null, store.io, assets_dir) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.DockerStackDefinitionInvalid,
         };
     } else null;
     defer if (!submitted) if (loaded) |*value| value.deinit();
     const claim = try store.begin(arena.allocator(), project, body.revision, action);
-    const work: jobs.StackWork = .{ .arena = arena, .deployment = claim.deployment, .project = loaded };
+    const work: jobs.StackWork = .{
+        .arena = arena,
+        .io = store.io,
+        .deployment = claim.deployment,
+        .project = loaded,
+        .assets_dir = assets_dir,
+    };
     const accepted = worker.submit(switch (action) {
         .deploy => .{ .stack_deploy = work },
         .teardown => .{ .stack_teardown = work },
@@ -124,6 +138,7 @@ const StackJson = struct {
     summary: stacks.Summary,
     yaml: ?[]const u8 = null,
     variables: []const Variable = &.{},
+    files: []const stack_assets.FileMeta = &.{},
 
     pub fn jsonStringify(self: StackJson, json: *std.json.Stringify) !void {
         try json.beginObject();
@@ -137,6 +152,10 @@ const StackJson = struct {
             try json.write(yaml);
             try json.objectField("variables");
             try json.write(self.variables);
+            if (self.files.len != 0) {
+                try json.objectField("files");
+                try json.write(self.files);
+            }
         }
         try json.endObject();
     }
@@ -331,7 +350,7 @@ test "live Dockerz cutover refuses legacy ownership and preserves volume bytes t
     try std.testing.expectEqualStrings(volume_name, deployed.value.Mounts.?[0].Name.?);
     {
         const deployment = try store.preview(a, "smoke", 2);
-        const review = try stack_engine.review(a, lease.client, deployment);
+        const review = try stack_engine.review(a, lease.client.requestScope(null), deployment);
         try std.testing.expect(review.can_deploy);
         for (review.impact.?) |change| try std.testing.expectEqual(.preserve, change.action);
         try std.testing.expectEqual(2, review.impact.?.len);
@@ -352,7 +371,7 @@ test "live Dockerz cutover refuses legacy ownership and preserves volume bytes t
     try std.testing.expect(orphan.value.State.?.Running == true);
     {
         const deployment = try store.preview(a, "smoke", 3);
-        const review = try stack_engine.review(a, lease.client, deployment);
+        const review = try stack_engine.review(a, lease.client.requestScope(null), deployment);
         const impact = review.impact orelse return error.MissingDeploymentImpact;
         try std.testing.expectEqual(2, impact.len);
         try std.testing.expectEqual(.replace, impact[0].action);
@@ -411,7 +430,7 @@ test "live Dockerz cutover refuses legacy ownership and preserves volume bytes t
     _ = try store.save(a, "smoke", 5, anonymous_yaml ++ "    environment:\n      UPDATED: yes\n", &.{});
     {
         const deployment = try store.preview(a, "smoke", 6);
-        const review = try stack_engine.review(a, lease.client, deployment);
+        const review = try stack_engine.review(a, lease.client.requestScope(null), deployment);
         try std.testing.expect(!review.can_deploy);
         try std.testing.expect(review.impact == null);
         try std.testing.expectEqualStrings("DockerStackVolumeMappingRequired", review.issues[0].code);
@@ -436,7 +455,7 @@ test "managed deploy rejects unsupported YAML without claiming or contacting Doc
     });
     defer service.deinit();
     const store = service.stacks.?;
-    _ = try store.save(wt.req.arena, "smoke", 0, "services:\n  server:\n    build: .\n", &.{});
+    _ = try store.save(wt.req.arena, "smoke", 0, "services:\n  server:\n    deploy:\n      mode: global\n", &.{});
     wt.param("project", "smoke");
     wt.header("content-type", "application/json");
     wt.json(.{ .revision = 1 });
@@ -463,4 +482,71 @@ test "Compose stack summaries have explicit nulls and do not expose YAML" {
     try std.testing.expect(item.get("deployment_error").? == .null);
     try std.testing.expect(item.get("deployment_warning").? == .null);
     try std.testing.expect(item.get("yaml") == null);
+}
+
+test "saved stack files support env_file and read-only build preview without mutating Docker" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var listener = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const server_task = try std.Thread.spawn(.{}, struct {
+        fn serve(s_io: std.Io, l: *std.Io.net.Server) !void {
+            const replies = [_]struct { target: []const u8, status: std.http.Status = .ok, body: []const u8 }{
+                .{ .target = "/version", .body = "{\"ApiVersion\":\"1.55\",\"MinAPIVersion\":\"1.44\"}" },
+                .{ .target = "/v1.55/containers/json?all=true", .body = "[]" },
+                .{ .target = "/v1.55/networks?filters=", .body = "[]" },
+                .{ .target = "/v1.55/volumes?filters=", .body = "{\"Volumes\":[]}" },
+                .{ .target = "/v1.55/networks/hivedenz-", .status = .not_found, .body = "{\"message\":\"missing\"}" },
+                .{ .target = "/v1.55/containers/hivedenz-", .status = .not_found, .body = "{\"message\":\"missing\"}" },
+                .{ .target = "/v1.55/containers/hivedenz-", .status = .not_found, .body = "{\"message\":\"missing\"}" },
+                .{ .target = "/v1.55/containers/json?all=true&filters=", .body = "[]" },
+            };
+            for (replies) |reply| {
+                const stream = try l.accept(s_io);
+                defer stream.close(s_io);
+                var in_buf: [4096]u8 = undefined;
+                var out_buf: [2048]u8 = undefined;
+                var reader = stream.reader(s_io, &in_buf);
+                var writer = stream.writer(s_io, &out_buf);
+                var server = std.http.Server.init(&reader.interface, &writer.interface);
+                var req = try server.receiveHead();
+                try std.testing.expectEqual(std.http.Method.GET, req.head.method);
+                try std.testing.expect(std.mem.startsWith(u8, req.head.target, reply.target));
+                try req.respond(reply.body, .{ .status = reply.status, .keep_alive = false });
+            }
+        }
+    }.serve, .{ io, &listener });
+    defer server_task.join();
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var service = try Service.init(std.testing.allocator, io, .{
+        .tcp = .{ .host = "127.0.0.1", .port = listener.socket.address.getPort() },
+        .compose_root = try a.dupeSentinel(u8, root, 0),
+    });
+    defer service.deinit();
+    const store = service.stacks.?;
+    const detail = try store.saveWithFiles(a, "builder", 0,
+        \\services:
+        \\  app:
+        \\    build: .
+        \\    env_file: ./app.env
+        , &.{}, &.{
+            .{ .path = "app.env", .content = "SECRET=1\n" },
+            .{ .path = "Dockerfile", .content = "FROM alpine\n" },
+        });
+    try std.testing.expectEqual(@as(usize, 2), detail.files.len);
+    var assets_dir = (try store.openAssets("builder", 1, .deploy)).?;
+    defer assets_dir.close(io);
+    const deployment = try store.preview(a, "builder", 1);
+    var lease = try service.acquire(null);
+    defer lease.release();
+    const preview_result = try stack_engine.reviewWithAssets(a, lease.client.requestScope(null), deployment, io, assets_dir);
+    try std.testing.expect(preview_result.can_deploy);
+    try std.testing.expectEqual(@as(usize, 1), preview_result.services.len);
+    try std.testing.expectEqual(@as(?bool, true), preview_result.services[0].build_configured);
+    try std.testing.expectEqualStrings("build_on_deploy", preview_result.issues[0].code);
 }

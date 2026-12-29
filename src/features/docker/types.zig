@@ -4,6 +4,8 @@ const dockerz = @import("dockerz");
 pub const default_socket_path: [:0]const u8 = "/var/run/docker.sock";
 pub const max_pool_size: u8 = 16;
 pub const max_message_bytes: usize = 512;
+const max_response_body_bytes = 64 * 1024 * 1024;
+const max_error_body_bytes = 1024 * 1024;
 pub const project_name_limit = 64;
 pub const yaml_limit = 192 * 1024;
 
@@ -53,13 +55,27 @@ pub const ComposeLabels = struct {
 pub const Config = struct {
     socket_path: ?[:0]const u8 = null,
     tcp: ?TcpConfig = null,
+    discover: bool = false,
+    host: ?[]const u8 = null,
+    context: ?[]const u8 = null,
+    docker_config_dir: ?[:0]const u8 = null,
     pool_size: u8 = 4,
+    api_version: ?[]const u8 = null,
+    response_body_limit: usize = 8 * 1024 * 1024,
+    error_body_limit: usize = max_error_body_bytes,
     enable_events: bool = false,
     compose_root: ?[:0]const u8 = null,
     compose_labels: ComposeLabels = .{},
 
     pub fn effectiveSocketPath(self: Config) [:0]const u8 {
         return self.socket_path orelse default_socket_path;
+    }
+
+    pub fn apiVersionPolicy(self: Config) !dockerz.engine.ApiVersionPolicy {
+        const input = self.api_version orelse return .negotiate;
+        const version = dockerz.engine.Version.parse_version(input) catch return error.InvalidConfiguration;
+        if (!dockerz.engine.supported_versions.isSupported(version)) return error.InvalidConfiguration;
+        return .{ .exact = version };
     }
 };
 
@@ -113,9 +129,30 @@ pub fn validate(config: Config) !void {
         return error.InvalidConfiguration;
     }
 
+    _ = try config.apiVersionPolicy();
+    if (config.response_body_limit == 0 or config.response_body_limit > max_response_body_bytes or
+        config.error_body_limit == 0 or config.error_body_limit > max_error_body_bytes)
+    {
+        return error.InvalidConfiguration;
+    }
+
     if (config.socket_path != null and config.tcp != null) {
         return error.InvalidConfiguration;
     }
+
+    if (config.discover and (config.socket_path != null or config.tcp != null)) {
+        return error.InvalidConfiguration;
+    }
+    if (!config.discover and (config.host != null or config.context != null)) {
+        return error.InvalidConfiguration;
+    }
+    if (config.host) |host| {
+        if (host.len == 0 or std.mem.indexOfScalar(u8, host, 0) != null) return error.InvalidConfiguration;
+    }
+    if (config.context) |ctx| {
+        if (ctx.len == 0 or std.mem.indexOfScalar(u8, ctx, 0) != null) return error.InvalidConfiguration;
+    }
+    if (config.docker_config_dir) |dir| try validateAbsolutePath(dir, true);
 
     if (config.tcp) |tcp| {
         if (tcp.port == 0 or tcp.host.len == 0) return error.InvalidConfiguration;
@@ -187,6 +224,20 @@ test "validate accepts default unix config and valid tcp tls config" {
         },
         .pool_size = 8,
     });
+}
+
+test "validate bounds buffered Engine response limits, discovery flags, and version pins" {
+    try validate(.{ .api_version = "1.55", .response_body_limit = 1024, .error_body_limit = 512 });
+    try validate(.{ .discover = true, .host = "tcp://127.0.0.1:2375", .docker_config_dir = "/etc/docker" });
+    try std.testing.expectError(error.InvalidConfiguration, validate(.{ .discover = true, .socket_path = "/var/run/docker.sock" }));
+    try std.testing.expectError(error.InvalidConfiguration, validate(.{ .discover = true, .tcp = .{ .host = "127.0.0.1" } }));
+    try std.testing.expectError(error.InvalidConfiguration, validate(.{ .host = "tcp://127.0.0.1:2375" }));
+    try std.testing.expectError(error.InvalidConfiguration, validate(.{ .context = "remote" }));
+    try std.testing.expectError(error.InvalidConfiguration, validate(.{ .docker_config_dir = "relative" }));
+    try std.testing.expectError(error.InvalidConfiguration, validate(.{ .api_version = "v1.55" }));
+    try std.testing.expectError(error.InvalidConfiguration, validate(.{ .api_version = "1.0" }));
+    try std.testing.expectError(error.InvalidConfiguration, validate(.{ .response_body_limit = max_response_body_bytes + 1 }));
+    try std.testing.expectError(error.InvalidConfiguration, validate(.{ .error_body_limit = 0 }));
 }
 
 test "validate rejects ambiguous or malformed docker config" {

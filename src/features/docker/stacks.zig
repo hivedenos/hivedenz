@@ -1,5 +1,6 @@
 const std = @import("std");
 const types = @import("types.zig");
+const stack_assets = @import("stack_assets.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Variable = @import("dockerz").compose.Variable;
@@ -32,8 +33,13 @@ pub const Detail = struct {
     summary: Summary,
     yaml: []const u8,
     variables: []const Variable,
+    files: []const stack_assets.FileMeta = &.{},
 };
 pub const Source = struct { project: []const u8, filename: []const u8 };
+pub const SourceContent = struct {
+    yaml: []const u8,
+    files: []const stack_assets.File = &.{},
+};
 
 pub const Action = enum { deploy, teardown };
 
@@ -248,12 +254,12 @@ pub const Store = struct {
         return items.items;
     }
 
-    pub fn readSource(self: *Store, arena: Allocator, project: []const u8) ![]const u8 {
+    pub fn readSource(self: *Store, arena: Allocator, project: []const u8) !SourceContent {
         try validateProject(project);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        const dir = (try self.openProject(project, .read)) orelse return error.DockerStackNotFound;
+        const dir = (try self.openProject(project, .write)) orelse return error.DockerStackNotFound;
         defer dir.close(self.io);
         if (try self.hasRecord(dir)) return error.DockerStackNotFound;
         for (source_names) |filename| {
@@ -271,7 +277,8 @@ pub const Store = struct {
                 error.OutOfMemory => error.OutOfMemory,
             };
             try validateYaml(bytes.items);
-            return bytes.toOwnedSlice(arena);
+            const files = try stack_assets.importSourceDir(self.io, arena, dir);
+            return .{ .yaml = try bytes.toOwnedSlice(arena), .files = files };
         }
         return error.DockerStackNotFound;
     }
@@ -283,11 +290,32 @@ pub const Store = struct {
         const record = try self.openRecord(arena, project);
         defer record.file.close(self.io);
         const draft = try record.readDraft(self.io, arena);
+        var files: []const stack_assets.FileMeta = &.{};
+        if (try self.openProject(project, .read)) |dir| {
+            defer dir.close(self.io);
+            var snap_buf: [32]u8 = undefined;
+            files = try stack_assets.listSnapshot(self.io, arena, dir, stack_assets.snapshotName(&snap_buf, record.metadata.revision));
+        }
         return .{
             .summary = self.summary(project, record.metadata),
             .yaml = draft.yaml,
             .variables = try draft.variables(arena),
+            .files = files,
         };
+    }
+
+    pub fn openAssets(self: *Store, project: []const u8, revision: u32, action: Action) !?Io.Dir {
+        try validateProject(project);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const dir = (try self.openProject(project, .read)) orelse return null;
+        defer dir.close(self.io);
+        var snap_buf: [32]u8 = undefined;
+        const name = switch (action) {
+            .deploy => stack_assets.snapshotName(&snap_buf, revision),
+            .teardown => stack_assets.applied_name,
+        };
+        return stack_assets.openSnapshot(self.io, dir, name);
     }
 
     pub fn save(
@@ -298,9 +326,22 @@ pub const Store = struct {
         yaml: []const u8,
         variables: []const Variable,
     ) !Detail {
+        return self.saveWithFiles(arena, project, expected_revision, yaml, variables, null);
+    }
+
+    pub fn saveWithFiles(
+        self: *Store,
+        arena: Allocator,
+        project: []const u8,
+        expected_revision: u32,
+        yaml: []const u8,
+        variables: []const Variable,
+        files: ?[]const stack_assets.File,
+    ) !Detail {
         try validateProject(project);
         const key = projectKey(project);
         try validateYaml(yaml);
+        if (files) |asset_files| try stack_assets.validateFiles(arena, asset_files);
         const encoded = try encodeVariables(arena, variables);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -329,11 +370,23 @@ pub const Store = struct {
                 .deployment_error = null,
             };
         }
+        var project_dir = try self.ensureProject(project);
+        defer project_dir.close(self.io);
+        var next_buf: [32]u8 = undefined;
+        const next_name = stack_assets.snapshotName(&next_buf, metadata.revision);
+        if (files) |asset_files| {
+            try stack_assets.writeSnapshot(self.io, self.allocator, project_dir, next_name, asset_files);
+        } else if (existing) |record| {
+            var old_buf: [32]u8 = undefined;
+            try stack_assets.copySnapshot(self.io, self.allocator, project_dir, stack_assets.snapshotName(&old_buf, record.metadata.revision), next_name);
+        }
+        const saved_files = try stack_assets.listSnapshot(self.io, arena, project_dir, next_name);
         try self.commit(project, metadata, .{
             .draft = .{ .yaml = yaml, .encoded_variables = encoded },
             .applied = if (existing) |record| try record.readApplied(self.io, arena) else .{},
         }, existing != null);
-        return .{ .summary = self.summary(project, metadata), .yaml = yaml, .variables = variables };
+        stack_assets.pruneRevisions(self.io, project_dir, metadata.revision);
+        return .{ .summary = self.summary(project, metadata), .yaml = yaml, .variables = variables, .files = saved_files };
     }
 
     pub fn preview(self: *Store, arena: Allocator, project: []const u8, revision: u32) !Deployment {
@@ -430,6 +483,24 @@ pub const Store = struct {
             },
         }
         const draft = try record.readDraft(self.io, arena);
+        if (failure == null) {
+            if (try self.openProject(project, .write)) |dir| {
+                defer dir.close(self.io);
+                switch (action) {
+                    .deploy => {
+                        var rev_buf: [32]u8 = undefined;
+                        try stack_assets.copySnapshot(
+                            self.io,
+                            self.allocator,
+                            dir,
+                            stack_assets.snapshotName(&rev_buf, revision),
+                            stack_assets.applied_name,
+                        );
+                    },
+                    .teardown => stack_assets.deleteSnapshot(self.io, dir, stack_assets.applied_name),
+                }
+            }
+        }
         try self.commit(project, metadata, .{
             .draft = draft,
             .applied = if (failure != null) try record.readApplied(self.io, arena) else switch (action) {
@@ -1168,15 +1239,15 @@ test "Compose sources are immediate regular files and remain untouched when impo
     try testing.expectEqualStrings("compose.yml", sources[0].filename);
     try testing.expectEqualStrings("preferred", sources[1].project);
     try testing.expectEqualStrings("compose.yaml", sources[1].filename);
-    try testing.expectEqualStrings(yml, try store.readSource(arena, "fallback"));
-    try testing.expectEqualStrings(yaml, try store.readSource(arena, "preferred"));
+    try testing.expectEqualStrings(yml, (try store.readSource(arena, "fallback")).yaml);
+    try testing.expectEqualStrings(yaml, (try store.readSource(arena, "preferred")).yaml);
     for ([_][]const u8{ "linked", "nested", "pipe" }) |project| {
         try testing.expectError(error.DockerStackNotFound, store.readSource(arena, project));
     }
     try testing.expectError(error.DockerStackInvalid, store.readSource(arena, "../preferred"));
 
     const copied = try store.readSource(arena, "preferred");
-    _ = try store.save(arena, "preferred", 0, copied, &.{});
+    _ = try store.saveWithFiles(arena, "preferred", 0, copied.yaml, &.{}, copied.files);
     try testing.expectError(error.DockerStackNotFound, store.readSource(arena, "preferred"));
     try testing.expectError(error.DockerStackRevisionConflict, store.save(arena, "preferred", 0, yml, &.{}));
     try testing.expectEqualStrings(yaml, (try store.get(arena, "preferred")).yaml);
@@ -1205,7 +1276,7 @@ test "Compose source reads reject invalid encoding and enforce the YAML byte lim
     const bytes = try arena.alloc(u8, types.yaml_limit + 1);
     @memset(bytes, 'x');
     try tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = bytes[0..types.yaml_limit] });
-    try testing.expectEqualStrings(bytes[0..types.yaml_limit], try store.readSource(arena, "web"));
+    try testing.expectEqualStrings(bytes[0..types.yaml_limit], (try store.readSource(arena, "web")).yaml);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = bytes });
     try testing.expectError(error.DockerStackFileTooLarge, store.readSource(arena, "web"));
 }

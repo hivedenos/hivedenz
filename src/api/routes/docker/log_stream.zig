@@ -1,4 +1,5 @@
 const std = @import("std");
+const dockerz = @import("dockerz");
 const httpz = @import("httpz");
 const App = @import("../../../app.zig").App;
 const ClientPool = @import("../../../features/docker/client_pool.zig").ClientPool;
@@ -64,7 +65,9 @@ fn pumpLogs(pool: *ClientPool, stream: std.Io.net.Stream, id: []const u8) void {
         return;
     };
     defer lease.release();
-    lease.client.containers().logs(id, .{
+    var diagnostic: dockerz.engine.RequestDiagnostic = .{};
+    defer diagnostic.deinit();
+    lease.client.requestScope(&diagnostic).containers().logs(id, .{
         .follow = true,
         .timestamps = true,
         .tail = 100,
@@ -72,7 +75,7 @@ fn pumpLogs(pool: *ClientPool, stream: std.Io.net.Stream, id: []const u8) void {
     }, .{ .stdout = &stdout.writer, .stderr = &stderr.writer }) catch |err| {
         if (err == error.WriteFailed) {
             if (wire.remaining == 0) wire.end("limit") catch {};
-        } else if (lease.captureError(err, null) == error.DockerNotFound) {
+        } else if (lease.captureScopedError(err, &diagnostic, null) == error.DockerNotFound) {
             wire.end("not-found") catch {};
         } else {
             wire.end("engine-error") catch {};

@@ -1,4 +1,4 @@
-import { Alert, Box, Button, Group, Stack, Text } from '@mantine/core';
+import { Alert, Box, Button, Checkbox, Group, SegmentedControl, Stack, Text } from '@mantine/core';
 import { useEffect, useRef, useState } from 'react';
 import type { FitAddon, Ghostty, Terminal } from 'ghostty-web';
 import { useStorage } from './api';
@@ -58,6 +58,8 @@ export default function ContainerTerminal({ id, running }: { id: string; running
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
   const [failure, setFailure] = useState<unknown>(null);
+  const [mode, setMode] = useState<'exec' | 'attach'>('exec');
+  const [sendInput, setSendInput] = useState(false);
 
   useEffect(() => () => {
     active.current?.stop();
@@ -150,7 +152,7 @@ export default function ContainerTerminal({ id, running }: { id: string; running
         }
       }
 
-      inputListener = terminal.onData(data => {
+      if (mode === 'exec' || sendInput) inputListener = terminal.onData(data => {
         if (signal.aborted || !path.session || !data) return;
         input ??= new Uint8Array(inputLimit);
         const { read, written } = encoder.encodeInto(data, input.subarray(inputSize));
@@ -166,13 +168,17 @@ export default function ContainerTerminal({ id, running }: { id: string; running
       resizeObserver = new ResizeObserver(() => {
         if (signal.aborted) return;
         fit.fit();
-        desired = dimensions();
-        void flush();
+        if (mode === 'exec') {
+          desired = dimensions();
+          void flush();
+        }
       });
       resizeObserver.observe(host);
       setStatus('Connecting to Docker…');
       const stream = await request(client.POST('/docker/containers/{id}/terminal', {
-        params: { path: { id } }, body: initial, parseAs: 'stream', signal,
+        params: { path: { id } },
+        body: mode === 'attach' ? { mode: 'attach' as const, stdin: sendInput } : { mode: 'exec' as const, ...initial },
+        parseAs: 'stream', signal,
       }));
       if (!stream) throw new Error('The server did not return a terminal stream.');
       for await (const event of terminalEvents(stream)) {
@@ -180,8 +186,8 @@ export default function ContainerTerminal({ id, running }: { id: string; running
         if (event.name === 'ready') {
           if (path.session || !/^[0-9a-f]{32}$/.test(event.data)) throw new Error('Invalid terminal session ID.');
           path.session = event.data;
-          setStatus('Terminal connected.');
-          terminal.focus();
+          setStatus(mode === 'attach' ? (sendInput ? 'Attached with input enabled.' : 'Attached · read-only') : 'Shell connected.');
+          if (mode === 'exec' || sendInput) terminal.focus();
           void flush();
         } else if (event.name === 'output') {
           if (!path.session) throw new Error('Terminal output arrived before the session started.');
@@ -197,7 +203,7 @@ export default function ContainerTerminal({ id, running }: { id: string; running
           return;
         }
       }
-      if (!signal.aborted) setStatus('Terminal disconnected without an exit code.');
+      if (!signal.aborted) setStatus(mode === 'attach' ? 'Main-process connection ended.' : 'Shell disconnected without an exit code.');
     } catch (error) {
       if (!signal.aborted) {
         setFailure(error);
@@ -214,9 +220,24 @@ export default function ContainerTerminal({ id, running }: { id: string; running
 
   return <Stack gap="sm" miw={0}>
     {!running && !busy && <Alert color="orange">Start the container before opening a terminal.</Alert>}
+    <Group><SegmentedControl aria-label="Terminal mode" value={mode} disabled={busy}
+      onChange={value => {
+        setMode(value === 'attach' ? 'attach' : 'exec');
+        setSendInput(false);
+        setFailure(null);
+        setStatus('');
+        display.current?.dispose();
+        display.current = null;
+        viewport.current?.replaceChildren();
+      }} data={[{ value: 'exec', label: 'Shell' }, { value: 'attach', label: 'Main process' }]} /></Group>
+    {mode === 'attach' && <Stack gap="xs">
+      <Text size="sm" c="dimmed">Attach to the running main process without starting a shell. Disconnecting does not stop the container.</Text>
+      <Checkbox label="Send input to the main process" checked={sendInput} disabled={busy}
+        onChange={event => setSendInput(event.currentTarget.checked)} />
+    </Stack>}
     <Group>
-      {busy ? <Button variant="default" onClick={() => { active.current?.stop(); setStatus('Terminal closed.'); }}>Close terminal</Button>
-        : <Button disabled={!running} onClick={() => void start()}>Start terminal</Button>}
+      {busy ? <Button variant="default" onClick={() => { active.current?.stop(); setStatus('Terminal disconnected.'); }}>Disconnect</Button>
+        : <Button disabled={!running} onClick={() => void start()}>{mode === 'attach' ? 'Attach' : 'Start shell'}</Button>}
       <Text size="sm" c="dimmed" role="status">{status}</Text>
     </Group>
     <ErrorNotice error={failure} />

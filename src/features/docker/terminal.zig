@@ -1,5 +1,7 @@
 const std = @import("std");
-const ExecSession = @import("dockerz").engine.containers.ExecSession;
+const engine = @import("dockerz").engine;
+const ExecSession = engine.containers.ExecSession;
+const AttachSession = engine.containers.AttachSession;
 const ClientPool = @import("client_pool.zig").ClientPool;
 
 pub const input_max_bytes = 4096;
@@ -14,10 +16,12 @@ const runtime_seconds = 15 * 60;
 const idle_seconds = 2 * 60;
 
 pub const Size = struct { rows: u16, columns: u16 };
-pub const Options = struct {
-    command: []const []const u8,
-    size: ?Size,
+pub const Options = union(enum) {
+    exec: struct { command: []const []const u8, size: ?Size },
+    attach: struct { stdin: bool },
 };
+const Mode = enum { exec, attach_read, attach_write };
+const Session = union(enum) { exec: ExecSession, attach: AttachSession };
 pub const Input = struct {
     bytes: [input_max_bytes]u8 = undefined,
     len: usize,
@@ -45,6 +49,10 @@ pub const Registry = struct {
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
         const active = try self.lookup(container, session);
+        switch (control.*) {
+            .input => if (active.mode == .attach_read) return error.InvalidRequest,
+            .resize => if (active.mode != .exec) return error.InvalidRequest,
+        }
         const entry: *const [1]Control = @ptrCast(control);
         const count = active.controls.put(io, entry, 0) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
@@ -92,6 +100,7 @@ const Active = struct {
     session: [session_id_bytes]u8,
     closed: std.Io.Event = .unset,
     last_activity_ns: std.atomic.Value(i64),
+    mode: Mode = .exec,
     controls: std.Io.Queue(Control),
     control_buffer: [control_capacity]Control = undefined,
 
@@ -124,11 +133,13 @@ pub fn newId(io: std.Io) ![session_id_bytes]u8 {
 // or an already-upgraded connection whose result has not been consumed yet.
 pub const Opening = struct {
     lease: ?ClientPool.Lease = null,
-    exec: ?ExecSession = null,
+    session: ?Session = null,
     deadline_ns: i64 = 0,
 
     pub fn deinit(self: *Opening) void {
-        if (self.exec) |*exec| exec.deinit();
+        if (self.session) |*session| switch (session.*) {
+            inline else => |*connection| connection.deinit(),
+        };
         if (self.lease) |*lease| lease.release();
         self.* = .{};
     }
@@ -172,13 +183,26 @@ pub const Opening = struct {
     fn open(self: *Opening, pool: *ClientPool, container: []const u8, options: Options) !void {
         self.lease = try pool.acquire(null);
         const lease = &self.lease.?;
-        self.exec = lease.client.containers().execInteractive(container, .{
-            .command = options.command,
-            .timeout = request_timeout,
-        }) catch |err| return lease.captureError(err, null);
-        if (options.size) |size| resize(&self.exec.?, size) catch |err| {
-            return lease.captureError(err, null);
-        };
+        var diagnostic: engine.RequestDiagnostic = .{};
+        defer diagnostic.deinit();
+        const containers = lease.client.requestScope(&diagnostic).containers();
+        switch (options) {
+            .exec => |exec| {
+                const exec_session = containers.execInteractive(container, .{
+                    .command = exec.command,
+                    .timeout = request_timeout,
+                }) catch |err| return lease.captureScopedError(err, &diagnostic, null);
+                self.session = .{ .exec = exec_session };
+                if (exec.size) |size| resize(&self.session.?.exec, size, &diagnostic) catch |err| {
+                    return lease.captureScopedError(err, &diagnostic, null);
+                };
+            },
+            .attach => |attach| {
+                const attach_session = containers.attach(container, .{ .stdin = attach.stdin }) catch |err|
+                    return lease.captureScopedError(err, &diagnostic, null);
+                self.session = .{ .attach = attach_session };
+            },
+        }
     }
 
     pub fn run(
@@ -192,8 +216,12 @@ pub const Opening = struct {
         const io = lease.pool.io;
         var active: Active = undefined;
         active.init(io, container, session);
+        active.mode = switch (self.session.?) {
+            .exec => .exec,
+            .attach => |*attach| if (attach.stdin) .attach_write else .attach_read,
+        };
         registry.publish(io, &active);
-        const end = raceSession(io, registry, &active, &self.exec.?, client, self.deadline_ns) catch |err|
+        const end = raceSession(io, registry, &active, &self.session.?, client, self.deadline_ns) catch |err|
             if (err == error.Canceled) End.shutdown else End.engine_error;
         registry.remove(io, &active);
         self.deinit();
@@ -244,7 +272,7 @@ fn raceSession(
     io: std.Io,
     registry: *Registry,
     active: *Active,
-    exec: *ExecSession,
+    session: *Session,
     client: std.Io.net.Stream,
     deadline_ns: i64,
 ) !End {
@@ -264,7 +292,7 @@ fn raceSession(
     try select.concurrent(.limit, waitLimit, .{
         io, active, deadline_ns, idle_seconds * std.time.ns_per_s,
     });
-    try select.concurrent(.exchange, exchange, .{ io, active, exec, client });
+    try select.concurrent(.exchange, exchange, .{ io, active, session, client });
     return switch (try select.await()) {
         .exchange => |end| end,
         .client => .disconnected,
@@ -274,18 +302,18 @@ fn raceSession(
     };
 }
 
-fn exchange(io: std.Io, active: *Active, exec: *ExecSession, client: std.Io.net.Stream) End {
+fn exchange(io: std.Io, active: *Active, session: *Session, client: std.Io.net.Stream) End {
     var send_buffer: [3072]u8 = undefined;
     var destination = client.writer(io, &send_buffer);
     const wire = &destination.interface;
     send(wire, "ready", &active.session) catch return .disconnected;
 
-    const result = runPumps(io, active, exec, wire) catch return .engine_error;
-    if (result != .eof) return result;
+    const result = runPumps(io, active, session, wire) catch return .engine_error;
+    if (result != .eof or session.* == .attach) return result;
 
     // EOF can race the daemon recording the status. Do not invent a status or
     // inspect concurrently with resize; runPumps has already joined that task.
-    const code = exitCode(exec, io) catch return .engine_error;
+    const code = exitCode(&session.exec, io) catch return .engine_error;
     var digits: [21]u8 = undefined;
     const status = std.fmt.bufPrint(&digits, "{d}", .{code}) catch unreachable;
     send(wire, "exit", status) catch return .disconnected;
@@ -294,47 +322,107 @@ fn exchange(io: std.Io, active: *Active, exec: *ExecSession, client: std.Io.net.
 
 fn exitCode(exec: *ExecSession, io: std.Io) !i64 {
     for (0..4) |_| {
-        if (exec.exitCode()) |code| return code else |err| {
+        if (exec.exitCode(null)) |code| return code else |err| {
             if (err != error.ExecExitCodeUnavailable) return err;
         }
         try io.sleep(.fromMilliseconds(40), .awake);
     }
-    return exec.exitCode();
+    return exec.exitCode(null);
 }
 
-fn runPumps(io: std.Io, active: *Active, exec: *ExecSession, wire: *std.Io.Writer) !End {
+fn runPumps(io: std.Io, active: *Active, session: *Session, wire: *std.Io.Writer) !End {
+    if (active.mode == .attach_read) return pumpSessionOutput(io, active, session, wire);
     const Result = union(enum) { output: End, controls: anyerror!void };
     var results: [2]Result = undefined;
     var select: std.Io.Select(Result) = .init(io, &results);
     defer select.cancelDiscard();
-    try select.concurrent(.controls, pumpControls, .{ io, active, exec });
-    try select.concurrent(.output, pumpOutput, .{ io, active, exec.reader(), wire });
+    try select.concurrent(.controls, pumpControls, .{ io, active, session });
+    try select.concurrent(.output, pumpSessionOutput, .{ io, active, session, wire });
     return switch (try select.await()) {
         .output => |end| end,
         .controls => |result| if (result) |_| .closed else |_| .engine_error,
     };
 }
 
-fn pumpControls(io: std.Io, active: *Active, exec: *ExecSession) !void {
+fn pumpControls(io: std.Io, active: *Active, session: *Session) !void {
     while (true) {
         const control = try active.controls.getOne(io);
         try io.checkCancel();
         if (active.closed.isSet()) return;
         switch (control) {
             .input => |*input| {
-                const writer = exec.writer();
+                const writer = switch (session.*) {
+                    .exec => |*exec| exec.writer(),
+                    .attach => |*attach| attach.writer().?,
+                };
                 try writer.writeAll(input.bytes[0..input.len]);
                 try writer.flush();
             },
-            .resize => |size| try resize(exec, size),
+            .resize => |size| try resize(&session.exec, size, null),
         }
         active.touch(io);
     }
 }
 
-fn resize(exec: *ExecSession, size: Size) !void {
-    try exec.resize(.{ .rows = size.rows, .columns = size.columns });
+fn resize(exec: *ExecSession, size: Size, diagnostic: ?*engine.RequestDiagnostic) !void {
+    try exec.resize(.{ .rows = size.rows, .columns = size.columns, .diagnostic = diagnostic });
 }
+
+fn pumpSessionOutput(io: std.Io, active: *Active, session: *Session, wire: *std.Io.Writer) End {
+    switch (session.*) {
+        .exec => |*exec| return pumpOutput(io, active, exec.reader(), wire),
+        .attach => |*attach| {
+            if (attach.format == .raw) return pumpOutput(io, active, attach.reader(), wire);
+            var buffer: [output_chunk_bytes]u8 = undefined;
+            var output: AttachOutput = .{
+                .io = io,
+                .active = active,
+                .wire = wire,
+                .writer = .{ .buffer = &buffer, .vtable = &.{ .drain = AttachOutput.drain, .flush = AttachOutput.flush } },
+            };
+            // A terminal displays both channels, in arrival order, without Docker's frame headers.
+            attach.copyOutput(.{ .stdout = &output.writer, .stderr = &output.writer }) catch |err| return switch (err) {
+                error.WriteFailed => .disconnected,
+                error.Canceled => .shutdown,
+                else => .engine_error,
+            };
+            return .eof;
+        },
+    }
+}
+
+const AttachOutput = struct {
+    io: std.Io,
+    active: *Active,
+    wire: *std.Io.Writer,
+    writer: std.Io.Writer,
+
+    fn writeChunk(self: *AttachOutput, bytes: []const u8) std.Io.Writer.Error!void {
+        if (bytes.len == 0) return;
+        const encoder = std.base64.standard.Encoder;
+        var encoded: [encoder.calcSize(output_chunk_bytes)]u8 = undefined;
+        try send(self.wire, "output", encoder.encode(&encoded, bytes));
+        self.active.touch(self.io);
+    }
+
+    fn flush(writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        const self: *AttachOutput = @fieldParentPtr("writer", writer);
+        try self.writeChunk(writer.buffered());
+        _ = writer.consumeAll();
+    }
+
+    fn drain(writer: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        try flush(writer);
+        const self: *AttachOutput = @fieldParentPtr("writer", writer);
+        for (data, 0..) |part, index| {
+            if (part.len == 0 or (index == data.len - 1 and splat == 0)) continue;
+            const bytes = part[0..@min(part.len, output_chunk_bytes)];
+            try self.writeChunk(bytes);
+            return bytes.len;
+        }
+        return 0;
+    }
+};
 
 fn pumpOutput(io: std.Io, active: *Active, reader: *std.Io.Reader, wire: *std.Io.Writer) End {
     const encoder = std.base64.standard.Encoder;
@@ -460,8 +548,8 @@ const Fixture = struct {
             var output: [1024]u8 = undefined;
             var reader = stream.reader(io, &input);
             var writer = stream.writer(io, &output);
-            var engine = std.http.Server.init(&reader.interface, &writer.interface);
-            var request = try engine.receiveHead();
+            var server = std.http.Server.init(&reader.interface, &writer.interface);
+            var request = try server.receiveHead();
             try std.testing.expectEqual(std.http.Method.POST, request.head.method);
             try std.testing.expectEqualStrings("/v1.55/exec/exec-id/start", request.head.target);
             try expectBody(&request, "{\"Detach\":false,\"Tty\":true}");
@@ -509,8 +597,8 @@ const Fixture = struct {
         var output: [1024]u8 = undefined;
         var reader = stream.reader(io, &input);
         var writer = stream.writer(io, &output);
-        var engine = std.http.Server.init(&reader.interface, &writer.interface);
-        const request = try engine.receiveHead();
+        var server = std.http.Server.init(&reader.interface, &writer.interface);
+        const request = try server.receiveHead();
         try std.testing.expectEqual(std.http.Method.POST, request.head.method);
         try std.testing.expectEqualStrings(
             "/v1.55/exec/exec-id/resize?h=31&w=91",
@@ -536,8 +624,8 @@ fn fakeReply(io: std.Io, listener: *std.Io.net.Server, reply: Reply) !void {
     var output: [1024]u8 = undefined;
     var reader = stream.reader(io, &input);
     var writer = stream.writer(io, &output);
-    var engine = std.http.Server.init(&reader.interface, &writer.interface);
-    var request = try engine.receiveHead();
+    var server = std.http.Server.init(&reader.interface, &writer.interface);
+    var request = try server.receiveHead();
     try std.testing.expectEqual(reply.method, request.head.method);
     try std.testing.expectEqualStrings(reply.target, request.head.target);
     if (reply.request) |body| try expectBody(&request, body);
@@ -571,22 +659,22 @@ fn exercise(io: std.Io, behavior: TestCase) !void {
     defer pool.deinit();
 
     var fixture: Fixture = .{ .behavior = behavior };
-    var engine = try io.concurrent(Fixture.serve, .{ &fixture, io, &engine_listener });
-    defer _ = engine.cancel(io) catch {};
+    var server_task = try io.concurrent(Fixture.serve, .{ &fixture, io, &engine_listener });
+    defer _ = server_task.cancel(io) catch {};
 
     var registry: Registry = .{};
     var opening: Opening = .{};
     defer opening.deinit();
-    const options: Options = .{
+    const options: Options = .{ .exec = .{
         .command = &.{ "cmd", "a b;" },
         .size = if (behavior == .exit) .{ .rows = 24, .columns = 80 } else null,
-    };
+    } };
     if (behavior == .missing) {
         try std.testing.expectError(
             error.DockerNotFound,
             opening.start(&pool, &registry, client, "job", options),
         );
-        try engine.await(io);
+        try server_task.await(io);
         return;
     }
     try std.testing.expect(try opening.start(&pool, &registry, client, "job", options));
@@ -626,7 +714,7 @@ fn exercise(io: std.Io, behavior: TestCase) !void {
         .missing => unreachable,
     }
     task.await(io);
-    try engine.await(io);
+    try server_task.await(io);
     try std.testing.expectError(error.DockerTerminalNotFound, registry.close(io, "job", token));
     var next = try pool.acquire(null);
     next.release();

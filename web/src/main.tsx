@@ -294,8 +294,10 @@ function DesktopWorkspace({ dirtyRef, hostAlerts }: { dirtyRef: RefObject<boolea
   const containerDetailPage = dockerPath.startsWith('/docker/containers/');
   const containerPage = dockerPath === '/docker/containers' || containerDetailPage;
   const storageDockerPage = dockerPath === '/docker/storage';
+  const imagesDockerPage = dockerPath === '/docker/images';
+  const stacksDockerPage = !containerPage && !storageDockerPage && !imagesDockerPage;
   const dockerTitle = containerDetailPage ? 'Container details' : containerPage ? 'Containers' :
-    storageDockerPage ? 'Disk usage' : dockerPath === '/docker/stacks/new' ? 'New stack' : 'Compose stacks';
+    imagesDockerPage ? 'Images' : storageDockerPage ? 'Disk usage' : dockerPath === '/docker/stacks/new' ? 'New stack' : 'Compose stacks';
 
   function focusWindow(id: WindowId) {
     const target = windowUrls[id];
@@ -424,8 +426,9 @@ function DesktopWorkspace({ dirtyRef, hostAlerts }: { dirtyRef: RefObject<boolea
         </Suspense></ContentBoundary>
       </ManagerWindow>}
       {dockerRoute && <ManagerWindow name="Docker Manager" icon={Container} section="docker" pathname={dockerPath} title={dockerTitle} visible={dockerVisible} focused={focusedWindow === 'docker'} zIndex={order.indexOf('docker') + 1} stagger={24} onFocus={() => focusWindow('docker')} onMinimize={() => minimizeWindow('docker')} onClose={() => closeWindow('docker')} nav={<>
-        <NavLink component={Link} to="/docker/stacks" label="Stacks" leftSection={<Layers size={17} />} active={!containerPage && !storageDockerPage} aria-current={!containerPage && !storageDockerPage ? 'page' : undefined} />
+        <NavLink component={Link} to="/docker/stacks" label="Stacks" leftSection={<Layers size={17} />} active={stacksDockerPage} aria-current={stacksDockerPage ? 'page' : undefined} />
         <NavLink component={Link} to="/docker/containers" label="Containers" leftSection={<Container size={17} />} active={containerPage} aria-current={containerPage ? 'page' : undefined} />
+        <NavLink component={Link} to="/docker/images" label="Images" leftSection={<Disc3 size={17} />} active={imagesDockerPage} aria-current={imagesDockerPage ? 'page' : undefined} />
         <NavLink component={Link} to="/docker/storage" label="Disk usage" leftSection={<HardDrive size={17} />} active={storageDockerPage} aria-current={storageDockerPage ? 'page' : undefined} />
       </>}>
         <ContentBoundary section="Docker"><Suspense fallback={<Text role="status">Loading Docker Manager…</Text>}>

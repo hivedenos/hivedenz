@@ -353,13 +353,39 @@ summary { cursor: pointer; }
 .pinned-app-link:hover { text-decoration: none; background: var(--desktop-surface); }
 .pinned-app > button { min-width: 40px; min-height: 40px; }
 .docker-content { overflow-wrap: anywhere; }
+.docker-process-cell { min-width: 4rem; overflow-wrap: anywhere; }
+.docker-process-cell:last-child { min-width: 15rem; }
+.docker-engine-details { padding: 8px 12px; border: 1px solid var(--desktop-edge); border-radius: var(--mantine-radius-md); }
+.docker-engine-details > summary { cursor: pointer; font-size: var(--mantine-font-size-sm); font-weight: 650; }
 .docker-log-output { max-height: 18rem; white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; }
 .docker-cleanup-candidates { max-height: 12rem; overflow: auto; overflow-wrap: anywhere; }
 .docker-state { max-width: 100%; height: auto; min-height: var(--badge-height); }
 .docker-state .mantine-Badge-label { white-space: normal; }
 .docker-entries { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--desktop-edge); }
 .docker-entry { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, .9fr) auto; gap: 12px; align-items: center; padding: 12px 4px; border-bottom: 1px solid var(--desktop-edge); }
-.compose-editor-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 220px); gap: 16px; align-items: start; }
+.docker-content { container-type: inline-size; }
+.docker-inventory-toolbar { display: grid; grid-template-columns: minmax(0, 1fr) minmax(10rem, 14rem); gap: 12px; }
+.docker-inventory-row { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 10px 12px; border-bottom: 1px solid var(--desktop-edge); }
+.docker-inventory-head { border-bottom: 0; background: var(--desktop-surface); color: var(--mantine-color-dimmed); font-size: var(--mantine-font-size-xs); font-weight: 650; }
+.docker-row-menu { padding-inline: 8px; }
+.docker-row-menu:focus-visible, .docker-inventory-row a:focus-visible { outline-offset: 3px; }
+.docker-detail-header { display: flex; flex-wrap: wrap; align-items: start; justify-content: space-between; gap: 12px; }
+.docker-detail-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: baseline; gap: 8px 16px; margin: 0; padding: 14px; border: 1px solid var(--desktop-edge); border-radius: var(--mantine-radius-md); font-size: var(--mantine-font-size-sm); }
+.docker-detail-facts dt { color: var(--mantine-color-dimmed); }
+.docker-detail-facts dd { margin: 0; }
+.compose-editor-grid { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+.docker-review-body { overflow-wrap: anywhere; }
+.docker-review-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); gap: 12px; padding: 12px 4px; border-bottom: 1px solid var(--desktop-edge); }
+.docker-review-actions { padding-top: 12px; border-top: 1px solid var(--desktop-edge); }
+@container (max-width: 39rem) {
+  .compose-editor-grid { grid-template-columns: minmax(0, 1fr); }
+  .docker-inventory-head { display: none; }
+  .docker-inventory-row { grid-template-columns: minmax(0, 1fr) auto; gap: 6px 12px; }
+  .docker-inventory-row > :nth-child(2) { justify-self: end; }
+}
+@container (max-width: 26rem) {
+  .docker-inventory-toolbar { grid-template-columns: minmax(0, 1fr); }
+}
 .compose-revisions { background: var(--desktop-surface); }
 .compose-yaml textarea { font-family: var(--mantine-font-family-monospace); line-height: 1.5; tab-size: 2; resize: vertical; }
 .protection-highlight { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 16px; background: var(--mantine-color-blue-0); border-color: var(--mantine-color-blue-2); }
@@ -416,6 +442,8 @@ summary { cursor: pointer; }
   .titlebar { cursor: default; }
   .docker-content .mantine-Button-root, .pinned-app > button { min-height: 44px; }
   .pinned-app > button { min-width: 44px; }
-  .compose-editor-grid, .docker-entry { grid-template-columns: minmax(0, 1fr); }
-  .docker-entry { gap: 8px; }
+  .docker-entry { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .docker-row-menu { min-width: 44px; }
+  .docker-inventory-toolbar input, .docker-inventory-toolbar select, .docker-review-actions button { min-height: 44px; }
+  .docker-review-row { grid-template-columns: minmax(0, 1fr); gap: 6px; }
 }

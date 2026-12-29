@@ -14,35 +14,87 @@ pub const Scope = enum {
     dependency,
     port,
     mount,
+    healthcheck,
+    deploy,
+    resources,
+    limits,
+    reservations,
+    ulimit,
+    build,
+    env_file,
 
-    pub fn allows(scope: Scope, field: []const u8) bool {
-        if (std.mem.startsWith(u8, field, "x-")) return true;
-        const allowed: []const []const u8 = switch (scope) {
+    pub fn names(scope: Scope) []const []const u8 {
+        return switch (scope) {
             .project => &.{ "name", "services", "networks", "volumes", "version" },
-            .service => &.{
-                "image",          "command", "network", "environment", "networks",
-                "network_mode",   "restart", "ports",   "volumes",     "depends_on",
-                "container_name",
-            },
+            .service => &([_][]const u8{
+                "image",        "build",       "command",     "network",      "environment",
+                "env_file",     "networks",    "network_mode", "restart",     "ports",
+                "volumes",      "depends_on",  "container_name", "healthcheck",
+            } ++ @import("runtime.zig").fields),
             .network => &.{ "name", "driver", "internal", "external" },
             .volume => &.{ "external", "name", "driver" },
             .attachment => &.{"aliases"},
             .dependency => &.{ "condition", "required", "restart" },
             .port => &.{ "target", "published", "host_ip", "protocol" },
             .mount => &.{ "type", "source", "target", "read_only" },
+            .healthcheck => &.{
+                "test", "disable", "interval", "timeout", "retries", "start_period", "start_interval",
+            },
+            .deploy => &.{"resources"},
+            .resources => &.{ "limits", "reservations" },
+            .limits => &.{ "cpus", "memory", "pids" },
+            .reservations => &.{ "cpus", "memory" },
+            .ulimit => &.{ "soft", "hard" },
+            .build => &.{ "context", "dockerfile", "args", "target", "no_cache", "pull" },
+            .env_file => &.{ "path", "required", "format" },
         };
-        for (allowed) |key| if (std.mem.eql(u8, field, key)) return true;
+    }
+
+    fn allows(scope: Scope, field: []const u8) bool {
+        if (std.mem.startsWith(u8, field, "x-")) return true;
+        for (scope.names()) |key| if (eq(field, key)) return true;
         return false;
     }
 
-    fn children(scope: Scope, key: []const u8) ?Scope {
+    const Children = struct {
+        scope: Scope,
+        shape: enum { direct, named, list } = .direct,
+    };
+
+    fn children(scope: Scope, key: []const u8) ?Children {
         return switch (scope) {
-            .project => if (eq(key, "services")) .service else if (eq(key, "networks"))
-                .network
-            else if (eq(key, "volumes")) .volume else null,
-            .service => if (eq(key, "networks")) .attachment else if (eq(key, "depends_on"))
-                .dependency
-            else if (eq(key, "ports")) .port else if (eq(key, "volumes")) .mount else null,
+            .project => if (eq(key, "services"))
+                .{ .scope = .service, .shape = .named }
+            else if (eq(key, "networks"))
+                .{ .scope = .network, .shape = .named }
+            else if (eq(key, "volumes"))
+                .{ .scope = .volume, .shape = .named }
+            else null,
+            .service => if (eq(key, "networks"))
+                .{ .scope = .attachment, .shape = .named }
+            else if (eq(key, "depends_on"))
+                .{ .scope = .dependency, .shape = .named }
+            else if (eq(key, "ports"))
+                .{ .scope = .port, .shape = .list }
+            else if (eq(key, "volumes"))
+                .{ .scope = .mount, .shape = .list }
+            else if (eq(key, "healthcheck"))
+                .{ .scope = .healthcheck }
+            else if (eq(key, "deploy"))
+                .{ .scope = .deploy }
+            else if (eq(key, "ulimits"))
+                .{ .scope = .ulimit, .shape = .named }
+            else if (eq(key, "build"))
+                .{ .scope = .build }
+            else if (eq(key, "env_file"))
+                .{ .scope = .env_file, .shape = .list }
+            else null,
+            .deploy => if (eq(key, "resources")) .{ .scope = .resources } else null,
+            .resources => if (eq(key, "limits"))
+                .{ .scope = .limits }
+            else if (eq(key, "reservations"))
+                .{ .scope = .reservations }
+            else null,
             else => null,
         };
     }
@@ -103,8 +155,10 @@ const Walk = struct {
         }
     }
 
-    fn collection(self: *Walk, node: Node.Index, scope: Scope) !void {
-        if (scope == .port or scope == .mount) {
+    fn collection(self: *Walk, node: Node.Index, children: Scope.Children) !void {
+        const scope = children.scope;
+        if (children.shape == .direct) return self.fields(node, scope);
+        if (children.shape == .list) {
             const data = self.tree.nodeData(node);
             switch (self.tree.nodeTag(node)) {
                 .list_one => try self.listItem(data.node, scope, 0),

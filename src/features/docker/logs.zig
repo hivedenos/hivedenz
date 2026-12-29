@@ -112,13 +112,15 @@ fn readFromLease(
     stderr: *std.Io.Writer,
     diag: ?*types.Diagnostic,
 ) !bool {
-    lease.client.containers().logs(id, .{
+    var diagnostic: @import("dockerz").engine.RequestDiagnostic = .{};
+    defer diagnostic.deinit();
+    lease.client.requestScope(&diagnostic).containers().logs(id, .{
         .tail = tail,
         .timestamps = true,
     }, .{ .stdout = stdout, .stderr = stderr }) catch |err| switch (err) {
         // Both destinations are fixed writers; this error is their byte limit.
         error.WriteFailed => return true,
-        else => return lease.captureError(err, diag),
+        else => return lease.captureScopedError(err, &diagnostic, diag),
     };
     return false;
 }

@@ -2,6 +2,7 @@ const std = @import("std");
 const dockerz = @import("dockerz");
 const compose = dockerz.compose;
 const Client = dockerz.engine.Client;
+const RequestScope = dockerz.engine.RequestScope;
 const Allocator = std.mem.Allocator;
 const Deployment = @import("stacks.zig").Deployment;
 
@@ -13,7 +14,17 @@ pub const execution_options: compose.ExecutionOptions = .{
 };
 
 pub fn load(a: Allocator, deployment: Deployment, diagnostic: ?*compose.InterpolationDiagnostic) !compose.LoadedProject {
-    return loadDeployment(a, deployment, diagnostic, null);
+    return loadWithAssets(a, deployment, diagnostic, null, null);
+}
+
+pub fn loadWithAssets(
+    a: Allocator,
+    deployment: Deployment,
+    diagnostic: ?*compose.InterpolationDiagnostic,
+    io: ?std.Io,
+    assets_dir: ?std.Io.Dir,
+) !compose.LoadedProject {
+    return loadDeployment(a, deployment, diagnostic, null, io, assets_dir);
 }
 
 fn loadDeployment(
@@ -21,10 +32,17 @@ fn loadDeployment(
     deployment: Deployment,
     diagnostic: ?*compose.InterpolationDiagnostic,
     reporter: ?compose.FieldReporter,
+    io: ?std.Io,
+    assets_dir: ?std.Io.Dir,
 ) !compose.LoadedProject {
     return compose.load(a, deployment.yaml, .{
         .name = deployment.engine_project,
         .interpolation = .{ .diagnostic = diagnostic, .variables = deployment.variables },
+        .env_files = if (io != null and assets_dir != null) .{
+            .io = io.?,
+            .dir = assets_dir.?,
+            .max_file_bytes = @import("stack_assets.zig").max_env_file_bytes,
+        } else null,
         .field_reporter = reporter,
     });
 }
@@ -216,7 +234,7 @@ test "Compose variable inspection follows active branches and agrees with deploy
     }, null);
     defer deployed.deinit();
     const web = deployed.value.services[0];
-    try testing.expectEqualStrings("nginx:stable", web.image);
+    try testing.expectEqualStrings("nginx:stable", web.image.?);
     try testing.expectEqualStrings("my-nginx", web.container_name.?);
     try testing.expectEqualStrings("$LITERAL", web.environment[2].value.?);
     try testing.expectEqualStrings("$ESCAPED", web.environment[3].value.?);
@@ -241,8 +259,7 @@ test "Compose inspection reports unsupported fields across scopes even with miss
         \\services:
         \\  a:
         \\    pull_policy: always
-        \\    healthcheck:
-        \\      test: [CMD, true]
+        \\    profiles: [extras]
         \\    environment:
         \\      networks: "${TZ}"
         \\      build: literal
@@ -267,7 +284,8 @@ test "Compose inspection reports unsupported fields across scopes even with miss
         \\        bind:
         \\          propagation: shared
         \\  b:
-        \\    build: .
+        \\    deploy:
+        \\      mode: global
         \\networks:
         \\  default:
         \\    internal: true
@@ -282,12 +300,12 @@ test "Compose inspection reports unsupported fields across scopes even with miss
     const expected_paths: []const []const u8 = &.{
         "secrets",
         "services.a.pull_policy",
-        "services.a.healthcheck",
+        "services.a.profiles",
         "services.a.networks.default.priority",
         "services.a.depends_on.b.custom",
         "services.a.ports[1].mode",
         "services.a.volumes[0].bind",
-        "services.b.build",
+        "services.b.deploy.mode",
         "networks.default.ipam",
         "volumes.x-data.driver_opts",
     };
@@ -310,7 +328,7 @@ test "Compose inspection reports unsupported fields across scopes even with miss
         .revision = 1,
         .yaml = yaml,
         .migration_complete = false,
-    }, &diagnostic, findings.reporter()));
+    }, &diagnostic, findings.reporter(), null, null));
     try findings.appendError(error.MissingVariable, &diagnostic);
     try testing.expectEqual(expected_paths.len + 1, issues.items.len);
     try testing.expectEqualStrings("services.a.environment.networks", issues.items[expected_paths.len].path.?);
@@ -327,10 +345,10 @@ test "Compose removal ranges preserve supported YAML and shared list prefixes" {
         "services:\r\n" ++
         "  web:\r\n" ++
         "    pull_policy: always # removed with the field\r\n" ++
-        "    build:\r\n" ++
-        "      context: .\r\n" ++
+        "    credential_spec:\r\n" ++
+        "      file: .\r\n" ++
         "      # Nested comment\r\n" ++
-        "      dockerfile: Dockerfile\r\n" ++
+        "      registry: example\r\n" ++
         "    # Keep this image comment\r\n" ++
         "    image: 'nginx:stable'\r\n" ++
         "    container_name: custom-web\r\n" ++
@@ -341,7 +359,7 @@ test "Compose removal ranges preserve supported YAML and shared list prefixes" {
         "    environment:\r\n" ++
         "      build: '${VALUE}'\r\n" ++
         "    x-note: keep\r\n" ++
-        "    healthcheck:";
+        "    profiles:";
     const expected =
         "---\r\n" ++
         "# Café — supported content\r\n" ++
@@ -393,7 +411,13 @@ pub const Preview = struct {
     services: []const Service = &.{},
     impact: ?[]const Change = null,
 
-    const Service = struct { name: []const u8, image: []const u8 };
+    const Service = struct {
+        name: []const u8,
+        image: []const u8,
+        build_configured: ?bool = null,
+        healthcheck_configured: ?bool = null,
+        dependencies: ?[]const compose.Dependency = null,
+    };
     const Change = struct {
         service: []const u8,
         action: enum { create, replace, remove, preserve, resolve_image },
@@ -417,10 +441,8 @@ fn owned(value: ?std.json.Value, project: []const u8, kind: []const u8) bool {
         label(value, kind).len != 0;
 }
 
-fn projectFilter(a: Allocator, project: []const u8) ![]const u8 {
-    const filter = try a.print("{s}={s}", .{ labels.project, project });
-    defer a.free(filter);
-    return std.json.Stringify.valueAlloc(a, .{ .label = .{filter} }, .{});
+fn projectLabelFilters(project: []const u8) [1]dockerz.engine.filters.LabelFilter {
+    return .{.{ .key = labels.project, .value = project }};
 }
 
 pub const Orphan = struct {
@@ -479,15 +501,14 @@ fn addName(a: Allocator, names: *std.StringHashMapUnmanaged(void), name: []const
 // The caller uses an arena: copied identifiers outlive parsed Engine responses.
 fn inventory(
     a: Allocator,
-    client: *Client,
+    scope: RequestScope,
     deployment: Deployment,
     model: ?compose.Project,
     applied: ?compose.Project,
     reviewing: bool,
 ) !Inventory {
     const project = deployment.engine_project;
-    const filter = try projectFilter(a, project);
-    defer a.free(filter);
+    const project_labels = projectLabelFilters(project);
     var containers: std.ArrayList([]const u8) = .empty;
     var networks: std.ArrayList([]const u8) = .empty;
     var volumes: std.StringHashMapUnmanaged(void) = .empty;
@@ -500,7 +521,7 @@ fn inventory(
     };
     var orphan_meta: std.ArrayList(OrphanMeta) = .empty;
     var replacement_backup = false;
-    const listed = try client.containers().list(.{ .all = true, .filters = filter });
+    const listed = try scope.containers().list(.{ .all = true, .filter = .{ .labels = &project_labels } });
     defer listed.deinit();
     for (listed.value) |container| {
         if (!matches(container.Labels, labels.project, project)) continue;
@@ -564,7 +585,7 @@ fn inventory(
             };
         }
     }
-    const network_list = try client.networks().list(.{ .filters = filter });
+    const network_list = try scope.networks().list(.{ .filter = .{ .labels = &project_labels } });
     defer network_list.deinit();
     for (network_list.value) |network| {
         if (!matches(network.Labels, labels.project, project) or owned(network.Labels, project, labels.network)) continue;
@@ -573,7 +594,7 @@ fn inventory(
         try networks.append(a, try a.dupe(u8, name));
     }
     if (reviewing or (model != null and !deployment.migration_complete)) {
-        const volume_list = try client.volumes().list(.{ .filters = filter });
+        const volume_list = try scope.volumes().list(.{ .filter = .{ .labels = &project_labels } });
         defer volume_list.deinit();
         for (volume_list.value.Volumes orelse &.{}) |volume| {
             if (matches(volume.Labels, labels.project, project) and !owned(volume.Labels, project, labels.volume))
@@ -671,12 +692,12 @@ fn inventory(
 
 pub fn authorize(
     a: Allocator,
-    client: *Client,
+    scope: RequestScope,
     deployment: Deployment,
     desired: ?compose.Project,
     applied: ?compose.Project,
 ) ![]const Orphan {
-    const observed = try inventory(a, client, deployment, desired, applied, false);
+    const observed = try inventory(a, scope, deployment, desired, applied, false);
     if (observed.replacement_backup) return error.ContainerBackupNameCollision;
     if (observed.legacy.containers.len != 0 or observed.legacy.networks.len != 0 or
         (desired != null and observed.unmapped_volumes)) return error.DockerStackMigrationRequired;
@@ -688,19 +709,29 @@ fn issue(a: Allocator, list: *std.ArrayList(Issue), code: []const u8, path: ?[]c
 }
 
 /// Review does not pull images or write Docker state. The executor rechecks live state.
-pub fn review(a: Allocator, client: *Client, deployment: Deployment) !Preview {
+pub fn review(a: Allocator, scope: RequestScope, deployment: Deployment) !Preview {
+    return reviewWithAssets(a, scope, deployment, null, null);
+}
+
+pub fn reviewWithAssets(
+    a: Allocator,
+    scope: RequestScope,
+    deployment: Deployment,
+    io: ?std.Io,
+    assets_dir: ?std.Io.Dir,
+) !Preview {
     var result: Preview = .{ .revision = deployment.revision };
     var issues: std.ArrayList(Issue) = .empty;
     var diagnostic: compose.InterpolationDiagnostic = .{};
     var findings: DefinitionFindings = .{ .arena = a, .issues = &issues };
-    var loaded: ?compose.LoadedProject = loadDeployment(a, deployment, &diagnostic, findings.reporter()) catch |err| blk: {
+    var loaded: ?compose.LoadedProject = loadDeployment(a, deployment, &diagnostic, findings.reporter(), io, assets_dir) catch |err| blk: {
         try findings.appendError(err, &diagnostic);
         result.can_deploy = false;
         break :blk null;
     };
     defer if (loaded) |*value| value.deinit();
     const desired = if (loaded) |value| value.value else null;
-    const observed = try inventory(a, client, deployment, desired, null, true);
+    const observed = try inventory(a, scope, deployment, desired, null, true);
     result.legacy = observed.legacy;
     if (observed.replacement_backup) {
         result.can_deploy = false;
@@ -717,11 +748,34 @@ pub fn review(a: Allocator, client: *Client, deployment: Deployment) !Preview {
     if (desired) |project| {
         const services = try a.alloc(Preview.Service, project.services.len);
         for (project.services, services) |service, *out| {
-            out.* = .{ .name = try a.dupe(u8, service.name), .image = try a.dupe(u8, service.image) };
+            const image_ref = try compose.imageReference(a, project.name, service);
+            out.* = .{
+                .name = try a.dupe(u8, service.name),
+                .image = if (service.image != null) try a.dupe(u8, image_ref) else image_ref,
+                .build_configured = if (service.build != null) true else null,
+                .healthcheck_configured = if (service.healthcheck != null) true else null,
+            };
+            if (service.build != null) {
+                const path = try a.print("services.{s}.build", .{service.name});
+                try issue(a, &issues, "build_on_deploy", path, "Docker will build this image from the saved stack files during deployment.");
+            }
+            if (service.depends_on.len != 0) {
+                const dependencies = try a.dupe(compose.Dependency, service.depends_on);
+                for (dependencies) |*dependency| dependency.service = try a.dupe(u8, dependency.service);
+                out.dependencies = dependencies;
+            }
+            if (service.runtime.privileged == true) {
+                const path = try a.print("services.{s}.privileged", .{service.name});
+                try issue(a, &issues, "privileged_container", path, "This service will run with elevated access to the Docker host.");
+            }
+            if (service.runtime.cap_add.len != 0) {
+                const path = try a.print("services.{s}.cap_add", .{service.name});
+                try issue(a, &issues, "additional_capabilities", path, "This service adds Linux capabilities beyond Docker's defaults.");
+            }
         }
         result.services = services;
         if (result.can_deploy) {
-            result.impact = planImpact(a, client, project, services, observed.orphans, &issues) catch |err| blk: {
+            result.impact = planImpact(a, scope, project, services, observed.orphans, &issues) catch |err| blk: {
                 const message = switch (err) {
                     error.ContainerNameCollision,
                     error.NetworkNameCollision,
@@ -743,7 +797,7 @@ pub fn review(a: Allocator, client: *Client, deployment: Deployment) !Preview {
                     try issue(a, &issues, @errorName(err), null, text);
                 } else {
                     const before = issues.items.len;
-                    try resourceFindings(a, client, project, &issues);
+                    try resourceFindings(a, scope, project, &issues);
                     if (issues.items.len == before) try issue(a, &issues, @errorName(err), null, "Docker resources changed or conflict with this deployment. Review again before deploying.");
                 }
                 result.can_deploy = false;
@@ -757,7 +811,7 @@ pub fn review(a: Allocator, client: *Client, deployment: Deployment) !Preview {
 
 fn planImpact(
     a: Allocator,
-    client: *Client,
+    scope: RequestScope,
     project: compose.Project,
     services: []const Preview.Service,
     orphans: []const Orphan,
@@ -766,7 +820,9 @@ fn planImpact(
     try checkRetirement(orphans);
     const actions = try a.alloc(compose.ServiceImpact, services.len);
     defer a.free(actions);
-    try compose.inspectUp(client, project, execution_options, actions);
+    var options = execution_options;
+    options.diagnostic = scope.diagnostic;
+    try compose.inspectUp(scope.client, project, options, actions);
     const changes = try a.alloc(Preview.Change, services.len + orphans.len);
     var uncached: std.StringHashMapUnmanaged(void) = .empty;
     defer uncached.deinit(a);
@@ -777,7 +833,7 @@ fn planImpact(
             .preserve => .preserve,
             .resolve_image => .resolve_image,
         } };
-        if (!action.image_cached and !(try uncached.getOrPut(a, service.image)).found_existing) {
+        if (service.build_configured != true and !action.image_cached and !(try uncached.getOrPut(a, service.image)).found_existing) {
             const path = try a.print("services.{s}", .{service.name});
             try issue(a, issues, "image_not_cached", path, "Docker will try to pull this image during deployment. Registry access was not checked.");
         }
@@ -790,7 +846,7 @@ fn planImpact(
 
 fn resourceFindings(
     a: Allocator,
-    client: *Client,
+    scope: RequestScope,
     project: compose.Project,
     issues: *std.ArrayList(Issue),
 ) !void {
@@ -800,7 +856,7 @@ fn resourceFindings(
             if (service.container_name != null) ".container_name" else "",
         });
         const name = try compose.effectiveContainerName(a, project.name, service);
-        if (client.containers().get(name)) |container| {
+        if (scope.containers().get(name)) |container| {
             defer container.deinit();
             const config = if (container.value.Config) |config| config.Labels else null;
             const actual_name = std.mem.trimStart(u8, container.value.Name orelse "", "/");
@@ -814,7 +870,7 @@ fn resourceFindings(
         if (service.network_mode) |mode| switch (mode) {
             .container => |target| {
                 const mode_path = try a.print("services.{s}.network_mode", .{service.name});
-                if (client.containers().get(target)) |found| {
+                if (scope.containers().get(target)) |found| {
                     defer found.deinit();
                     const running = if (found.value.State) |state| state.Running orelse false else false;
                     if (!running) {
@@ -830,7 +886,7 @@ fn resourceFindings(
     }
     for (project.networks) |network| {
         const path = try a.print("networks.{s}", .{network.key});
-        if (client.networks().get(network.engine_name, .{})) |found| {
+        if (scope.networks().get(network.engine_name, .{})) |found| {
             defer found.deinit();
             if (!std.mem.eql(u8, found.value.Name orelse "", network.engine_name) or
                 (network.configuration == .managed and (!owned(found.value.Labels, project.name, labels.network) or
@@ -847,7 +903,7 @@ fn resourceFindings(
     }
     for (project.volumes) |volume| {
         const path = try a.print("volumes.{s}", .{volume.key});
-        if (client.volumes().get(volume.engine_name)) |found| {
+        if (scope.volumes().get(volume.engine_name)) |found| {
             defer found.deinit();
             if (!std.mem.eql(u8, found.value.Name, volume.engine_name) or
                 (volume.configuration == .managed and (!owned(found.value.Labels, project.name, labels.volume) or
@@ -1018,11 +1074,47 @@ test "unsupported Compose fields identify their location without echoing the val
         .project = "test",
         .engine_project = "hivedenz-test",
         .revision = 1,
-        .yaml = "services:\n  web:\n    image: nginx\n    build: private-value\n",
+        .yaml = "services:\n  web:\n    image: nginx\n    profiles: [private-value]\n",
         .migration_complete = false,
     }, &diagnostic));
-    try std.testing.expectEqualStrings("services.web.build", diagnostic.fieldPath());
+    try std.testing.expectEqualStrings("services.web.profiles", diagnostic.fieldPath());
     try std.testing.expectEqualStrings("", diagnostic.text());
+}
+
+test "Compose env_file rejects escaping paths and merges file values beneath inline environment" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "app.env", .data = "PORT=8080\nSECRET=from-file\n" });
+
+    var loaded = try loadWithAssets(std.testing.allocator, .{
+        .project = "demo",
+        .engine_project = "hivedenz-demo",
+        .revision = 1,
+        .yaml =
+            \\services:
+            \\  web:
+            \\    image: nginx
+            \\    env_file: ./app.env
+            \\    environment:
+            \\      SECRET: from-inline
+        ,
+        .migration_complete = true,
+    }, null, io, tmp.dir);
+    defer loaded.deinit();
+
+    const env = loaded.value.services[0].environment;
+    try std.testing.expectEqual(@as(usize, 2), env.len);
+    try std.testing.expectEqualStrings("8080", env[0].value.?);
+    try std.testing.expectEqualStrings("from-inline", env[1].value.?);
+
+    try std.testing.expectError(error.InvalidEnvFilePath, loadWithAssets(std.testing.allocator, .{
+        .project = "demo",
+        .engine_project = "hivedenz-demo",
+        .revision = 1,
+        .yaml = "services:\n  web:\n    image: nginx\n    env_file: ../outside.env\n",
+        .migration_complete = true,
+    }, null, io, tmp.dir));
 }
 
 fn checkRetirement(orphans: []const Orphan) !void {

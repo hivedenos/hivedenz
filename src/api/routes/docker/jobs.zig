@@ -202,7 +202,7 @@ test "Compose deployment review classifies live changes without pulling or mutat
     defer lease.release();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const result = try stack_engine.review(arena.allocator(), lease.client, .{
+    const result = try stack_engine.review(arena.allocator(), lease.client.requestScope(null), .{
         .project = "demo",
         .engine_project = "demo",
         .revision = 2,
@@ -468,7 +468,7 @@ test "Docker Compose job consumes a validated definition after the request is re
         defer wt.deinit();
         wt.param("project", "demo");
         wt.header("content-type", "application/json");
-        wt.json(.{ .yaml = "services:\n  web:\n    image: alpine\n    privileged: true\n" });
+        wt.json(.{ .yaml = "services:\n  web:\n    image: alpine\n    deploy:\n      mode: global\n" });
         try std.testing.expectError(error.DockerComposeInvalid, serve(.up, &service, wt.req, wt.res));
     }
     const id = try submitTest(.up, &service, .{
@@ -653,7 +653,7 @@ test "Compose network_mode preview propagates provider replacement and checks ex
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
-    const first = try stack_engine.review(arena.allocator(), lease.client, .{
+    const first = try stack_engine.review(arena.allocator(), lease.client.requestScope(null), .{
         .project = "demo",
         .engine_project = "demo",
         .revision = 1,
@@ -681,7 +681,7 @@ test "Compose network_mode preview propagates provider replacement and checks ex
     try std.testing.expectEqual(.replace, impact[1].action);
     try std.testing.expectEqualStrings("vpn", impact[1].service);
 
-    const second = try stack_engine.review(arena.allocator(), lease.client, .{
+    const second = try stack_engine.review(arena.allocator(), lease.client.requestScope(null), .{
         .project = "demo",
         .engine_project = "demo",
         .revision = 2,

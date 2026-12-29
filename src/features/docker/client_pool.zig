@@ -59,8 +59,19 @@ const OwnedTransport = union(enum) {
         port: u16,
         tls: ?OwnedTls,
     },
+    discovered: dockerz.engine.DiscoveredClientConfig,
 
-    fn init(allocator: std.mem.Allocator, config: types.Config) !OwnedTransport {
+    fn init(allocator: std.mem.Allocator, io: std.Io, config: types.Config) !OwnedTransport {
+        if (config.discover) {
+            return .{
+                .discovered = try dockerz.engine.discoverClientConfig(allocator, io, .{
+                    .host = config.host,
+                    .context = config.context,
+                    .docker_config_dir = config.docker_config_dir,
+                    .default_unix_socket = types.default_socket_path,
+                }),
+            };
+        }
         if (config.tcp) |tcp| {
             const host = try allocator.dupe(u8, tcp.host);
             errdefer allocator.free(host);
@@ -87,6 +98,7 @@ const OwnedTransport = union(enum) {
                 allocator.free(tcp.host);
                 if (tcp.tls) |*tls| tls.deinit(allocator);
             },
+            .discovered => |*discovered| discovered.deinit(),
         }
         self.* = undefined;
     }
@@ -101,6 +113,22 @@ const OwnedTransport = union(enum) {
                     .tls = if (tcp.tls) |*tls| tls.toDockerz() else null,
                 },
             },
+            .discovered => |*discovered| discovered.config.transport,
+        };
+    }
+
+    fn sourceName(self: *const OwnedTransport) []const u8 {
+        return switch (self.*) {
+            .unix => "explicit_unix",
+            .tcp => "explicit_tcp",
+            .discovered => |*discovered| @tagName(discovered.source),
+        };
+    }
+
+    fn contextName(self: *const OwnedTransport) ?[]const u8 {
+        return switch (self.*) {
+            .discovered => |*discovered| discovered.context_name,
+            else => null,
         };
     }
 };
@@ -114,6 +142,9 @@ pub const ClientPool = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     transport: OwnedTransport,
+    api_version: dockerz.engine.ApiVersionPolicy,
+    response_body_limit: usize,
+    error_body_limit: usize,
     mutex: std.Io.Mutex = .init,
     condition: std.Io.Condition = .init,
     slots: []Slot,
@@ -130,20 +161,19 @@ pub const ClientPool = struct {
             self.pool.releaseSlot(self.index);
         }
 
-        /// Forces API version re-negotiation on the next acquire.
+        /// Forces re-negotiation on the next acquire unless the version is pinned.
         pub fn invalidate(self: *Lease) void {
-            self.client.negotiated_version = null;
+            if (self.pool.api_version == .negotiate) self.client.negotiated_version = null;
         }
 
-        /// Captures `client.last_error` immediately while this lease holds exclusive
-        /// ownership of the client, mapping the failure to a `types.Error` and
-        /// optionally writing a sanitized `types.Diagnostic`.
-        pub fn captureError(
+        /// Maps a failed operation and optionally copies a sanitized diagnostic.
+        pub fn captureScopedError(
             self: *Lease,
             err: anyerror,
+            diagnostic: ?*const dockerz.engine.RequestDiagnostic,
             out_diag: ?*types.Diagnostic,
         ) types.Error {
-            if (self.client.last_error) |last| {
+            if (if (diagnostic) |request| request.docker_error else null) |last| {
                 const status_code: u16 = std.math.cast(u16, @backingInt(last.status)) orelse 502;
                 const mapped = mapHttpStatus(status_code);
                 if (out_diag) |diag| {
@@ -171,7 +201,7 @@ pub const ClientPool = struct {
     ) !ClientPool {
         try types.validate(config);
 
-        var transport = try OwnedTransport.init(allocator, config);
+        var transport = try OwnedTransport.init(allocator, io, config);
         errdefer transport.deinit(allocator);
 
         const slots = try allocator.alloc(Slot, config.pool_size);
@@ -181,8 +211,19 @@ pub const ClientPool = struct {
             .allocator = allocator,
             .io = io,
             .transport = transport,
+            .api_version = config.apiVersionPolicy() catch unreachable,
+            .response_body_limit = config.response_body_limit,
+            .error_body_limit = config.error_body_limit,
             .slots = slots,
         };
+    }
+
+    pub fn connectionSource(self: *const ClientPool) []const u8 {
+        return self.transport.sourceName();
+    }
+
+    pub fn contextName(self: *const ClientPool) ?[]const u8 {
+        return self.transport.contextName();
     }
 
     pub fn deinit(self: *ClientPool) void {
@@ -204,6 +245,9 @@ pub const ClientPool = struct {
         if (slot.client == null) {
             slot.client = Client.init(self.allocator, self.io, .{
                 .transport = self.transport.toDockerz(),
+                .api_version = self.api_version,
+                .response_body_limit = self.response_body_limit,
+                .error_body_limit = self.error_body_limit,
             }) catch |err| {
                 self.releaseSlot(index);
                 const mapped = mapClientError(err);
@@ -220,8 +264,10 @@ pub const ClientPool = struct {
             .client = &slot.client.?,
         };
 
-        lease.client.connect() catch |err| {
-            const docker_err = lease.captureError(err, out_diag);
+        var diagnostic: dockerz.engine.RequestDiagnostic = .{};
+        defer diagnostic.deinit();
+        lease.client.requestScope(&diagnostic).connect() catch |err| {
+            const docker_err = lease.captureScopedError(err, &diagnostic, out_diag);
             lease.invalidate();
             lease.release();
             return docker_err;
@@ -322,6 +368,12 @@ fn mapClientError(err: anyerror) MappedError {
         error.MissingApiVersion,
         error.UnsupportedApiVersion,
         error.InvalidVersionFormat,
+        error.MissingDotDelimiter,
+        error.WrongFormat,
+        error.WrongMajor,
+        error.WrongMinor,
+        error.InvalidVersionRange,
+        error.NoCompatibleApiVersion,
         error.UnsupportedContentEncoding,
         error.InvalidPingResponse,
         error.ApiVersionNotNegotiated,
@@ -374,7 +426,39 @@ fn runMockDocker(io: std.Io, listener: *std.Io.net.Server, responses: []const Mo
     }
 }
 
-test "ClientPool lazily negotiates version and captures Docker last_error diagnostics" {
+test "ClientPool keeps an exact API version after invalidation without negotiating" {
+    const io = std.testing.io;
+    const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const responses = [_]MockResponse{.{
+        .expected_target = "/v1.44/containers/json",
+        .body = "[]",
+    }};
+    const thread = try std.Thread.spawn(.{}, runMockDocker, .{ io, &listener, &responses });
+    defer thread.join();
+
+    var pool = try ClientPool.init(std.testing.allocator, io, .{
+        .tcp = .{ .host = "127.0.0.1", .port = listener.socket.address.getPort() },
+        .pool_size = 1,
+        .api_version = "1.44",
+    });
+    defer pool.deinit();
+
+    {
+        var lease = try pool.acquire(null);
+        defer lease.release();
+        lease.invalidate();
+    }
+
+    var lease = try pool.acquire(null);
+    defer lease.release();
+    const listed = try lease.client.containers().list(.{});
+    defer listed.deinit();
+    try std.testing.expectEqual(0, listed.value.len);
+}
+
+test "ClientPool lazily negotiates version and captures request diagnostics" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -417,15 +501,56 @@ test "ClientPool lazily negotiates version and captures Docker last_error diagno
 
         try lease.client.system().ping();
 
-        if (lease.client.containers().get("missing")) |parsed| {
+        var diagnostic: dockerz.engine.RequestDiagnostic = .{};
+        defer diagnostic.deinit();
+        if (lease.client.requestScope(&diagnostic).containers().get("missing")) |parsed| {
             parsed.deinit();
             return error.ExpectedDockerFailure;
         } else |err| {
-            const mapped = lease.captureError(err, &diag);
+            const mapped = lease.captureScopedError(err, &diagnostic, &diag);
             try std.testing.expectEqual(error.DockerNotFound, mapped);
             try std.testing.expectEqual(@as(u16, 404), diag.status);
             try std.testing.expectEqualStrings("docker_not_found", diag.code);
             try std.testing.expectEqualStrings("No such container: missing", diag.message());
         }
     }
+}
+
+test "ClientPool supports opt-in Docker discovery, context precedence, and rejects ssh hosts" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("remote", &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    const meta_dir_path = "contexts/meta/" ++ hex;
+    try tmp.dir.createDirPath(io, meta_dir_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"currentContext\":\"remote\"}" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = meta_dir_path ++ "/meta.json",
+        .data = "{\"Name\":\"remote\",\"Endpoints\":{\"docker\":{\"Host\":\"tcp://127.0.0.1:2375\"}}}",
+    });
+
+    // Relative tmp path converted to real path via dir.realPathFileAlloc.
+    const real_dir = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(real_dir);
+    const real_dir_z = try std.testing.allocator.dupeSentinel(u8, real_dir, 0);
+    defer std.testing.allocator.free(real_dir_z);
+
+    var pool = try ClientPool.init(std.testing.allocator, io, .{
+        .discover = true,
+        .docker_config_dir = real_dir_z,
+        .pool_size = 1,
+    });
+    defer pool.deinit();
+    try std.testing.expectEqualStrings("config_current_context", pool.connectionSource());
+    try std.testing.expectEqualStrings("remote", pool.contextName().?);
+
+    try std.testing.expectError(error.UnsupportedDockerHostScheme, ClientPool.init(std.testing.allocator, io, .{
+        .discover = true,
+        .host = "ssh://user@example.invalid",
+        .docker_config_dir = real_dir_z,
+        .pool_size = 1,
+    }));
 }

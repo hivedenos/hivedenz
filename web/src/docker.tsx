@@ -1,6 +1,7 @@
-import { Alert, Badge, Button, Code, FileButton, Group, Modal, NativeSelect, Paper, SegmentedControl, Skeleton, Stack, Table, Tabs, Text, Textarea, TextInput, Title } from '@mantine/core';
+import { Alert, Badge, Button, Code, CopyButton, FileButton, Group, Menu, Modal, NativeSelect, Paper, SegmentedControl, Skeleton, Stack, Table, Tabs, Text, Textarea, TextInput, Title } from '@mantine/core';
+import { useMediaQuery } from '@mantine/hooks';
 import { skipToken, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, Pin, Plus, Search } from 'lucide-react';
+import { ArrowLeft, Ellipsis, Pin, Plus, Search } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
 import type { ReactNode, RefObject } from 'react';
 import { Link, Navigate, Route, Routes, useLocation, useNavigationType, useParams, useSearchParams } from 'react-router-dom';
@@ -9,7 +10,10 @@ import type { DockerAppSource } from './docker-apps';
 import ContainerFiles from './docker-files';
 import ContainerTerminal from './docker-terminal';
 import { readLogStream } from './docker-log-stream';
+import { ContainerMonitoring } from './docker-metrics';
+import { ContainerDetachedExec, ContainerResourceControls } from './docker-operations';
 import DockerDiskUsage from './docker-storage';
+import { DockerImages } from './docker-transfers';
 import type { components, operations } from './schema';
 import { ErrorNotice } from './ui';
 
@@ -24,7 +28,8 @@ type AcceptedDeployment = { id: string; revision: number };
 type InventoryState = { isPending: boolean; error: unknown; refetch: () => void };
 type ComposeVariables = components['schemas']['DockerComposeVariables'];
 type ComposeInspection = operations['inspectDockerComposeDefinition']['responses'][200]['content']['application/json'];
-type Draft = { project: string; yaml: string; revision: number; variables: ComposeVariables };
+type StackFile = components['schemas']['DockerStackFileInput'];
+type Draft = { project: string; yaml: string; revision: number; variables: ComposeVariables; files?: StackFile[] };
 const noVariables: ComposeVariables = [];
 type EditDraft = (value: Draft | null, expected?: Draft | null) => void;
 const composeProject = 'com.docker.compose.project';
@@ -85,7 +90,7 @@ function publishedBinding(ip: string | null | undefined, port: string | number) 
   return `${ip.includes(':') ? `[${ip}]` : ip}:${port}`;
 }
 
-function PinContainerApp({ container, project, pinApp }: { container: Container; project?: string; pinApp: PinApp }) {
+function PinContainerApp({ container, project, pinApp, inMenu = false }: { container: Container; project?: string; pinApp: PinApp; inMenu?: boolean }) {
   const name = containerName(container);
   function pin() {
     const service = container.Labels?.[composeService];
@@ -101,6 +106,7 @@ function PinContainerApp({ container, project, pinApp }: { container: Container;
       tcpBindings: [...bindings],
     });
   }
+  if (inMenu) return <Menu.Item leftSection={<Pin size={15} aria-hidden="true" />} onClick={pin}>Pin web app</Menu.Item>;
   return <Button variant="subtle" leftSection={<Pin size={15} aria-hidden="true" />} aria-label={`Pin web app for ${name}`}
     onClick={pin}>Pin web app</Button>;
 }
@@ -195,6 +201,12 @@ export default function DockerManager({ pinApp, dirtyRef }: { pinApp: PinApp; di
     });
   }
   const ping = useQuery({ queryKey: ['docker', 'ping'], queryFn: ({ signal }) => request(client.GET('/docker/system/ping', { signal })) });
+  const [engineDetailsOpen, setEngineDetailsOpen] = useState(false);
+  const engineVersion = useQuery({
+    queryKey: ['docker', 'version'],
+    queryFn: ({ signal }) => request(client.GET('/docker/system/version', { signal })),
+    enabled: engineDetailsOpen && ping.data?.ok === true && !ping.isError,
+  });
   const stacks = useQuery({
     queryKey: stackKey,
     queryFn: ({ signal }) => request(client.GET('/docker/stacks', { signal })),
@@ -258,6 +270,21 @@ export default function DockerManager({ pinApp, dirtyRef }: { pinApp: PinApp; di
       </Badge>
       {dirty && <Badge variant="light" color="orange">Unsaved Compose edits</Badge>}
     </Group>
+    <details className="docker-engine-details" onToggle={event => setEngineDetailsOpen(event.currentTarget.open)}>
+      <summary>Engine details</summary>
+      <Stack gap="xs" mt="xs">
+        {ping.data?.connection_source && <Text size="sm">Connection source: <Code>{ping.data.connection_source}</Code>{ping.data.context ? <> · context <Code>{ping.data.context}</Code></> : null}</Text>}
+        {ping.data?.api_version_policy && <Text size="sm">API version mode: {ping.data.api_version_policy === 'exact' ? 'Pinned' : 'Negotiated'}</Text>}
+        {ping.dataUpdatedAt > 0 && <Text size="sm">Last successful check: {new Date(ping.dataUpdatedAt).toLocaleTimeString()}</Text>}
+        {engineDetailsOpen && ping.data?.ok && !ping.isError && engineVersion.isPending && <Text size="sm" role="status">Reading Docker version…</Text>}
+        <ErrorNotice error={engineVersion.error} />
+        {engineVersion.data && <>
+          <Text size="sm">Docker Engine {engineVersion.data.Version ?? 'version not reported'}</Text>
+          <Text size="sm">Daemon API: {[engineVersion.data.MinAPIVersion, engineVersion.data.ApiVersion].filter(Boolean).join('–') || 'Not reported'}</Text>
+          {engineVersion.data.Os && <Text size="sm">Platform: {engineVersion.data.Os}{engineVersion.data.Arch ? ` / ${engineVersion.data.Arch}` : ''}</Text>}
+        </>}
+      </Stack>
+    </details>
     {stacks.isError && managed.some(stack => stack.deployment_state === 'deploying') && <Alert color="orange" role="status" title="Deployment status unavailable">The last known status is shown. Hivedenz will keep checking for the deployment result.</Alert>}
     {(pathname === '/docker' || pathname.startsWith('/docker/')) && <Routes>
       <Route path="/docker/stacks" element={<Stack gap="lg">
@@ -309,6 +336,7 @@ export default function DockerManager({ pinApp, dirtyRef }: { pinApp: PinApp; di
       <Route path="/docker/stacks/external/:project" element={<ExternalStack projects={projects} managed={managedByEngine} pinApp={pinApp} ready={inventoryReady} pending={inventory.isPending || stacks.isPending} error={inventory.error || (!storeDisabled && stacks.error)} retry={() => { void inventory.refetch(); void stacks.refetch(); }} />} />
       <Route path="/docker/containers" element={<Containers containers={containers} managed={managedByEngine} pinApp={pinApp} hasStackData={canIdentifyExternal} pending={inventory.isPending} error={inventory.error} retry={() => void inventory.refetch()} />} />
       <Route path="/docker/containers/:id" element={<ContainerDetail containers={containers} managed={managedByEngine} hasStackData={canIdentifyExternal} pinApp={pinApp} />} />
+      <Route path="/docker/images" element={<DockerImages />} />
       <Route path="/docker/storage" element={<DockerDiskUsage containers={containers} inventoryReady={inventoryReady}
         refreshing={inventory.isFetching} loadingInventory={inventory.isPending}
         volumePruneJobId={volumePruneJobId} setVolumePruneJobId={setVolumePruneJobId} />} />
@@ -607,6 +635,7 @@ function ComposeDraftInspection({ yaml, variables, disabled, onVariablesChange, 
 }
 
 function StackEditor({ saved, summary, draft, containers = [], onChange, disabled, canDeploy, refreshing }: { saved?: StackDetail; summary?: StackSummary; draft?: Draft; containers?: Container[]; onChange: EditDraft; disabled: boolean; canDeploy?: boolean; refreshing?: boolean }) {
+  const fullScreenReview = useMediaQuery('(max-width: 700px)');
   const { client, request } = useStorage();
   const cache = useQueryClient();
   const { data: acceptedDeployment } = useQuery<AcceptedDeployment | null>({
@@ -617,10 +646,10 @@ function StackEditor({ saved, summary, draft, containers = [], onChange, disable
   const [reviewOpen, setReviewOpen] = useState(false);
   const [discard, setDiscard] = useState(false);
   const yamlInput = useRef<HTMLTextAreaElement>(null);
-  const baseline = saved
+  const baseline: Draft = saved
     ? { project: saved.project, yaml: saved.yaml, revision: saved.revision, variables: saved.variables ?? noVariables }
     : { project: '', yaml: '', revision: 0, variables: noVariables };
-  const form = draft ?? baseline;
+  const form: Draft = draft ?? baseline;
   const latest = summary && (!saved || summary.revision >= saved.revision) ? summary : saved;
   const deploying = latest?.deployment_state === 'deploying';
   const conflict = !!draft && draft.revision !== baseline.revision;
@@ -628,7 +657,7 @@ function StackEditor({ saved, summary, draft, containers = [], onChange, disable
   function edit(changes: Partial<Draft>, expected?: Draft | null) {
     const next = { ...form, ...changes };
     let changed = next.project !== baseline.project || next.yaml !== baseline.yaml ||
-      next.variables.length !== baseline.variables.length;
+      next.variables.length !== baseline.variables.length || next.files !== undefined;
     if (!changed && next.variables !== baseline.variables) {
       const original = new Map(baseline.variables.map(({ name, value }) => [name, value]));
       changed = next.variables.some(({ name, value }) => original.get(name) !== value);
@@ -638,14 +667,14 @@ function StackEditor({ saved, summary, draft, containers = [], onChange, disable
   const composeImport = useMutation({
     gcTime: 0,
     networkMode: 'always',
-    mutationFn: async (source: File | string) => typeof source === 'string'
-      ? (await request(client.GET('/docker/compose-sources/{project}', { params: { path: { project: source } } }))).yaml
-      : readLocalCompose(source),
+    mutationFn: async (source: File | string): Promise<{ yaml: string; files?: StackFile[] }> => typeof source === 'string'
+      ? request(client.GET('/docker/compose-sources/{project}', { params: { path: { project: source } } }))
+      : { yaml: await readLocalCompose(source) },
   });
   const save = useMutation({
     mutationFn: (value: Draft) => request(client.PUT('/docker/stacks/{project}', {
       params: { path: { project: value.project } },
-      body: { revision: value.revision, yaml: value.yaml, variables: value.variables },
+      body: { revision: value.revision, yaml: value.yaml, variables: value.variables, ...(value.files !== undefined ? { files: value.files } : {}) },
     })),
     onSuccess: (detail, submitted) => {
       cache.setQueryData(detailKey(detail.project), detail);
@@ -664,8 +693,8 @@ function StackEditor({ saved, summary, draft, containers = [], onChange, disable
     if ((form.yaml || replacesName) && !window.confirm(replacesName
       ? 'Replace the current stack name and unsaved Compose edits, including variable values?'
       : 'Replace the unsaved Compose YAML and variable values?')) return;
-    composeImport.mutate(source, { onSuccess: yaml => {
-      edit({ project, yaml, variables: noVariables }, draft ?? null);
+    composeImport.mutate(source, { onSuccess: ({ yaml, files }) => {
+      edit({ project, yaml, variables: noVariables, files }, draft ?? null);
       composeImport.reset();
     } });
   }
@@ -736,13 +765,6 @@ function StackEditor({ saved, summary, draft, containers = [], onChange, disable
             <TextInput required label="Stack name" description="Use up to 64 lowercase letters, digits, hyphens, and underscores. Start with a letter or digit." value={form.project} maxLength={64} onChange={event => edit({ project: event.currentTarget.value })} disabled={save.isPending || composeImport.isPending} error={form.project && !validProject ? 'Enter a valid stack name.' : undefined} />
           </>}
           <Textarea ref={yamlInput} required label="Compose YAML" description="Saving this file does not change running containers." placeholder="services:" className="compose-yaml" value={form.yaml} onChange={event => edit({ yaml: event.currentTarget.value })} rows={11} spellCheck={false} autoCapitalize="off" autoComplete="off" wrap="off" readOnly={save.isPending || composeImport.isPending} />
-          <ComposeDraftInspection key={baseline.revision} yaml={form.yaml} variables={form.variables}
-            disabled={save.isPending || composeImport.isPending || disabled || deploying}
-            onVariablesChange={variables => edit({ variables })}
-            onYamlChange={yaml => {
-              edit({ yaml });
-              yamlInput.current?.focus({ preventScroll: true });
-            }} />
           <ErrorNotice error={save.error} />
           {conflict && <Alert color="orange" title="A newer revision was saved">Your changes have been kept. Copy any edits you want to keep, then discard your local changes to load the latest version.</Alert>}
           <Group>
@@ -758,19 +780,62 @@ function StackEditor({ saved, summary, draft, containers = [], onChange, disable
           {deploy.isPending && <Text size="sm" role="status">Submitting deployment…</Text>}
         </Stack>
       </form>
-      {latest && <Paper className="compose-revisions" withBorder p="md">
-        <Stack gap="xs" aria-live="polite">
-          <Title order={3} size="h4">Revisions</Title>
-          <div><Text size="sm" fw={650}>Saved Compose file</Text><Text size="sm">Revision {latest.revision}{draft ? ' · Unsaved edits' : ''}</Text></div>
-          <div><Text size="sm" fw={650}>Last successfully deployed revision</Text><Text size="sm">{latest.deployed_revision == null ? 'None' : `Revision ${latest.deployed_revision}`}</Text></div>
-          <DeploymentStatus stack={latest} />
-          {latest.deployment_state === 'deploying' && <Text size="sm" c="dimmed">Hivedenz is checking the deployment status.</Text>}
-          {latest.deployment_state === 'failed' && <Text size="sm" c="red.8">{latest.deployment_error ?? 'Docker did not complete the deployment.'} Check the containers before trying again.</Text>}
-          {latest.deployment_state === 'unknown' && <Text size="sm">{latest.deployment_error ?? 'Hivedenz could not verify the outcome.'} Inspect the containers before trying again.</Text>}
-          {latest.deployment_warning ? <Alert color="orange" title="Deployment warning">{latest.deployment_warning}</Alert> : null}
-          <Text size="xs" c="dimmed">Docker project: <Code>{latest.engine_project}</Code></Text>
-        </Stack>
-      </Paper>}
+      <Stack component="aside" aria-label="Compose validation and revisions">
+        <ComposeDraftInspection key={baseline.revision} yaml={form.yaml} variables={form.variables}
+          disabled={save.isPending || composeImport.isPending || disabled || deploying}
+          onVariablesChange={variables => edit({ variables })}
+          onYamlChange={yaml => {
+            edit({ yaml });
+            yamlInput.current?.focus();
+          }} />
+        <Paper withBorder p="md" component="section" aria-label="Project files">
+          <Stack gap="xs">
+            <Group justify="space-between">
+              <Title order={3} size="h4">Project files</Title>
+              <FileButton multiple disabled={disabled || save.isPending || composeImport.isPending || deploying}
+                onChange={files => {
+                  if (!files.length) return;
+                  void Promise.all(files.map(async file => ({
+                    path: (file.webkitRelativePath || file.name).replace(/^\/+/, ''),
+                    content: await file.text(),
+                  }))).then(loaded => {
+                    const merged = new Map((form.files ?? []).map(item => [item.path, item.content]));
+                    for (const item of loaded) merged.set(item.path, item.content);
+                    edit({ files: [...merged.entries()].map(([path, content]) => ({ path, content })) });
+                  });
+                }}>
+                {props => <Button {...props} size="compact-sm" variant="default">Attach files</Button>}
+              </FileButton>
+            </Group>
+            <Text size="xs" c="dimmed">Optional env files or build context frozen per revision. Saved file contents are never shown again.</Text>
+            {form.files !== undefined ? (form.files.length > 0 ? <Stack gap={4}>
+              {form.files.map(file => <Group key={file.path} justify="space-between" gap="xs">
+                <Code>{file.path}</Code>
+                <Button size="compact-xs" variant="subtle" onClick={() => edit({ files: form.files!.filter(item => item.path !== file.path) })}>Remove</Button>
+              </Group>)}
+            </Stack> : <Text size="xs" c="dimmed">Saving will clear attached project files.</Text>) : (saved?.files?.length ? <Stack gap={4}>
+              {saved.files.map(file => <Group key={file.path} justify="space-between" gap="xs">
+                <Code>{file.path}</Code>
+                <Text size="xs" c="dimmed">{file.size_bytes} B</Text>
+              </Group>)}
+              <Button size="compact-xs" variant="subtle" color="red" onClick={() => edit({ files: [] })}>Clear saved files</Button>
+            </Stack> : <Text size="xs" c="dimmed">No project files attached.</Text>)}
+          </Stack>
+        </Paper>
+        {latest && <Paper className="compose-revisions" withBorder p="md">
+          <Stack gap="xs" aria-live="polite">
+            <Title order={3} size="h4">Revisions</Title>
+            <div><Text size="sm" fw={650}>Saved Compose file</Text><Text size="sm">Revision {latest.revision}{draft ? ' · Unsaved edits' : ''}</Text></div>
+            <div><Text size="sm" fw={650}>Last successfully deployed revision</Text><Text size="sm">{latest.deployed_revision == null ? 'None' : `Revision ${latest.deployed_revision}`}</Text></div>
+            <DeploymentStatus stack={latest} />
+            {latest.deployment_state === 'deploying' && <Text size="sm" c="dimmed">Hivedenz is checking the deployment status.</Text>}
+            {latest.deployment_state === 'failed' && <Text size="sm" c="red.8">{latest.deployment_error ?? 'Docker did not complete the deployment.'} Check the containers before trying again.</Text>}
+            {latest.deployment_state === 'unknown' && <Text size="sm">{latest.deployment_error ?? 'Hivedenz could not verify the outcome.'} Inspect the containers before trying again.</Text>}
+            {latest.deployment_warning ? <Alert color="orange" title="Deployment warning">{latest.deployment_warning}</Alert> : null}
+            <Text size="xs" c="dimmed">Docker project: <Code>{latest.engine_project}</Code></Text>
+          </Stack>
+        </Paper>}
+      </Stack>
     </div>
     {latest && acceptedDeployment && <StackDeploymentJob key={acceptedDeployment.id}
       id={acceptedDeployment.id} revision={acceptedDeployment.revision} engineProject={latest.engine_project} containers={containers} />}
@@ -779,7 +844,8 @@ function StackEditor({ saved, summary, draft, containers = [], onChange, disable
         <Group justify="end"><Button data-autofocus variant="default" onClick={() => setDiscard(false)}>Keep editing</Button><Button color="red" onClick={() => { onChange(null); save.reset(); composeImport.reset(); setDiscard(false); }}>Discard edits</Button></Group>
       </Stack>
     </Modal>
-    <Modal centered size="lg" opened={reviewOpen} onClose={closeReview} title={`Review deployment: ${saved?.project ?? 'stack'}`}>
+    <Modal centered size="xl" fullScreen={fullScreenReview} classNames={{ body: 'docker-review-body' }}
+      opened={reviewOpen} onClose={closeReview} title={`Review deployment: ${saved?.project ?? 'stack'}`}>
       <Stack>
         <Text size="sm">Saved revision {saved?.revision} · Docker project <Code>{latest?.engine_project}</Code></Text>
         {preview.isPending ? <Text size="sm" role="status">Checking the definition and Docker resources…</Text> : null}
@@ -792,7 +858,7 @@ function StackEditor({ saved, summary, draft, containers = [], onChange, disable
           const removals = review?.impact?.filter(c => c.action === 'remove').length ?? 0;
           const replacements = review?.impact?.filter(c => c.action === 'replace').length ?? 0;
           const confirmColor = removals > 0 ? 'red' : replacements > 0 ? 'orange' : undefined;
-          return <Group justify="end">
+          return <Group justify="end" className="docker-review-actions">
             <Button data-autofocus variant="default" onClick={closeReview}>Close</Button>
             <Button variant="default" disabled={reviewDisabled || preview.isPending} onClick={runReview}>Review again</Button>
             <Button color={confirmColor} disabled={confirmDisabled} onClick={() => {
@@ -831,6 +897,9 @@ function StackDeploymentJob({ id, revision, engineProject, containers = [] }: {
   const result = job.data?.result;
   const cleanup = result?.cleanup_errors ?? [];
   const recovery = result?.replacement_recovery ?? [];
+  const buildFailure = result?.build_failure;
+  const dependencyFailure = result?.dependency_failure;
+  const dependencyWarnings = result?.dependency_warnings ?? [];
   const state = job.data?.state;
   const progressEvents = job.data?.progress_events ?? 0;
   useEffect(() => {
@@ -871,6 +940,23 @@ function StackDeploymentJob({ id, revision, engineProject, containers = [] }: {
               ? <> Docker reported: <Code>{job.data.failure_message}</Code>
                 {job.data.failure && <> (<Code>{job.data.failure}</Code>)</>}.</>
               : job.data?.failure && <> Error: <Code>{job.data.failure}</Code>.</>}</>}
+      </Alert>}
+      {buildFailure && <Alert color="red" title={`Image build failed for ${buildFailure.service}`}>
+        <Text size="sm">{buildFailure.message || 'Docker could not build the service image from the saved context.'}</Text>
+      </Alert>}
+      {dependencyFailure && <Alert color="red" title="Required dependency did not become ready">
+        <Text size="sm"><strong>{dependencyFailure.service}</strong> could not start after waiting for <strong>{dependencyFailure.dependency}</strong>. <Code>{dependencyFailure.error_code}</Code></Text>
+        {(() => {
+          const dependency = containers.find(container => serviceLabel(container) === dependencyFailure.dependency);
+          return dependency && <Button component={Link} to={containerDetailPath(dependency.Id, { project: engineProject, tab: 'logs' })}
+            state={detailOrigin} variant="subtle" size="compact-sm">View dependency logs</Button>;
+        })()}
+      </Alert>}
+      {dependencyWarnings.length > 0 && <Alert color="orange" title="Optional dependencies were not ready">
+        <Stack component="ul" gap={4} my={0} ps="md">
+          {dependencyWarnings.map(({ service, dependency, error_code: code }) =>
+            <li key={`${service}:${dependency}`}>{service} continued without {dependency}: <Code>{code}</Code></li>)}
+        </Stack>
       </Alert>}
       {result?.ensured_volumes && result.ensured_volumes.length > 0 && <Group gap={5}>
         <Text size="sm">Volumes verified or created:</Text>
@@ -937,11 +1023,9 @@ const reviewActions = [
 
 function StackReview({ preview }: { preview: StackPreview }) {
   const { legacy, issues, services, impact, can_deploy: canDeploy } = preview;
-  const serviceImages = new Map(services.map(service => [service.name, service.image]));
-  const groupedImpact = impact ? reviewActions.map(meta => ({
-    ...meta,
-    changes: impact.filter(change => change.action === meta.action),
-  })).filter(group => group.changes.length > 0) : [];
+  const serviceDetails = new Map(services.map(service => [service.name, service]));
+  const counts = new Map<string, number>();
+  for (const change of impact ?? []) counts.set(change.action, (counts.get(change.action) ?? 0) + 1);
   const resourceGroups = [
     { label: 'Containers', names: legacy.containers },
     { label: 'Networks', names: legacy.networks },
@@ -949,34 +1033,44 @@ function StackReview({ preview }: { preview: StackPreview }) {
     { label: 'Networks attached to old containers', names: legacy.attached_networks },
   ];
   return <>
+    {!canDeploy && <Alert color="orange" title="Deployment blocked">Resolve the findings and run the review again before deploying.</Alert>}
+    {issues.length > 0 && <ComposeFindings title={canDeploy ? 'Review findings' : 'Findings to resolve'} issues={issues} />}
     {impact ? <Stack component="section" aria-label="Deployment impact" gap="sm">
       <Title order={3} size="h4">Deployment impact</Title>
-      <Text size="sm" c="dimmed">This preview is based on Docker’s current state. Deployment checks again before applying changes.</Text>
-      {groupedImpact.length > 0 ? <>
+      {((counts.get('replace') ?? 0) > 0 || (counts.get('remove') ?? 0) > 0) &&
+        <Alert color="orange" title="Container files may be lost">Replacing or removing a container can discard files in its writable layer. Docker volumes are retained.</Alert>}
+      <Text size="sm" c="dimmed">Based on Docker’s current state. Deployment checks again before applying changes.</Text>
+      {impact.length > 0 ? <>
         <Group gap="xs" aria-label="Deployment impact summary">
-          {groupedImpact.map(({ action, label, color, changes }) => (
-            <Badge key={action} variant="light" color={color}>{changes.length} {label}</Badge>
-          ))}
+          {reviewActions.map(({ action, label, color }) => counts.has(action) &&
+            <Badge key={action} variant="light" color={color}>{label}: {counts.get(action)}</Badge>)}
         </Group>
-        {groupedImpact.map(({ action, label, color, description, changes }) => <Paper key={action} withBorder p="sm">
-          <Group gap="xs" mb={4}>
-            <Title order={4} size="h5">{label}</Title>
-            <Badge variant="light" color={color} size="sm">{changes.length}</Badge>
-          </Group>
-          <Text size="sm" c="dimmed">{description}</Text>
-          <Stack component="ul" gap={4} my="xs" ps="md">
-            {changes.map(({ service, container_id: id }) => <li key={id ?? service}>
-              <Text size="sm">{service}{id ? <> · <Code>{id.slice(0, 12)}</Code></> :
-                serviceImages.has(service) ? <> · <Code>{serviceImages.get(service)}</Code></> : null}</Text>
-            </li>)}
-          </Stack>
-        </Paper>)}
+        <ul className="docker-entries" aria-label="Planned container changes">
+          {reviewActions.filter(({ action }) => counts.has(action)).flatMap(({ action, label, color, description }) =>
+            impact.filter(change => change.action === action).map(({ service, container_id: id }) => {
+              const detail = serviceDetails.get(service);
+              return <li className="docker-review-row" key={id ?? service}>
+                <div><Text fw={650}>{service}</Text>{detail && <Text size="xs" c="dimmed">{detail.image}</Text>}
+                  {detail?.build_configured && <Text size="xs">Image built on deploy</Text>}
+                  {detail?.healthcheck_configured && <Text size="xs">Health check configured</Text>}
+                  {detail?.dependencies?.map(({ service: dependency, condition, required, restart }) =>
+                    <Text key={dependency} size="xs">
+                      {required ? 'Requires' : 'Optional:'} {dependency}{' · '}
+                      {condition === 'service_healthy' ? 'healthy' : condition === 'service_completed_successfully' ? 'successful exit' : 'started'}
+                      {restart && ' · restart on explicit dependency change'}
+                    </Text>)}
+                </div>
+                <div><Badge variant="light" color={color}>{label}</Badge><Text size="sm" mt={4}>{action === 'resolve_image' && detail?.build_configured
+                  ? 'Build required — Docker will build the image on deploy and check whether this container needs replacement.'
+                  : description}</Text>
+                  {id && <Code>{id.slice(0, 12)}</Code>}</div>
+              </li>;
+            }))}
+        </ul>
       </> : <Text size="sm" c="dimmed">No container changes planned.</Text>}
-      <Text size="sm">Deployment does not delete Docker volumes. Replacing or retiring a container can discard files in its writable layer.</Text>
     </Stack> : canDeploy && <Alert color="orange" title="Deployment impact unavailable">
       The server did not provide an impact preview. Refresh and review again before deploying.
     </Alert>}
-    {issues.length > 0 && <ComposeFindings title={canDeploy ? 'Review findings' : 'Resolve these findings before deploying'} issues={issues} />}
     {resourceGroups.some(({ names }) => names.length > 0) ? <Alert color="orange" title="Legacy Docker resources">
       <Stack gap="xs" style={{ overflowWrap: 'anywhere' }}>
         {resourceGroups.map(({ label, names }) => names.length > 0 ? <div key={label}>
@@ -1190,6 +1284,9 @@ function Containers({ containers, managed, pinApp, hasStackData, pending, error,
 }) {
   const [params, setParams] = useSearchParams();
   const navigationType = useNavigationType();
+  const { state: routeState } = useLocation();
+  const returnLink = useRef<HTMLAnchorElement>(null);
+  const returnTo = routeState?.returnToContainer;
   const project = params.get('project');
   const stateFilter = parseContainerFilterState(params.get('state'));
   const urlQuery = params.get('q') ?? '';
@@ -1212,47 +1309,68 @@ function Containers({ containers, managed, pinApp, hasStackData, pending, error,
     return [container.Id, containerName(container), container.Image, container.State, container.Health?.Status, container.Status, owner, owner && managed.get(owner)?.project]
       .some(value => value && value.toLowerCase().includes(term));
   }) : byState;
+  const canRestoreFocus = !!returnTo && matches.some(container => container.Id === returnTo);
+  useEffect(() => {
+    if (!canRestoreFocus) return;
+    // The desktop window focuses its heading when the route changes.
+    const frame = requestAnimationFrame(() => returnLink.current?.focus());
+    return () => cancelAnimationFrame(frame);
+  }, [canRestoreFocus, returnTo]);
+  const filtered = !!(term || project || stateFilter !== 'all');
+  function clearFilters() {
+    setQuery('');
+    setParams(new URLSearchParams());
+  }
   return <Stack>
-    <Text c="dimmed">Find, inspect, and control containers on this Docker host.</Text>
-    <TextInput type="search" label="Search containers" placeholder="Name, image, state, or stack" leftSection={<Search size={16} />} value={query}
-      onChange={event => {
-        const value = event.currentTarget.value;
-        setQuery(value);
-        setParams(containerFilters(project, value, stateFilter), { replace: true });
-      }} />
-    <Group>
-      <SegmentedControl aria-label="Filter containers by status" value={stateFilter}
-        data={[
-          { value: 'all', label: `All (${scoped.length})` },
-          { value: 'attention', label: `Needs attention (${scoped.filter(needsAttention).length})` },
-          { value: 'running', label: `Running (${scoped.filter(c => c.State === 'running').length})` },
-          { value: 'stopped', label: `Stopped (${scoped.filter(c => c.State === 'exited' || c.State === 'created' || c.State === 'dead').length})` },
-        ]}
-        onChange={value => setParams(containerFilters(project, query, parseContainerFilterState(value)))} />
-    </Group>
+    <div className="docker-inventory-toolbar">
+      <TextInput type="search" label="Search containers" placeholder="Name, image, state, or stack"
+        leftSection={<Search size={16} aria-hidden="true" />} value={query} onChange={event => {
+          const value = event.currentTarget.value;
+          setQuery(value);
+          setParams(containerFilters(project, value, stateFilter), { replace: true });
+        }} />
+      <NativeSelect label="Status" value={stateFilter} data={[
+        { value: 'all', label: `All (${scoped.length})` },
+        { value: 'attention', label: `Needs attention (${scoped.filter(needsAttention).length})` },
+        { value: 'running', label: `Running (${scoped.filter(c => c.State === 'running').length})` },
+        { value: 'stopped', label: `Stopped (${scoped.filter(c => c.State === 'exited' || c.State === 'created' || c.State === 'dead').length})` },
+      ]} onChange={event => setParams(containerFilters(project, query, parseContainerFilterState(event.currentTarget.value)))} />
+    </div>
     {project && <Group><Text size="sm">Project: <Code>{project}</Code></Text>
       <Button variant="default" size="compact-sm" onClick={() => setParams(containerFilters(null, query, stateFilter))}>Clear project filter</Button>
     </Group>}
     <DockerQueryState pending={pending} error={error} retry={retry} />
-    {!pending && !error && !matches.length && <Text c="dimmed">{term || project || stateFilter !== 'all' ? 'No containers match these filters.' : 'No containers found on this Docker host.'}</Text>}
-    {!!matches.length && <ul className="docker-entries" aria-label="Containers">{matches.map(container => {
-      const owner = container.Labels?.[composeProject];
-      const stack = owner ? managed.get(owner) : undefined;
-      const name = containerName(container);
-      return <li className="docker-entry" key={container.Id}>
-        <div><Text fw={650}>{name}</Text><Text size="xs" c="dimmed">{container.Image}</Text></div>
-        <div><ContainerStatus state={container.State} health={container.Health?.Status} status={container.Status} />
-          <Text size="xs" mt={4}>{stack ? <Link to={managedPath(stack.project)}>{stack.project}</Link> : owner && hasStackData ? <Link to={externalPath(owner)}>{owner}</Link> : owner ?? 'No Compose stack'}</Text>
-        </div>
-        <Group gap="xs">
-          <Button component={Link} to={containerDetailPath(container.Id, { project, query, state: stateFilter, tab: 'logs' })}
-            variant="subtle" aria-label={`View logs for ${name}`}>View logs</Button>
-          <Button component={Link} to={containerDetailPath(container.Id, { project, query, state: stateFilter })}
-            variant="default" aria-label={`Inspect ${name}`}>Inspect</Button>
-          <PinContainerApp container={container} project={stack?.project ?? owner} pinApp={pinApp} />
-        </Group>
-      </li>;
-    })}</ul>}
+    {!pending && !error && !matches.length && <Paper withBorder p="md">
+      <Stack gap="xs" align="start">
+        <Text fw={650}>{filtered ? 'No matching containers' : 'No containers on this Docker host'}</Text>
+        {filtered && <Button variant="default" onClick={clearFilters}>Clear filters</Button>}
+      </Stack>
+    </Paper>}
+    {!!matches.length && <div className="docker-inventory">
+      <div className="docker-inventory-row docker-inventory-head" aria-hidden="true">
+        <span>Name and image</span><span>State and health</span><span>Stack</span><span>Actions</span>
+      </div>
+      <ul className="docker-entries" aria-label="Containers">{matches.map(container => {
+        const owner = container.Labels?.[composeProject];
+        const stack = owner ? managed.get(owner) : undefined;
+        const name = containerName(container);
+        const detailPath = containerDetailPath(container.Id, { project, query, state: stateFilter });
+        return <li className="docker-inventory-row" key={container.Id}>
+          <div><Text component={Link} to={detailPath} fw={650} ref={returnTo === container.Id ? returnLink : undefined}>{name}</Text>
+            <Text size="xs" c="dimmed">{container.Image}</Text></div>
+          <ContainerStatus state={container.State} health={container.Health?.Status} status={container.Status} />
+          <Text size="sm">{stack ? <Link to={managedPath(stack.project)}>{stack.project}</Link> : owner && hasStackData ? <Link to={externalPath(owner)}>{owner}</Link> : owner ?? 'No stack'}</Text>
+          <Group gap={4} wrap="nowrap">
+            <Button component={Link} to={containerDetailPath(container.Id, { project, query, state: stateFilter, tab: 'logs' })}
+              variant="subtle" aria-label={`View logs for ${name}`}>Logs</Button>
+            <Menu position="bottom-end" withinPortal>
+              <Menu.Target><Button variant="subtle" className="docker-row-menu" aria-label={`More actions for ${name}`}><Ellipsis size={18} aria-hidden="true" /></Button></Menu.Target>
+              <Menu.Dropdown><PinContainerApp container={container} project={stack?.project ?? owner} pinApp={pinApp} inMenu /></Menu.Dropdown>
+            </Menu>
+          </Group>
+        </li>;
+      })}</ul>
+    </div>}
   </Stack>;
 }
 
@@ -1402,33 +1520,48 @@ function ContainerDetail({ containers, managed, hasStackData, pinApp }: {
   const exited = state?.Status === 'exited' || state?.Status === 'dead';
   const startedAt = formatDockerTime(state?.StartedAt);
   const finishedAt = formatDockerTime(state?.FinishedAt);
+  const hasFailure = !!(state?.Error || state?.OOMKilled || state?.Health?.Status === 'unhealthy' || (exited && state?.ExitCode));
+  function selectTab(value: string | null) {
+    const next = new URLSearchParams(params);
+    if (!value || value === 'overview') next.delete('tab');
+    else next.set('tab', value);
+    setParams(next, { replace: true, state: routeState });
+  }
   async function refreshContainer() {
     await Promise.all([cache.invalidateQueries({ queryKey: containersKey }), cache.invalidateQueries({ queryKey })]);
   }
   return <Stack>
     <Group justify="space-between">
       <Button component={Link} to={origin ?? projectContainers(params.get('project'), params.get('q'), parseContainerFilterState(params.get('state')))}
+        state={!origin && id ? { returnToContainer: id } : undefined}
         variant="subtle" leftSection={<ArrowLeft size={15} />}>{backLabel}</Button>
       {summaryContainer && <PinContainerApp container={summaryContainer} project={stack?.project ?? owner} pinApp={pinApp} />}
     </Group>
     {missing ? <Alert color="orange" title="Container not found">Docker no longer reports this container. Return to the list or stack to find its replacement.</Alert>
       : <DockerQueryState pending={detail.isPending} error={detail.error} retry={() => void detail.refetch()} />}
     {data && <>
-      <Title order={2} size="h3">{name}</Title>
-      {detail.isError && <Text size="sm" c="dimmed">Showing the last successful inspection.</Text>}
-      <Group>
-        <ContainerStatus state={state?.Status} health={state?.Health?.Status} />
-        {exited && state?.ExitCode != null &&
-          <Badge variant="light" color={state.ExitCode === 0 ? 'teal' : 'red'}>Exit code {state.ExitCode}</Badge>}
-        {state?.OOMKilled && <Badge variant="light" color="red">OOM killed</Badge>}
-      </Group>
-      {state?.Error && <Alert color="red" title="Container error">{state.Error}</Alert>}
-      <Tabs value={tab} activateTabWithKeyboard={false} onChange={value => {
-        const next = new URLSearchParams(params);
-        if (!value || value === 'overview') next.delete('tab');
-        else next.set('tab', value);
-        setParams(next, { replace: true, state: routeState });
-      }}>
+      <div className="docker-detail-header">
+        <Stack gap={6}>
+          <Title order={2} size="h3">{name}</Title>
+          <Group gap="xs">
+            <ContainerStatus state={state?.Status} health={state?.Health?.Status} />
+            {exited && state?.ExitCode != null &&
+              <Badge variant="light" color={state.ExitCode === 0 ? 'teal' : 'red'}>Exit code {state.ExitCode}</Badge>}
+          </Group>
+          {owner && <Text size="sm">Stack: {stack ? <Link to={managedPath(stack.project)}>{stack.project}</Link>
+            : hasStackData ? <Link to={externalPath(owner)}>{owner}</Link> : <Code>{owner}</Code>}</Text>}
+        </Stack>
+        {id && <ContainerControls key={id} id={id} name={name} state={state?.Status}
+          unavailable={detail.isFetching || detail.isError} refresh={refreshContainer} />}
+      </div>
+      {detail.isError && <Text size="sm" c="dimmed">Showing the last successful inspection. Actions are unavailable.</Text>}
+      {hasFailure && <Alert color="red" title={state?.OOMKilled ? 'Container ran out of memory' : 'Container needs attention'}>
+        <Stack gap="xs" align="start">
+          {state?.Error && <Text size="sm">{state.Error}</Text>}
+          {tab !== 'logs' && id && <Button variant="subtle" size="compact-sm" onClick={() => selectTab('logs')}>View logs</Button>}
+        </Stack>
+      </Alert>}
+      <Tabs value={tab} activateTabWithKeyboard={false} onChange={selectTab}>
         <Tabs.List aria-label="Container detail sections">
           <Tabs.Tab value="overview">Overview</Tabs.Tab>
           <Tabs.Tab value="logs">Logs</Tabs.Tab>
@@ -1438,20 +1571,19 @@ function ContainerDetail({ containers, managed, hasStackData, pinApp }: {
         </Tabs.List>
         <Tabs.Panel value="overview" pt="md">
           <Stack gap="md">
-            <Stack gap={4}>
-              <Text size="sm">Image: {data.Config?.Image ? <Code>{data.Config.Image}</Code> : 'Not reported'}</Text>
-              <Text size="sm">Container ID: {id ? <Code>{id}</Code> : 'Not reported'}</Text>
-              {owner && <Text size="sm">Compose stack: {stack ? <Link to={managedPath(stack.project)}>{stack.project}</Link>
-                : hasStackData ? <Link to={externalPath(owner)}>{owner}</Link> : <Code>{owner}</Code>}</Text>}
-              {data.RestartCount != null && <Text size="sm">Restart count: {data.RestartCount}</Text>}
-              {startedAt && <Text size="sm">Started: {startedAt}</Text>}
-              {exited && finishedAt && <Text size="sm">Finished: {finishedAt}</Text>}
-            </Stack>
-            {id && <>
-              <ContainerControls key={id} id={id} name={name} state={state?.Status}
-                unavailable={detail.isFetching || detail.isError} refresh={refreshContainer} />
-              <ContainerWaitSection key={`wait:${id}`} id={id} onComplete={refreshContainer} />
-            </>}
+            <dl className="docker-detail-facts">
+              <dt>Image</dt><dd>{data.Config?.Image ? <Code>{data.Config.Image}</Code> : 'Not reported'}</dd>
+              <dt>Container ID</dt><dd>{id ? <Group gap="xs"><Code>{id}</Code><CopyButton value={id}>
+                {({ copied, copy }) => <Button size="compact-sm" variant="subtle" onClick={copy} aria-label={copied ? 'Container ID copied' : 'Copy container ID'}>
+                  {copied ? 'Copied' : 'Copy'}
+                </Button>}
+              </CopyButton></Group> : 'Not reported'}</dd>
+              {data.RestartCount != null && <><dt>Restart count</dt><dd>{data.RestartCount}</dd></>}
+              {startedAt && <><dt>Started</dt><dd>{startedAt}</dd></>}
+              {exited && finishedAt && <><dt>Finished</dt><dd>{finishedAt}</dd></>}
+            </dl>
+            {tab === 'overview' && id && <ContainerMonitoring key={`${id}:${state?.StartedAt ?? ''}`} id={id} running={state?.Status === 'running'} />}
+            {id && <ContainerWaitSection key={`wait:${id}`} id={id} onComplete={refreshContainer} />}
           </Stack>
         </Tabs.Panel>
         <Tabs.Panel value="logs" pt="md">
@@ -1463,11 +1595,17 @@ function ContainerDetail({ containers, managed, hasStackData, pinApp }: {
             : <Alert color="orange">Docker did not report a container ID.</Alert>)}
         </Tabs.Panel>
         <Tabs.Panel value="terminal" pt="md">
-          {tab === 'terminal' && (id ? <ContainerTerminal key={id} id={id} running={state?.Status === 'running'} />
+          {tab === 'terminal' && (id ? <Stack>
+            <ContainerTerminal key={id} id={id} running={state?.Status === 'running'} />
+            <ContainerDetachedExec key={`detached:${id}`} id={id} running={state?.Status === 'running'} />
+          </Stack>
             : <Alert color="orange">Docker did not report a container ID.</Alert>)}
         </Tabs.Panel>
         <Tabs.Panel value="resources" pt="md">
-          {tab === 'resources' && <ContainerResources detail={data} />}
+          {tab === 'resources' && <Stack>
+            {id && <ContainerResourceControls key={id} id={id} detail={data} unavailable={detail.isFetching || detail.isError} refresh={refreshContainer} />}
+            <ContainerResources detail={data} />
+          </Stack>}
         </Tabs.Panel>
       </Tabs>
     </>}
@@ -1512,10 +1650,12 @@ function ContainerControls({ id, name, state, unavailable, refresh }: {
     {!confirm && <ErrorNotice error={control.error} />}
     {completed && <Alert color="teal" role="status">{actionLabels[completed]} completed for {name}.</Alert>}
     <Group>
-      <Button disabled={disabled || (state !== 'exited' && state !== 'created')}
-        loading={control.isPending && control.variables === 'start'} onClick={() => act('start')}>Start</Button>
-      <Button variant="default" disabled={disabled || !running} onClick={() => act('restart')}>Restart</Button>
-      <Button variant="light" color="red" disabled={disabled || !running} onClick={() => act('stop')}>Stop</Button>
+      {(state === 'exited' || state === 'created' || control.isPending && control.variables === 'start') &&
+        <Button disabled={disabled} loading={control.isPending} onClick={() => act('start')}>Start</Button>}
+      {(running || confirm) && <>
+        <Button variant="default" disabled={disabled || !running} onClick={() => act('restart')}>Restart</Button>
+        <Button variant="light" color="red" disabled={disabled || !running} onClick={() => act('stop')}>Stop</Button>
+      </>}
     </Group>
     <Modal opened={!!confirm} onClose={cancel} title={confirm ? `${actionLabels[confirm]} ${name}?` : undefined}
       closeOnClickOutside={!control.isPending} closeOnEscape={!control.isPending} withCloseButton={!control.isPending}>

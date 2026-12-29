@@ -71,9 +71,9 @@ fn download(
     _ = try sendDownload(io, res, kind, staged, timeout);
 }
 
-const Delivery = enum { sent, interrupted, timed_out };
+pub const Delivery = enum { sent, interrupted, timed_out };
 
-fn sendDownload(
+pub fn sendDownload(
     io: std.Io,
     res: *httpz.Response,
     kind: files.DownloadKind,

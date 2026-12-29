@@ -10,11 +10,20 @@ const command_max_arguments = 64;
 const command_max_bytes = 8192;
 
 const StartBody = struct {
+    mode: enum { exec, attach } = .exec,
     command: ?[]const []const u8 = null,
     rows: ?u16 = null,
     columns: ?u16 = null,
+    stdin: ?bool = null,
 
     fn options(self: StartBody) !terminal.Options {
+        if (self.mode == .attach) {
+            if (self.command != null or self.rows != null or self.columns != null) {
+                return error.InvalidRequest;
+            }
+            return .{ .attach = .{ .stdin = self.stdin orelse false } };
+        }
+        if (self.stdin != null) return error.InvalidRequest;
         const command: []const []const u8 = self.command orelse &.{"/bin/sh"};
         if (command.len == 0 or command.len > command_max_arguments or command[0].len == 0) {
             return error.InvalidRequest;
@@ -33,7 +42,7 @@ const StartBody = struct {
             if (self.columns != null) return error.InvalidRequest;
             break :size null;
         };
-        return .{ .command = command, .size = size };
+        return .{ .exec = .{ .command = command, .size = size } };
     }
 };
 
@@ -151,9 +160,9 @@ test "terminal start rejects a second lease before starting a response" {
 }
 
 test "terminal start preserves argv and rejects invalid commands and partial dimensions" {
-    try std.testing.expectEqualStrings("/bin/sh", (try (StartBody{}).options()).command[0]);
+    try std.testing.expectEqualStrings("/bin/sh", (try (StartBody{}).options()).exec.command[0]);
     const command: []const []const u8 = &.{ "example", "", "a b; \"quoted\"" };
-    const options = try (StartBody{ .command = command, .rows = 24, .columns = 80 }).options();
+    const options = (try (StartBody{ .command = command, .rows = 24, .columns = 80 }).options()).exec;
     try std.testing.expectEqualStrings(command[2], options.command[2]);
     try std.testing.expectEqualStrings("", options.command[1]);
     try std.testing.expectEqual(terminal.Size{ .rows = 24, .columns = 80 }, options.size.?);
@@ -165,6 +174,14 @@ test "terminal start preserves argv and rejects invalid commands and partial dim
     try std.testing.expectError(error.InvalidRequest, (StartBody{ .rows = 24 }).options());
     try std.testing.expectError(error.InvalidRequest, (StartBody{ .columns = 80 }).options());
     try std.testing.expectError(error.InvalidRequest, dimensions(.{ .rows = 0, .columns = 80 }));
+}
+
+test "terminal attach defaults to read-only and rejects shell options" {
+    try std.testing.expect(!(try (StartBody{ .mode = .attach }).options()).attach.stdin);
+    try std.testing.expect((try (StartBody{ .mode = .attach, .stdin = true }).options()).attach.stdin);
+    try std.testing.expectError(error.InvalidRequest, (StartBody{ .mode = .attach, .command = &.{"sh"} }).options());
+    try std.testing.expectError(error.InvalidRequest, (StartBody{ .mode = .attach, .rows = 24, .columns = 80 }).options());
+    try std.testing.expectError(error.InvalidRequest, (StartBody{ .stdin = false }).options());
 }
 
 test "terminal input validates decoded size and padded base64 without changing bytes" {

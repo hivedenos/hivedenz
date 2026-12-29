@@ -62,6 +62,8 @@ pub const Service = struct {
     download_slot: std.Io.Mutex = .init,
     terminal_pool: ?ClientPool = null,
     terminal: Terminal = .{},
+    transfers: @import("transfers.zig").Registry = .{},
+    detached_execs: @import("detached_execs.zig").Registry = .{},
     jobs: ?*Worker = null,
     events: ?*Subscriber = null,
     stacks: ?*Store = null,
@@ -109,7 +111,10 @@ pub const Service = struct {
     pub fn deinit(self: *Service) void {
         if (self.events) |events| events.stop();
         if (self.jobs) |jobs| jobs.stop();
-        if (self.pool) |*pool| pool.deinit();
+        if (self.pool) |*pool| {
+            self.transfers.deinit(pool.io);
+            pool.deinit();
+        }
         if (self.log_pool) |*pool| pool.deinit();
         std.debug.assert(self.terminal.active == null);
         if (self.terminal_pool) |*pool| pool.deinit();
@@ -136,8 +141,10 @@ pub const Service = struct {
         var lease = try self.acquire(out_diag);
         defer lease.release();
 
-        lease.client.system().ping() catch |err| {
-            return lease.captureError(err, out_diag);
+        var diagnostic: @import("dockerz").engine.RequestDiagnostic = .{};
+        defer diagnostic.deinit();
+        lease.client.requestScope(&diagnostic).system().ping() catch |err| {
+            return lease.captureScopedError(err, &diagnostic, out_diag);
         };
     }
 };

@@ -44,8 +44,10 @@ pub fn listService(service: *DockerService, req: *httpz.Request, res: *httpz.Res
     };
     defer lease.release();
 
-    const parsed = lease.client.volumes().list(options) catch |err| {
-        const mapped = lease.captureError(err, &diag);
+    var diagnostic: dockerz.engine.RequestDiagnostic = .{};
+    defer diagnostic.deinit();
+    const parsed = lease.client.requestScope(&diagnostic).volumes().list(options) catch |err| {
+        const mapped = lease.captureScopedError(err, &diagnostic, &diag);
         http.fail(res, mapped, &diag);
         return;
     };
@@ -65,8 +67,10 @@ pub fn createService(service: *DockerService, req: *httpz.Request, res: *httpz.R
     };
     defer lease.release();
 
-    const parsed = lease.client.volumes().create(body) catch |err| {
-        const mapped = lease.captureError(err, &diag);
+    var diagnostic: dockerz.engine.RequestDiagnostic = .{};
+    defer diagnostic.deinit();
+    const parsed = lease.client.requestScope(&diagnostic).volumes().create(body) catch |err| {
+        const mapped = lease.captureScopedError(err, &diagnostic, &diag);
         http.fail(res, mapped, &diag);
         return;
     };
@@ -85,8 +89,10 @@ pub fn getService(service: *DockerService, req: *httpz.Request, res: *httpz.Resp
     };
     defer lease.release();
 
-    const parsed = lease.client.volumes().get(name) catch |err| {
-        const mapped = lease.captureError(err, &diag);
+    var diagnostic: dockerz.engine.RequestDiagnostic = .{};
+    defer diagnostic.deinit();
+    const parsed = lease.client.requestScope(&diagnostic).volumes().get(name) catch |err| {
+        const mapped = lease.captureScopedError(err, &diagnostic, &diag);
         http.fail(res, mapped, &diag);
         return;
     };
@@ -109,8 +115,10 @@ pub fn removeService(service: *DockerService, req: *httpz.Request, res: *httpz.R
     };
     defer lease.release();
 
-    lease.client.volumes().remove(name, options) catch |err| {
-        const mapped = lease.captureError(err, &diag);
+    var diagnostic: dockerz.engine.RequestDiagnostic = .{};
+    defer diagnostic.deinit();
+    lease.client.requestScope(&diagnostic).volumes().remove(name, options) catch |err| {
+        const mapped = lease.captureScopedError(err, &diagnostic, &diag);
         http.fail(res, mapped, &diag);
         return;
     };

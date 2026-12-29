@@ -73,20 +73,21 @@ provide container inventory and controls, logs, images, and saved Compose stacks
 Dockerz is the only stack executor. The Hivedenz runtime does not need the
 Docker CLI or the Compose plugin.
 
-The **Files** tab browses running and stopped containers without modifying
-them. Docker sends a recursive archive for a listing; when archive data exceeds
-32 MiB on a running container, listing falls back to `find` via exec and
-returns `unknown` entry kinds without sizes. Directories exceeding 512
-immediate entries, or exceeding 32 MiB on stopped containers or images without
-`find`, cannot be listed. File downloads are limited to 8 MiB and tar downloads
-to 32 MiB. File contents may include secrets or sensitive data from container
-mounts.
+The **Files** tab browses running and stopped containers, inspects writable-layer
+changes, exports the container root filesystem (excluding mounted volumes), and
+uploads uncompressed tar archives up to 32 MiB into a selected path. Docker
+sends a recursive archive for a listing; when archive data exceeds 32 MiB on a
+running container, listing falls back to `find` via exec and returns `unknown`
+entry kinds without sizes. Directories exceeding 512 immediate entries, or
+exceeding 32 MiB on stopped containers or images without `find`, cannot be listed.
+File downloads are limited to 8 MiB and folder tar downloads to 32 MiB. File
+contents may include secrets or sensitive data from container mounts.
 
-The **Terminal** tab opens one interactive session at a time in a running
-container, using `/bin/sh` by default and the container’s configured user.
-It reports the process exit code when Docker provides it. Closing, leaving
-the tab, or timing out disconnects the terminal; Docker does not guarantee
-that every process started in the session will stop.
+The **Terminal** tab opens one interactive shell or main-process attach session
+at a time in a running container, and supports starting detached background
+commands with bounded status tracking. Shell mode uses `/bin/sh` by default and
+reports the process exit code when Docker provides it; main-process attach
+defaults to read-only output without stopping the container on disconnect.
 
 Packaged installs set `docker.compose_root` to `/var/lib/hivedenz/compose`.
 Add this setting to existing configs to enable saved stacks. Use a private,
@@ -104,12 +105,16 @@ A rename can stop the old service before starting the replacement; restart of
 retired containers after a failure is best effort. Starting a container does
 not establish application readiness.
 
-Saved stacks support a subset of Compose: existing images, commands, environment,
-restart policies, published ports, managed bridge and external networks, named
-volumes, absolute Engine-host bind mounts, and `depends_on` with `service_started`.
-There is no image build, `env_file`, health-check condition, or implicit `.env`
-lookup. See the [supported stack YAML](web/README.md#supported-stack-yaml) for
-limits. The inline Compose API does not save definitions and cannot use the
+Saved stacks support a subset of Compose: existing images, local service
+`build` contexts and `env_file` files from frozen per-revision project file
+snapshots, commands, entrypoints, working directories, users, hostnames,
+runtime and resource settings (`deploy.resources`, `ulimits`, capabilities,
+sysctls, stop signals/grace periods), environment, restart policies, published
+and exposed ports, managed bridge and external networks, named volumes, absolute
+Engine-host bind mounts, healthchecks, and `depends_on` (`service_started`,
+`service_healthy`, `service_completed_successfully`, `required`, `restart`).
+There is no implicit host `.env` lookup or BuildKit-specific secret/SSH syntax.
+The inline Compose API does not save definitions and cannot use the
 `hivedenz-` project namespace reserved for saved stacks.
 
 Teardown uses the last applied YAML rather than the editable draft, and retains

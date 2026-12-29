@@ -36,10 +36,13 @@ pub const Kind = enum {
 };
 pub const StackWork = struct {
     arena: std.heap.ArenaAllocator,
+    io: ?std.Io = null,
     deployment: stacks.Deployment,
     project: ?compose.LoadedProject = null,
+    assets_dir: ?std.Io.Dir = null,
 
     pub fn deinit(self: *StackWork) void {
+        if (self.assets_dir) |*dir| if (self.io) |io| dir.close(io);
         if (self.project) |*project| project.deinit();
         self.arena.deinit();
     }
@@ -118,6 +121,7 @@ pub const Worker = struct {
     io: std.Io,
     pool: Pool,
     labels: types.DockerzLabels,
+    docker_config_dir: ?[]u8 = null,
     stack_store: ?*stacks.Store,
     mutex: std.Io.Mutex = .init,
     ready: std.Io.Condition = .init,
@@ -142,11 +146,14 @@ pub const Worker = struct {
         errdefer allocator.destroy(self);
         var worker_config = config;
         worker_config.pool_size = 1;
+        const config_dir = if (config.docker_config_dir) |dir| try allocator.dupe(u8, dir) else null;
+        errdefer if (config_dir) |dir| allocator.free(dir);
         self.* = .{
             .allocator = allocator,
             .io = io,
             .pool = try Pool.init(allocator, io, worker_config),
             .labels = labels,
+            .docker_config_dir = config_dir,
             .stack_store = store,
             .thread = undefined,
         };
@@ -163,6 +170,7 @@ pub const Worker = struct {
         self.thread.join();
         for (0..self.count) |offset| self.queue[(self.head + offset) % queue_capacity].deinit(self.allocator);
         for (self.history) |entry| if (entry) |status| self.freeResult(status);
+        if (self.docker_config_dir) |dir| self.allocator.free(dir);
         self.pool.deinit();
         self.allocator.destroy(self);
     }
@@ -204,6 +212,29 @@ pub const Worker = struct {
         return std.mem.eql(u8, &status.id, id);
     }
 
+    fn loadAuthStore(self: *Worker) !?dockerz.engine.DockerAuthStore {
+        const dir_path = self.docker_config_dir orelse return null;
+        var dir = std.Io.Dir.cwd().openDir(self.io, dir_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        defer dir.close(self.io);
+        const file = dir.openFile(self.io, "config.json", .{
+            .mode = .read_only,
+            .allow_directory = false,
+            .follow_symlinks = false,
+        }) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        defer file.close(self.io);
+        var buf: [4096]u8 = undefined;
+        var reader = file.reader(self.io, &buf);
+        const bytes = try reader.interface.allocRemaining(self.allocator, .limited(1024 * 1024));
+        defer self.allocator.free(bytes);
+        return try dockerz.engine.parseDockerConfigAuths(self.allocator, bytes);
+    }
+
     fn freeResult(self: *Worker, status: Status) void {
         if (status.failure_message) |message| self.allocator.free(message);
         if (status.result_json) |result| self.allocator.free(result);
@@ -218,21 +249,14 @@ pub const Worker = struct {
         status.failure_message = copy;
     }
 
-    fn captureLeaseError(self: *Worker, lease: *Pool.Lease, err: anyerror, status: *Status) types.Error {
-        const mapped = lease.captureError(err, null);
-        if (lease.client.last_error) |last| {
-            if (last.message) |message| self.setFailureMessage(status, message);
-        }
-        return mapped;
+    fn captureLeaseError(self: *Worker, lease: *Pool.Lease, err: anyerror, diagnostic: *const dockerz.engine.RequestDiagnostic, status: *Status) types.Error {
+        self.captureDaemonMessage(diagnostic, status);
+        return lease.captureScopedError(err, diagnostic, null);
     }
 
-    fn captureComposeError(self: *Worker, client: *dockerz.engine.Client, err: anyerror, status: *Status) void {
-        switch (err) {
-            error.UnexpectedHttpStatus, error.NotFound, error.Conflict => {},
-            else => return,
-        }
-        const last = client.last_error orelse return;
-        const message = last.message orelse return;
+    fn captureDaemonMessage(self: *Worker, diagnostic: *const dockerz.engine.RequestDiagnostic, status: *Status) void {
+        const details = diagnostic.docker_error orelse return;
+        const message = details.message orelse return;
         self.setFailureMessage(status, message);
     }
 
@@ -292,21 +316,30 @@ pub const Worker = struct {
         }
         var lease = try self.pool.acquire(null);
         defer lease.release();
+        var diagnostic: dockerz.engine.RequestDiagnostic = .{};
+        defer diagnostic.deinit();
         switch (input) {
             .stack_deploy, .stack_teardown => unreachable,
             .image_pull => |text| {
                 const ref = splitReference(text);
-                lease.client.images().registry().pull(ref.repository, .{
+                var auth_store = try self.loadAuthStore();
+                defer if (auth_store) |*store| store.deinit();
+                const auth: dockerz.engine.RegistryAuth = if (auth_store) |*store|
+                    store.lookup(registryServerForImage(ref.repository)) orelse .{}
+                else
+                    .{};
+                lease.client.requestScope(&diagnostic).images().registry().pull(ref.repository, .{
                     .tag = ref.tag,
+                    .auth = auth,
                     .timeout = pull_timeout,
                 }, Progress{ .worker = self }) catch |err| switch (err) {
                     error.RegistryOperationFailed, error.Canceled => return err,
-                    else => return self.captureLeaseError(&lease, err, status),
+                    else => return self.captureLeaseError(&lease, err, &diagnostic, status),
                 };
             },
             .disk_usage => {
-                const parsed = lease.client.system().diskUsage(.{ .timeout = disk_timeout }) catch |err| {
-                    return self.captureLeaseError(&lease, err, status);
+                const parsed = lease.client.requestScope(&diagnostic).system().diskUsage(.{ .timeout = disk_timeout }) catch |err| {
+                    return self.captureLeaseError(&lease, err, &diagnostic, status);
                 };
                 defer parsed.deinit();
                 // Disk inventories can exceed the job buffer even within dockerz's response limit.
@@ -317,10 +350,10 @@ pub const Worker = struct {
                 );
             },
             .volume_prune => |filters| {
-                const parsed = lease.client.volumes().prune(.{
+                const parsed = lease.client.requestScope(&diagnostic).volumes().prune(.{
                     .filters = filters,
                     .timeout = volume_prune_timeout,
-                }) catch |err| return self.captureLeaseError(&lease, err, status);
+                }) catch |err| return self.captureLeaseError(&lease, err, &diagnostic, status);
                 defer parsed.deinit();
                 status.result_json = try std.json.Stringify.valueAlloc(
                     self.allocator,
@@ -329,9 +362,12 @@ pub const Worker = struct {
                 );
             },
             .compose_up, .compose_down => {
+                lease.client.operation_deadline = deadline(if (input == .compose_up) 600 else 120).toTimestamp(self.io);
+                defer lease.client.operation_deadline = null;
                 const executor: compose.Executor = .{ .client = lease.client };
                 const options: compose.ExecutionOptions = .{
                     .labels = self.labels,
+                    .diagnostic = &diagnostic,
                     .image_pull_timeout = pull_timeout,
                     .stop = .{ .timeout_signal = 10, .timeout = deadline(15) },
                 };
@@ -342,21 +378,18 @@ pub const Worker = struct {
                 };
                 defer report.deinit();
                 if (report.failure) |err| {
-                    // Cleanup requests may have replaced last_error; only capture when no cleanup error occurred.
-                    if (report.cleanup_errors.items.len == 0) {
-                        self.captureComposeError(lease.client, err, status);
-                    }
+                    self.captureDaemonMessage(&diagnostic, status);
                     lease.invalidate();
                     status.failure = @errorName(err);
                 }
                 status.result_json = try self.encode(ComposeResult{ .report = &report });
             },
             .container_wait => |wait| {
-                const waited = lease.client.containers().wait(wait.container_id, .{
+                const waited = lease.client.requestScope(&diagnostic).containers().wait(wait.container_id, .{
                     .condition = wait.condition,
                     .timeout = deadline(@intCast(wait.timeout_seconds)),
                 }) catch |err| {
-                    return self.captureLeaseError(&lease, err, status);
+                    return self.captureLeaseError(&lease, err, &diagnostic, status);
                 };
                 defer waited.deinit();
 
@@ -413,6 +446,13 @@ pub const Worker = struct {
                 error.ContainerNameChanged => "A service’s container name changed. Restore the previous name or tear down the stack before deploying with the new name.",
                 error.ExternalContainerNotFound => "An external container referenced by network_mode was not found. Start it or update network_mode before retrying.",
                 error.ExternalContainerNotRunning => "An external container referenced by network_mode is not running. Start it before retrying.",
+                error.DependencyReadinessTimeout => "A required service dependency did not become ready in time. See the job for details.",
+                error.DependencyMissing,
+                error.DependencyExited,
+                error.DependencyHasNoHealthcheck,
+                error.DependencyUnhealthy,
+                error.DependencyFailed,
+                => "A required service dependency did not meet its start condition. See the job for details.",
                 error.Timeout, error.DockerTimeout => "Docker timed out. Inspect the project before retrying.",
                 else => status.failure_message orelse "Dockerz did not complete the stack operation. Inspect the job and Docker resources before retrying.",
             };
@@ -424,34 +464,46 @@ pub const Worker = struct {
         const deployment = work.deployment;
         var lease = try self.pool.acquire(null);
         defer lease.release();
+        var diagnostic: dockerz.engine.RequestDiagnostic = .{};
+        defer diagnostic.deinit();
         lease.client.operation_deadline = deadline(if (action == .deploy) 600 else 120).toTimestamp(self.io);
         defer lease.client.operation_deadline = null;
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();
         var applied = if (action == .teardown and deployment.yaml.len != 0)
-            try stack_engine.load(self.allocator, deployment, null)
+            try stack_engine.loadWithAssets(self.allocator, deployment, null, self.io, work.assets_dir)
         else
             null;
         defer if (applied) |*project| project.deinit();
         const desired = if (work.project) |project| project.value else null;
         const orphans = stack_engine.authorize(
             scratch.allocator(),
-            lease.client,
+            lease.client.requestScope(&diagnostic),
             deployment,
             desired,
             if (applied) |project| project.value else null,
         ) catch |err| switch (err) {
             error.DockerStackMigrationRequired, error.ContainerBackupNameCollision, error.OutOfMemory => return err,
-            else => return self.captureLeaseError(&lease, err, status),
+            else => return self.captureLeaseError(&lease, err, &diagnostic, status),
         };
         var retiring: stack_engine.RetiringServices = .{
             .client = lease.client,
             .orphans = orphans,
             .stop = .{ .timeout_signal = 10, .timeout = deadline(15) },
         };
+        var auth_store = try self.loadAuthStore();
+        defer if (auth_store) |*store| store.deinit();
         var options = stack_engine.execution_options;
         options.image_pull_timeout = pull_timeout;
+        options.diagnostic = &diagnostic;
         options.stop = retiring.stop;
+        if (work.assets_dir) |dir| {
+            options.build = .{
+                .context_dir = dir,
+                .max_context_bytes = @import("stack_assets.zig").max_total_bytes,
+                .registry_config = if (auth_store) |*store| store.entries else &.{},
+            };
+        }
         if (orphans.len != 0) options.before_apply = .{
             .context = &retiring,
             .run = stack_engine.RetiringServices.stopBeforeApply,
@@ -466,8 +518,12 @@ pub const Worker = struct {
         };
         defer report.deinit();
 
-        if (!report.services_started and report.cleanup_errors.items.len == 0) {
-            if (report.failure) |err| self.captureComposeError(lease.client, err, status);
+        if (!report.services_started and report.failure != null) {
+            if (report.build_failure) |build_fail| {
+                if (build_fail.message) |msg| self.setFailureMessage(status, msg);
+            } else {
+                self.captureDaemonMessage(&diagnostic, status);
+            }
         }
 
         const cleanup_count = report.cleanup_errors.items.len;
@@ -478,6 +534,9 @@ pub const Worker = struct {
         if (report.failure != null) lease.invalidate();
         if (report.services_started and report.failure != null) {
             warning.* = "Services started, but cleanup did not finish. Inspect the job before retrying.";
+        }
+        if (warning.* == null and report.dependency_warnings.items.len != 0) {
+            warning.* = "Some optional service dependencies were not ready. See the job for details.";
         }
         if (report.replacement_recovery.items.len != 0) {
             warning.* = "A replacement backup remains. Inspect the job and both containers before retrying.";
@@ -545,7 +604,25 @@ const ComposeResult = struct {
             try json.objectField("replacement_recovery");
             try json.write(self.report.replacement_recovery.items);
         }
+        if (self.report.build_failure) |build_fail| {
+            try json.objectField("build_failure");
+            try json.write(.{ .service = build_fail.service, .message = build_fail.message });
+        }
+        if (self.report.dependency_failure) |failure| {
+            try json.objectField("dependency_failure");
+            try writeDependencyIssue(json, failure);
+        }
+        if (self.report.dependency_warnings.items.len != 0) {
+            try json.objectField("dependency_warnings");
+            try json.beginArray();
+            for (self.report.dependency_warnings.items) |warning| try writeDependencyIssue(json, warning);
+            try json.endArray();
+        }
         try json.endObject();
+    }
+
+    fn writeDependencyIssue(json: *std.json.Stringify, issue: compose.DependencyIssue) !void {
+        try json.write(.{ .service = issue.service, .dependency = issue.dependency, .error_code = @errorName(issue.err) });
     }
 };
 
@@ -562,9 +639,81 @@ fn splitReference(text: []const u8) struct { repository: []const u8, tag: []cons
     return .{ .repository = text, .tag = "latest" };
 }
 
+fn registryServerForImage(repository: []const u8) []const u8 {
+    const slash = std.mem.findScalar(u8, repository, '/') orelse return "docker.io";
+    const first = repository[0..slash];
+    if (std.mem.findAny(u8, first, ".:") != null or std.mem.eql(u8, first, "localhost")) {
+        return first;
+    }
+    return "docker.io";
+}
+
 pub fn validateImage(text: []const u8) !void {
     if (text.len == 0 or text.len > 255) return error.InvalidRequest;
     for (text) |byte| if (byte <= ' ' or byte >= 0x7f) return error.InvalidRequest;
     const ref = splitReference(text);
     if (ref.repository.len == 0 or ref.tag.len == 0) return error.InvalidRequest;
+}
+
+test "Worker attaches matching registry credentials on pull and fails closed on malformed config" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "config.json",
+        .data = "{\"auths\":{\"ghcr.io\":{\"auth\":\"dXNlcjpwYXNz\"}}}",
+    });
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir_path);
+    const dir_z = try std.testing.allocator.dupeSentinel(u8, dir_path, 0);
+    defer std.testing.allocator.free(dir_z);
+
+    var listener = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const server_task = try std.Thread.spawn(.{}, struct {
+        fn serve(s_io: std.Io, l: *std.Io.net.Server) !void {
+            const targets = [_][]const u8{ "/version", "/v1.55/images/create?fromImage=ghcr.io%2Forg%2Fapp&tag=1.0" };
+            for (targets, 0..) |target, idx| {
+                const stream = try l.accept(s_io);
+                defer stream.close(s_io);
+                var in_buf: [4096]u8 = undefined;
+                var out_buf: [2048]u8 = undefined;
+                var reader = stream.reader(s_io, &in_buf);
+                var writer = stream.writer(s_io, &out_buf);
+                var server = std.http.Server.init(&reader.interface, &writer.interface);
+                var req = try server.receiveHead();
+                try std.testing.expectEqualStrings(target, req.head.target);
+                if (idx == 0) {
+                    try req.respond("{\"ApiVersion\":\"1.55\",\"MinAPIVersion\":\"1.44\"}", .{ .keep_alive = false });
+                } else {
+                    var found_auth = false;
+                    var it = req.iterateHeaders();
+                    while (it.next()) |h| {
+                        if (std.ascii.eqlIgnoreCase(h.name, "x-registry-auth") and h.value.len != 0) found_auth = true;
+                    }
+                    try std.testing.expect(found_auth);
+                    try req.respond("{\"status\":\"Done\"}\n", .{ .keep_alive = false });
+                }
+            }
+        }
+    }.serve, .{ io, &listener });
+    defer server_task.join();
+
+    const worker = try Worker.start(std.testing.allocator, io, .{
+        .tcp = .{ .host = "127.0.0.1", .port = listener.socket.address.getPort() },
+        .docker_config_dir = dir_z,
+    }, (types.ComposeLabels{}).toDockerz(), null);
+    defer worker.stop();
+
+    const pull_ref = try std.testing.allocator.dupe(u8, "ghcr.io/org/app:1.0");
+    const status = try worker.submit(.{ .image_pull = pull_ref });
+    for (0..200) |_| {
+        const current = try worker.get(std.testing.allocator, &status.id);
+        if (current.state == .succeeded) break;
+        if (current.state == .failed) return error.UnexpectedPullFailure;
+        try std.Io.sleep(io, .fromMilliseconds(10), .awake);
+    } else return error.PullTimedOut;
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{bad-json" });
+    try std.testing.expectError(error.InvalidDockerAuthConfig, worker.loadAuthStore());
 }

@@ -58,10 +58,12 @@ fn listFromEngine(
 ) !void {
     var lease = try pool.acquire(diag);
     defer lease.release();
-    var listing = lease.client.containers().listDirectory(id, path, .{
+    var diagnostic: dockerz.engine.RequestDiagnostic = .{};
+    defer diagnostic.deinit();
+    var listing = lease.client.requestScope(&diagnostic).containers().listDirectory(id, path, .{
         .max_archive_bytes = max_archive_bytes,
         .max_entries = max_entries,
-    }) catch |err| return engineError(&lease, diag, err);
+    }) catch |err| return engineError(&lease, &diagnostic, diag, err);
     errdefer listing.deinit();
 
     for (listing.entries) |entry| {
@@ -121,7 +123,9 @@ fn stageFromEngine(
         defer lease.release();
         var buffer: [buffer_bytes]u8 = undefined;
         var destination = download.file.writer(io, &buffer);
-        const api = lease.client.containers();
+        var diagnostic: dockerz.engine.RequestDiagnostic = .{};
+        defer diagnostic.deinit();
+        const api = lease.client.requestScope(&diagnostic).containers();
         const result_file = switch (kind) {
             .file => api.readFile(id, path, &destination.interface, .{
                 .max_file_bytes = file_bytes_max,
@@ -130,7 +134,7 @@ fn stageFromEngine(
                 .max_archive_bytes = archive_bytes_max,
             }),
         };
-        result_file catch |err| return engineError(&lease, diag, err);
+        result_file catch |err| return engineError(&lease, &diagnostic, diag, err);
         destination.interface.flush() catch return error.DockerFilesystemStagingFailed;
     }
     download.size_bytes = download.file.length(io) catch return error.DockerFilesystemStagingFailed;
@@ -197,9 +201,9 @@ fn archiveError(err: anyerror) anyerror {
     };
 }
 
-fn engineError(lease: *ClientPool.Lease, diag: *Diagnostic, err: anyerror) anyerror {
+fn engineError(lease: *ClientPool.Lease, diagnostic: *const dockerz.engine.RequestDiagnostic, diag: *Diagnostic, err: anyerror) anyerror {
     if (err == error.ResponseTooLarge) return error.DockerFilesystemTooLarge;
-    if (lease.client.last_error != null) return lease.captureError(err, diag);
+    if (diagnostic.docker_error != null) return lease.captureScopedError(err, diagnostic, diag);
     return switch (err) {
         error.OutOfMemory => err,
         error.Canceled => canceled: {
@@ -234,7 +238,7 @@ fn engineError(lease: *ClientPool.Lease, diag: *Diagnostic, err: anyerror) anyer
         error.Overflow,
         error.InvalidCharacter,
         => error.DockerFilesystemInvalidArchive,
-        else => lease.captureError(err, diag),
+        else => lease.captureScopedError(err, diagnostic, diag),
     };
 }
 

@@ -130,6 +130,15 @@ paths:
                 required: [ok]
                 properties:
                   ok: { type: boolean }
+                  connection_source:
+                    type: string
+                    description: Sanitized transport source without host paths or credentials.
+                  context:
+                    type: string
+                    description: Active Docker CLI context name when discovery selected one.
+                  api_version_policy:
+                    type: string
+                    enum: [negotiate, exact]
         default: { $ref: "#/components/responses/Error" }
 
   /docker/system/version:
@@ -295,6 +304,238 @@ paths:
         "204": { description: Container or link removed. }
         default: { $ref: "#/components/responses/Error" }
 
+  /docker/containers/{id}/top:
+    parameters:
+      - $ref: "#/components/parameters/DockerContainerId"
+    get:
+      operationId: listDockerContainerProcesses
+      parameters:
+        - in: query
+          name: ps_args
+          schema: { type: string, maxLength: 2048 }
+      responses:
+        "200":
+          description: A process snapshot with Docker-provided columns.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [columns, rows]
+                properties:
+                  columns: { type: array, items: { type: string } }
+                  rows: { type: array, items: { type: array, items: { type: string } } }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/containers/{id}/changes:
+    parameters:
+      - $ref: "#/components/parameters/DockerContainerId"
+    get:
+      operationId: listDockerContainerChanges
+      responses:
+        "200":
+          description: Writable-layer changes. Changes inside volumes are excluded.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [path, kind]
+                      properties:
+                        path: { type: string }
+                        kind: { type: string, enum: [modified, added, deleted, unknown] }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/containers/{id}/stats:
+    parameters:
+      - $ref: "#/components/parameters/DockerContainerId"
+    get:
+      operationId: sampleDockerContainerStats
+      responses:
+        "200":
+          description: One sample. Unavailable counters are omitted; rates require two samples.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DockerStatsSample" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/containers/{id}/update:
+    parameters:
+      - $ref: "#/components/parameters/DockerContainerId"
+    post:
+      operationId: updateDockerContainerResources
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                cpu_shares: { type: integer, format: int64, minimum: 0 }
+                nano_cpus: { type: integer, format: int64, minimum: 0 }
+                memory_bytes: { type: integer, format: int64, minimum: 0 }
+                memory_reservation_bytes: { type: integer, format: int64, minimum: 0 }
+                memory_swap_bytes: { type: integer, format: int64, minimum: -1 }
+                pids_limit: { type: integer, format: int64, minimum: -1 }
+                restart_policy:
+                  type: object
+                  required: [name]
+                  properties:
+                    name: { type: string, enum: ["no", on-failure, always, unless-stopped] }
+                    maximum_retry_count: { type: integer, minimum: 0 }
+      responses:
+        "200":
+          description: Updated; read any warnings before retrying.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [warnings]
+                properties:
+                  warnings: { type: array, items: { type: string } }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/containers/{id}/exec:
+    parameters:
+      - $ref: "#/components/parameters/DockerContainerId"
+    post:
+      operationId: startDockerDetachedExec
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [command]
+              properties:
+                command: { type: array, minItems: 1, items: { type: string } }
+      responses:
+        "201":
+          description: Command started without attached input or output.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id]
+                properties:
+                  id: { type: string }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/containers/{id}/exec/{exec_id}:
+    parameters:
+      - $ref: "#/components/parameters/DockerContainerId"
+      - in: path
+        name: exec_id
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getDockerDetachedExec
+      responses:
+        "200":
+          description: Current status. Tracking is bounded and does not survive a Hivedenz restart.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [running]
+                properties:
+                  running: { type: boolean }
+                  exit_code: { type: integer, format: int64 }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/containers/{id}/export:
+    parameters:
+      - $ref: "#/components/parameters/DockerContainerId"
+    get:
+      operationId: exportDockerContainerFilesystem
+      responses:
+        "200":
+          description: Container filesystem tar archive; excludes volume contents.
+          content:
+            application/x-tar:
+              schema: { type: string, format: binary }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/uploads:
+    post:
+      operationId: createDockerUpload
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind, size_bytes]
+              properties:
+                kind: { type: string, enum: [container_archive, image_archive] }
+                size_bytes: { type: integer, format: int64, minimum: 1 }
+                container_id: { type: string }
+                path: { type: string }
+      responses:
+        "201":
+          description: Upload reservation. Send chunks in order at the reported offsets.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, chunk_bytes_max, expires_in_seconds]
+                properties:
+                  id: { type: string }
+                  chunk_bytes_max: { type: integer }
+                  expires_in_seconds: { type: integer }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/uploads/{id}:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema: { type: string }
+    put:
+      operationId: appendDockerUpload
+      parameters:
+        - in: query
+          name: offset
+          required: true
+          schema: { type: integer, format: int64, minimum: 0 }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        "200":
+          description: Chunk accepted.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [received_bytes]
+                properties:
+                  received_bytes: { type: integer, format: int64 }
+        default: { $ref: "#/components/responses/Error" }
+    delete:
+      operationId: cancelDockerUpload
+      responses:
+        "204": { description: Pending data discarded. This does not undo an upload already applied to Docker. }
+        default: { $ref: "#/components/responses/Error" }
+
+  /docker/uploads/{id}/complete:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema: { type: string }
+    post:
+      operationId: completeDockerUpload
+      responses:
+        "204": { description: Archive applied to Docker. }
+        default: { $ref: "#/components/responses/Error" }
+
   /docker/containers/{id}/logs:
     parameters:
       - $ref: "#/components/parameters/DockerContainerId"
@@ -434,6 +675,13 @@ paths:
               type: object
               description: Provide rows and columns together.
               properties:
+                mode:
+                  type: string
+                  enum: [exec, attach]
+                  default: exec
+                stdin:
+                  type: boolean
+                  description: Explicitly enable main-process input in attach mode. Requires an open Docker stdin stream.
                 command:
                   type: array
                   minItems: 1
@@ -1047,7 +1295,7 @@ paths:
       - $ref: "#/components/parameters/DockerProjectName"
     get:
       operationId: readDockerComposeSource
-      description: Reads an importable Compose file without creating a draft or contacting Docker. Save the returned YAML as a new draft using the stack endpoint.
+      description: Reads an importable Compose file and sibling project files without creating a draft or contacting Docker. Save the returned definition as a new draft using the stack endpoint.
       responses:
         "200":
           description: Compose source contents.
@@ -1058,6 +1306,9 @@ paths:
                 required: [yaml]
                 properties:
                   yaml: { type: string }
+                  files:
+                    type: array
+                    items: { $ref: "#/components/schemas/DockerStackFileInput" }
         default: { $ref: "#/components/responses/Error" }
 
   /docker/stacks:
@@ -1106,6 +1357,10 @@ paths:
                   description: At most 192 KiB of decoded YAML, subject to the 256 KiB HTTP request limit.
                 revision: { type: integer, minimum: 0 }
                 variables: { $ref: "#/components/schemas/DockerComposeVariables" }
+                files:
+                  type: array
+                  description: Optional project files (env files, Dockerfile, small build context) frozen with this revision. Omit when editing YAML to preserve existing files.
+                  items: { $ref: "#/components/schemas/DockerStackFileInput" }
       responses:
         "200":
           description: Newly saved draft.
@@ -3142,12 +3397,38 @@ components:
               type: [object, "null"]
               additionalProperties: true
 
+    DockerStatsSample:
+      type: object
+      properties:
+        read: { type: string, format: date-time }
+        cpu_total_ns: { type: integer, format: int64 }
+        system_cpu_total_ns: { type: integer, format: int64 }
+        online_cpus: { type: integer }
+        memory_bytes: { type: integer, format: int64 }
+        memory_limit_bytes: { type: integer, format: int64 }
+        received_bytes: { type: integer, format: int64 }
+        sent_bytes: { type: integer, format: int64 }
+
     DockerContainerDetail:
       type: object
       properties:
         Id: { type: [string, "null"] }
         Name: { type: [string, "null"] }
         RestartCount: { type: [integer, "null"] }
+        HostConfig:
+          type: [object, "null"]
+          properties:
+            CpuShares: { type: [integer, "null"], format: int64 }
+            NanoCpus: { type: [integer, "null"], format: int64 }
+            Memory: { type: [integer, "null"], format: int64 }
+            MemoryReservation: { type: [integer, "null"], format: int64 }
+            MemorySwap: { type: [integer, "null"], format: int64 }
+            PidsLimit: { type: [integer, "null"], format: int64 }
+            RestartPolicy:
+              type: [object, "null"]
+              properties:
+                Name: { type: [string, "null"] }
+                MaximumRetryCount: { type: [integer, "null"] }
         Config:
           type: [object, "null"]
           properties:
@@ -3214,6 +3495,21 @@ components:
           name: { type: string, pattern: "^[A-Za-z_][A-Za-z0-9_]*$" }
           value: { type: string }
 
+    DockerStackFileInput:
+      type: object
+      additionalProperties: false
+      required: [path, content]
+      properties:
+        path: { type: string }
+        content: { type: string }
+
+    DockerStackFileMeta:
+      type: object
+      required: [path, size_bytes]
+      properties:
+        path: { type: string }
+        size_bytes: { type: integer, format: int64, minimum: 0 }
+
     DockerStackDetail:
       allOf:
         - { $ref: "#/components/schemas/DockerStack" }
@@ -3222,6 +3518,9 @@ components:
           properties:
             yaml: { type: string }
             variables: { $ref: "#/components/schemas/DockerComposeVariables" }
+            files:
+              type: array
+              items: { $ref: "#/components/schemas/DockerStackFileMeta" }
 
     DockerComposeIssue:
       type: object
@@ -3267,6 +3566,18 @@ components:
             properties:
               name: { type: string }
               image: { type: string }
+              build_configured: { type: boolean }
+              healthcheck_configured: { type: boolean }
+              dependencies:
+                type: array
+                items:
+                  type: object
+                  required: [service, condition, required, restart]
+                  properties:
+                    service: { type: string }
+                    condition: { type: string, enum: [service_started, service_healthy, service_completed_successfully] }
+                    required: { type: boolean }
+                    restart: { type: boolean }
         impact:
           type: array
           description: >
@@ -3284,6 +3595,14 @@ components:
               container_id:
                 type: string
                 description: Existing Docker container ID for a removal.
+
+    DockerDependencyIssue:
+      type: object
+      required: [service, dependency, error_code]
+      properties:
+        service: { type: string }
+        dependency: { type: string }
+        error_code: { type: string }
 
     DockerJob:
       type: object
@@ -3327,6 +3646,16 @@ components:
                   id: { type: string }
                   operation: { enum: [stop, remove, inspect, rename, start] }
                   error_code: { type: string }
+            build_failure:
+              type: object
+              required: [service]
+              properties:
+                service: { type: string }
+                message: { type: string }
+            dependency_failure: { $ref: "#/components/schemas/DockerDependencyIssue" }
+            dependency_warnings:
+              type: array
+              items: { $ref: "#/components/schemas/DockerDependencyIssue" }
             ensured_volumes:
               type: array
               description: Names of managed volumes verified or ensured during deployment.

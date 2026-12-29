@@ -62,8 +62,10 @@ pub fn listService(service: *DockerService, req: *httpz.Request, res: *httpz.Res
     };
     defer lease.release();
 
-    const parsed = lease.client.networks().list(options) catch |err| {
-        const mapped = lease.captureError(err, &diag);
+    var diagnostic: dockerz.engine.RequestDiagnostic = .{};
+    defer diagnostic.deinit();
+    const parsed = lease.client.requestScope(&diagnostic).networks().list(options) catch |err| {
+        const mapped = lease.captureScopedError(err, &diagnostic, &diag);
         http.fail(res, mapped, &diag);
         return;
     };
@@ -83,8 +85,10 @@ pub fn createService(service: *DockerService, req: *httpz.Request, res: *httpz.R
     };
     defer lease.release();
 
-    const parsed = lease.client.networks().create(body) catch |err| {
-        const mapped = lease.captureError(err, &diag);
+    var diagnostic: dockerz.engine.RequestDiagnostic = .{};
+    defer diagnostic.deinit();
+    const parsed = lease.client.requestScope(&diagnostic).networks().create(body) catch |err| {
+        const mapped = lease.captureScopedError(err, &diagnostic, &diag);
         http.fail(res, mapped, &diag);
         return;
     };
@@ -108,8 +112,10 @@ pub fn getService(service: *DockerService, req: *httpz.Request, res: *httpz.Resp
     };
     defer lease.release();
 
-    const parsed = lease.client.networks().get(id, options) catch |err| {
-        const mapped = lease.captureError(err, &diag);
+    var diagnostic: dockerz.engine.RequestDiagnostic = .{};
+    defer diagnostic.deinit();
+    const parsed = lease.client.requestScope(&diagnostic).networks().get(id, options) catch |err| {
+        const mapped = lease.captureScopedError(err, &diagnostic, &diag);
         http.fail(res, mapped, &diag);
         return;
     };
@@ -128,8 +134,10 @@ pub fn removeService(service: *DockerService, req: *httpz.Request, res: *httpz.R
     };
     defer lease.release();
 
-    lease.client.networks().remove(id) catch |err| {
-        const mapped = lease.captureError(err, &diag);
+    var diagnostic: dockerz.engine.RequestDiagnostic = .{};
+    defer diagnostic.deinit();
+    lease.client.requestScope(&diagnostic).networks().remove(id) catch |err| {
+        const mapped = lease.captureScopedError(err, &diagnostic, &diag);
         http.fail(res, mapped, &diag);
         return;
     };
@@ -149,10 +157,12 @@ pub fn connectService(service: *DockerService, req: *httpz.Request, res: *httpz.
     };
     defer lease.release();
 
-    lease.client.networks().connect(id, body.container, .{
+    var diagnostic: dockerz.engine.RequestDiagnostic = .{};
+    defer diagnostic.deinit();
+    lease.client.requestScope(&diagnostic).networks().connect(id, body.container, .{
         .endpoint_config = body.endpoint_config,
     }) catch |err| {
-        const mapped = lease.captureError(err, &diag);
+        const mapped = lease.captureScopedError(err, &diagnostic, &diag);
         http.fail(res, mapped, &diag);
         return;
     };
@@ -172,10 +182,12 @@ pub fn disconnectService(service: *DockerService, req: *httpz.Request, res: *htt
     };
     defer lease.release();
 
-    lease.client.networks().disconnect(id, body.container, .{
+    var diagnostic: dockerz.engine.RequestDiagnostic = .{};
+    defer diagnostic.deinit();
+    lease.client.requestScope(&diagnostic).networks().disconnect(id, body.container, .{
         .force = body.force,
     }) catch |err| {
-        const mapped = lease.captureError(err, &diag);
+        const mapped = lease.captureScopedError(err, &diagnostic, &diag);
         http.fail(res, mapped, &diag);
         return;
     };
@@ -195,10 +207,12 @@ pub fn pruneService(service: *DockerService, req: *httpz.Request, res: *httpz.Re
     };
     defer lease.release();
 
-    const parsed = lease.client.networks().prune(.{
+    var diagnostic: dockerz.engine.RequestDiagnostic = .{};
+    defer diagnostic.deinit();
+    const parsed = lease.client.requestScope(&diagnostic).networks().prune(.{
         .filters = filters,
     }) catch |err| {
-        const mapped = lease.captureError(err, &diag);
+        const mapped = lease.captureScopedError(err, &diagnostic, &diag);
         http.fail(res, mapped, &diag);
         return;
     };

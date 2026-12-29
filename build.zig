@@ -188,6 +188,9 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
     const report = "compose/execution/report.zig";
     const up = "compose/execution/up.zig";
     const down = "compose/execution/down.zig";
+    const cleanup = "compose/execution/cleanup.zig";
+    const readiness = "compose/execution/readiness.zig";
+    const execution_volumes = "compose/execution/volumes.zig";
     const compose_root = "compose/root.zig";
     const client = "engine/client.zig";
     const loader = "compose/loading/root.zig";
@@ -196,14 +199,18 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
     const networks = "compose/loading/networks.zig";
     const ports = "compose/loading/ports.zig";
     const services = "compose/loading/services.zig";
+    const env_file = "compose/loading/env_file.zig";
+    const healthcheck = "compose/loading/healthcheck.zig";
+    const runtime = "compose/loading/runtime.zig";
     const compose_volumes = "compose/loading/volumes.zig";
     const system = "engine/system/root.zig";
     const volumes = "engine/volumes/root.zig";
     const overlay = b.addWriteFiles();
     _ = overlay.addCopyDirectory(dep.path("src"), "src", .{
         .exclude_extensions = &.{
-            options,       images,   report, up,       down,            compose_root, client,  loader, yaml,
-            interpolation, networks, ports,  services, compose_volumes, system,       volumes,
+            options, images, report, up, down, cleanup, readiness, execution_volumes,
+            compose_root, client, loader, yaml, interpolation, networks, ports, services,
+            env_file, healthcheck, runtime, compose_volumes, system, volumes,
         },
     });
     _ = overlay.addCopyFile(b.path("src/features/docker/compose_fields.zig"), "src/compose/loading/fields.zig");
@@ -218,10 +225,10 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             ,
         },
         .{
-            \\        return self.client.getJson(PruneResponse, .{
+            \\        return self.scope.getJson(PruneResponse, .{
             \\            .target = target.writer.buffered(),
             ,
-            \\        return self.client.getJson(PruneResponse, .{
+            \\        return self.scope.getJson(PruneResponse, .{
             \\            .timeout = options.timeout,
             \\            .target = target.writer.buffered(),
             ,
@@ -231,7 +238,9 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
         .{
             "pub const Options = struct {",
             \\pub const Options = struct {
-            \\    image_pull_timeout: @import("std").Io.Timeout = .none,
+            \\    image_pull_timeout: std.Io.Timeout = .none,
+            \\    /// Optional caller-owned daemon details for the primary failure.
+            \\    diagnostic: ?*@import("../../engine/client.zig").RequestDiagnostic = null,
             \\    preserve_volume_mounts: bool = false,
             \\    before_apply: ?struct {
             \\        context: *anyopaque,
@@ -241,22 +250,83 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
         },
     });
     patchDockerz(b, dep, overlay, images, &.{
-        .{ "pullImage(client, reference, options.auth)", "pullImage(client, reference, options)" },
-        .{ "reference: []const u8, auth: registry.Auth", "reference: []const u8, options: Options" },
-        .{ ".auth = auth,", ".auth = options.auth,\n        .timeout = options.image_pull_timeout," },
         .{
-            "    options: Options,\n) ![]const u8 {",
+            \\    options: Options,
+            \\) ![]const u8 {
+            \\    const local = client.images().local();
+            \\    if (options.image_pull == .missing) {
+            ,
             \\    options: Options,
             \\    comptime reviewing: bool,
             \\) ![]const u8 {
+            \\    const local = client.requestScope(options.diagnostic).images().local();
+            \\    if (options.image_pull == .missing) {
             ,
         },
-        .{ "    try pullImage(client, reference, options);", "    if (reviewing) return error.ReviewImageNotCached;\n    try pullImage(client, reference, options);" },
+        .{
+            \\            if (err != error.NotFound) return err;
+            \\        }
+            \\    }
+            \\
+            \\    try pullImage(client, reference, options.auth);
+            ,
+            \\            if (err != error.NotFound) return err;
+            \\            if (options.diagnostic) |out| out.deinit();
+            \\        }
+            \\    }
+            \\
+            \\    if (reviewing) return error.ReviewImageNotCached;
+            \\    try pullImage(client, reference, options);
+            ,
+        },
+        .{ "reference: []const u8, auth: registry.Auth", "reference: []const u8, options: Options" },
+        .{ "try client.images().registry().pull", "try client.requestScope(options.diagnostic).images().registry().pull" },
+        .{ ".auth = auth,", ".auth = options.auth,\n        .timeout = options.image_pull_timeout," },
+        .{
+            \\    options: @import("options.zig").BuildOptions,
+            \\) ![]const u8 {
+            \\    const arena = report.arena.allocator();
+            \\    var diagnostic: engine_client.RequestDiagnostic = .{};
+            \\    defer diagnostic.deinit();
+            \\    const images = client.requestScope(&diagnostic).images();
+            ,
+            \\    options: Options,
+            \\) ![]const u8 {
+            \\    const arena = report.arena.allocator();
+            \\    var local_diagnostic: engine_client.RequestDiagnostic = .{};
+            \\    defer local_diagnostic.deinit();
+            \\    const diagnostic = options.diagnostic orelse &local_diagnostic;
+            \\    const images = client.requestScope(diagnostic).images();
+            ,
+        },
+        .{ "reference, options, &progress", "reference, options.build, &progress" },
     });
     patchDockerz(b, dep, overlay, report, &.{
         .{ "failure: ?anyerror = null,", "failure: ?anyerror = null,\n    services_started: bool = false," },
     });
     patchDockerz(b, dep, overlay, down, &.{
+        .{
+            "    var shutdown_ranks: std.StringHashMapUnmanaged(usize) = .empty;",
+            \\    const scope = client.requestScope(options.diagnostic);
+            \\    var shutdown_ranks: std.StringHashMapUnmanaged(usize) = .empty;
+            ,
+        },
+        .{ "try destroy(client,", "try destroy(scope," },
+        .{ "try volumes.removeDeclared(client,", "try volumes.removeDeclared(scope," },
+        .{
+            "fn destroy(\n    client: *Client,",
+            "fn destroy(\n    scope: @import(\"../../engine/client.zig\").RequestScope,",
+        },
+        .{ "try client.containers().list", "try scope.containers().list" },
+        .{ "try client.networks().list", "try scope.networks().list" },
+        .{
+            "        removeContainer(client, container.id, options, report);",
+            "        removeContainer(if (report.failure == null) scope else scope.client.requestScope(null), container.id, options, report);",
+        },
+        .{
+            "        removeNetwork(client, id, report);",
+            "        removeNetwork(if (report.failure == null) scope else scope.client.requestScope(null), id, report);",
+        },
         .{
             \\const ContainerRemoval = struct {
             \\    id: []const u8,
@@ -372,6 +442,90 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             ,
         },
     });
+    patchDockerz(b, dep, overlay, cleanup, &.{
+        .{ "const Client = @import(\"../../engine/client.zig\").Client;", "const RequestScope = @import(\"../../engine/client.zig\").RequestScope;" },
+        .{ "    client: *Client,\n    id: []const u8,\n    options:", "    scope: RequestScope,\n    id: []const u8,\n    options:" },
+        .{ "    client: *Client,\n    id: []const u8,\n    report: *Report,", "    scope: RequestScope,\n    id: []const u8,\n    report: *Report," },
+        .{ "    client.containers().stop", "    scope.containers().stop" },
+        .{ "    client.containers().remove", "    scope.containers().remove" },
+        .{ "    client.networks().remove", "    scope.networks().remove" },
+        .{
+            "        if (err == error.NotFound) return;",
+            \\        if (err == error.NotFound) {
+            \\            if (scope.diagnostic) |out| out.deinit();
+            \\            return;
+            \\        }
+            ,
+        },
+        .{
+            "        if (err != error.NotFound) {\n            report.record(.{\n                .kind = .container,",
+            \\        if (err == error.NotFound) {
+            \\            if (scope.diagnostic) |out| out.deinit();
+            \\        } else {
+            \\            report.record(.{
+            \\                .kind = .container,
+            ,
+        },
+        .{
+            "        if (err != error.NotFound) {\n            report.record(.{\n                .kind = .network,",
+            \\        if (err == error.NotFound) {
+            \\            if (scope.diagnostic) |out| out.deinit();
+            \\        } else {
+            \\            report.record(.{
+            \\                .kind = .network,
+            ,
+        },
+    });
+    patchDockerz(b, dep, overlay, execution_volumes, &.{
+        .{ "const Client = @import(\"../../engine/client.zig\").Client;", "const RequestScope = @import(\"../../engine/client.zig\").RequestScope;" },
+        .{ "pub fn prepare(\n    client: *Client,", "pub fn prepare(\n    scope: RequestScope," },
+        .{ "pub fn create(\n    client: *Client,", "pub fn create(\n    scope: RequestScope," },
+        .{ "pub fn removeDeclared(\n    client: *Client,", "pub fn removeDeclared(\n    scope: RequestScope," },
+        .{ "    const api = client.volumes();\n    var missing", "    const api = scope.volumes();\n    var missing" },
+        .{ "    const api = client.volumes();\n    for (missing)", "    const api = scope.volumes();\n    for (missing)" },
+        .{
+            "                if (volume.configuration == .external) return error.ExternalVolumeNotFound;",
+            \\                if (volume.configuration == .external) return error.ExternalVolumeNotFound;
+            \\                if (scope.diagnostic) |out| out.deinit();
+            ,
+        },
+        .{
+            \\    const api = client.volumes();
+            \\    for (project.volumes) |volume| {
+            \\        if (volume.configuration == .external) continue;
+            ,
+            \\    for (project.volumes) |volume| {
+            \\        if (volume.configuration == .external) continue;
+            \\        const operation_scope = if (report.failure == null) scope else scope.client.requestScope(null);
+            \\        const api = operation_scope.volumes();
+            ,
+        },
+        .{
+            "                try recordIssue(report, volume.engine_name, .inspect, err);",
+            \\                try recordIssue(report, volume.engine_name, .inspect, err)
+            \\            else if (operation_scope.diagnostic) |out|
+            \\                out.deinit();
+            ,
+        },
+        .{
+            "                try recordIssue(report, volume.engine_name, .remove, err);",
+            \\                try recordIssue(report, volume.engine_name, .remove, err)
+            \\            else if (operation_scope.diagnostic) |out|
+            \\                out.deinit();
+            ,
+        },
+    });
+    patchDockerz(b, dep, overlay, readiness, &.{
+        .{ "    const deadline = std.Io.Clock.Timestamp.fromNow(io, .{", "    const dependency_deadline = std.Io.Clock.Timestamp.fromNow(io, .{" },
+        .{
+            "    while (std.Io.Clock.Timestamp.now(io, .awake).compare(.lt, deadline)) {",
+            \\    const deadline = if (containers.scope.client.operation_deadline) |limit|
+            \\        if (limit.compare(.lt, dependency_deadline)) limit else dependency_deadline
+            \\    else dependency_deadline;
+            \\    while (std.Io.Clock.Timestamp.now(io, .awake).compare(.lt, deadline)) {
+            ,
+        },
+    });
     patchDockerz(b, dep, overlay, up, &.{
         .{ "apply(client, project, options, &report)", "apply(client, project, options, &report, false, {})" },
         .{
@@ -394,18 +548,21 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             \\}
             \\
             \\fn checkBackup(
-            \\    client: *Client,
+            \\    scope: @import("../../engine/client.zig").RequestScope,
             \\    report: *Report,
             \\    name: []const u8,
             \\) ![]const u8 {
             \\    const a = report.arena.allocator();
             \\    const backup_name = try a.print("{s}-dockerz-rollback", .{name});
-            \\    if (client.containers().get(backup_name)) |backup| {
+            \\    if (scope.containers().get(backup_name)) |backup| {
             \\        defer backup.deinit();
             \\        const id = try a.dupe(u8, backup.value.Id orelse return error.InvalidDaemonResponse);
             \\        recordRecovery(report, name, id);
             \\        return error.ContainerBackupNameCollision;
-            \\    } else |err| if (err != error.NotFound) return err;
+            \\    } else |err| {
+            \\        if (err != error.NotFound) return err;
+            \\        if (scope.diagnostic) |out| out.deinit();
+            \\    }
             \\    return backup_name;
             \\}
             \\
@@ -435,41 +592,57 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             \\    comptime reviewing: bool,
             \\    impacts: if (reviewing) []ServiceImpact else void,
             \\) !void {
+            \\    const scope = client.requestScope(options.diagnostic);
             \\    const service_order
             ,
         },
         .{ "var resolved_images: std.StringHashMapUnmanaged([]const u8)", "var resolved_images: std.StringHashMapUnmanaged(?[]const u8)" },
         .{
-            \\            entry.value_ptr.* = try resolveImage(client, a, service.image, options);
-            \\        }
-            \\        const image = entry.value_ptr.*;
+            \\        const image = if (service.build != null)
+            \\            try images.buildImage(client, report, service, image_ref, options.build)
+            \\        else image: {
+            \\            const entry = try resolved_images.getOrPut(client.allocator, image_ref);
+            \\            if (!entry.found_existing) {
+            \\                entry.value_ptr.* = try images.resolveImage(client, a, image_ref, options);
+            \\            }
+            \\            break :image entry.value_ptr.*;
+            \\        };
             ,
-            \\            entry.value_ptr.* = if (reviewing)
-            \\                resolveImage(client, a, service.image, options, true) catch |err| switch (err) {
-            \\                    error.ReviewImageNotCached => null,
+            \\        const resolved: ?[]const u8 = if (service.build != null)
+            \\            if (reviewing) null else try images.buildImage(client, report, service, image_ref, options)
+            \\        else image: {
+            \\            const entry = try resolved_images.getOrPut(client.allocator, image_ref);
+            \\            if (!entry.found_existing) {
+            \\                entry.value_ptr.* = images.resolveImage(client, a, image_ref, options, reviewing) catch |err| switch (err) {
+            \\                    error.ReviewImageNotCached => if (reviewing) null else unreachable,
             \\                    else => return err,
-            \\                }
-            \\            else
-            \\                try resolveImage(client, a, service.image, options, false);
-            \\        }
-            \\        const image = entry.value_ptr.* orelse {
+            \\                };
+            \\            }
+            \\            break :image entry.value_ptr.*;
+            \\        };
+            \\        const image = resolved orelse {
             \\            if (!reviewing) unreachable;
             \\            const name = try composeModel.effectiveContainerName(a, project.name, service);
+            \\            plan.name = name;
             \\            if (options.container_replacement == .on_config_change) {
-            \\                _ = try checkBackup(client, report, name);
+            \\                _ = try checkBackup(scope, report, name);
             \\            }
             \\            const donor_replaced = if (service.network_mode) |mode| switch (mode) {
-            \\                .service => |donor_name| services[serviceIndex(project.services, donor_name)].action != .reuse,
+            \\                .service => |donor_name| services[by_name.get(donor_name).?].action != .reuse,
             \\                else => false,
             \\            } else false;
-            \\            if (client.containers().get(name)) |inspected| {
+            \\            var links_changed = false;
+            \\            for (service.runtime.links) |link| {
+            \\                if (services[by_name.get(link.service).?].action != .reuse) links_changed = true;
+            \\            }
+            \\            if (scope.containers().get(name)) |inspected| {
             \\                defer inspected.deinit();
             \\                if (service.container_name != null) {
             \\                    try checkLookupName(name, inspected.value.Name);
             \\                }
             \\                const config = inspected.value.Config orelse return error.ContainerNameCollision;
             \\                try checkServiceOwner(options, project.name, service.name, config.Labels);
-            \\                if (donor_replaced) {
+            \\                if (donor_replaced or links_changed) {
             \\                    if (options.container_replacement == .reject) return error.ConfigurationChanged;
             \\                    if (options.preserve_volume_mounts) {
             \\                        for (inspected.value.Mounts orelse &.{}) |current| {
@@ -495,6 +668,7 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             \\                }
             \\            } else |err| {
             \\                if (err != error.NotFound) return err;
+            \\                if (scope.diagnostic) |out| out.deinit();
             \\                plan.action = .create;
             \\                impacts[index] = .{ .action = .create, .image_cached = false };
             \\            }
@@ -517,7 +691,7 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             \\        } else null;
             ,
             \\        const backup_name = if (options.container_replacement == .on_config_change)
-            \\            try checkBackup(client, report, plan.name)
+            \\            try checkBackup(scope, report, plan.name)
             \\        else
             \\            null;
             ,
@@ -525,6 +699,7 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
         .{
             "            if (err == error.NotFound) continue;",
             \\            if (err == error.NotFound) {
+            \\                if (scope.diagnostic) |out| out.deinit();
             \\                if (reviewing) impacts[index] = .{ .action = .create };
             \\                continue;
             \\            }
@@ -556,6 +731,7 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             "    const pending = try a.alloc(PendingReplacement, replacement_count);",
             \\    // Review shares preflight but cannot reach Engine mutations.
             \\    if (reviewing) return;
+            \\    if (options.before_apply) |hook| try hook.run(hook.context);
             \\    const pending = try a.alloc(PendingReplacement, replacement_count);
             ,
         },
@@ -563,8 +739,11 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             "        plan.action = .{ .reuse = try a.dupe(u8, value.Id orelse return error.InvalidDaemonResponse) };",
             \\        plan.action = .{ .reuse = try a.dupe(u8, value.Id orelse return error.InvalidDaemonResponse) };
             \\        if (reviewing) {
-            \\            const donor_uncertain = donor != null and impacts[donor.?].action == .resolve_image;
-            \\            impacts[index] = .{ .action = if (donor_uncertain) .resolve_image else .preserve };
+            \\            var uncertain = donor != null and impacts[donor.?].action == .resolve_image;
+            \\            for (runtime.links) |link| {
+            \\                if (impacts[by_name.get(link.service).?].action == .resolve_image) uncertain = true;
+            \\            }
+            \\            impacts[index] = .{ .action = if (uncertain) .resolve_image else .preserve };
             \\        }
             ,
         },
@@ -587,24 +766,64 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             \\            const state = value.State orelse return error.InvalidDaemonResponse;
             ,
         },
+        .{ "try resolveExternalNetworkModes(client,", "try resolveExternalNetworkModes(scope," },
+        .{ "try volumes.prepare(client,", "try volumes.prepare(scope," },
+        .{ "try volumes.create(client,", "try volumes.create(scope," },
+        .{ "const existing_network = client.networks()", "const existing_network = scope.networks()" },
         .{
-            "    // Leave named volume data intact if bring-up fails after this point.",
-            \\    if (options.before_apply) |hook| try hook.run(hook.context);
+            \\            if (network.configuration == .external) return error.ExternalNetworkNotFound;
             \\
-            \\    // Leave named volume data intact if bring-up fails after this point.
+            \\            continue;
+            ,
+            \\            if (network.configuration == .external) return error.ExternalNetworkNotFound;
+            \\            if (scope.diagnostic) |out| out.deinit();
+            \\            continue;
+            ,
+        },
+        .{ "const inspected = client.containers().get(", "const inspected = scope.containers().get(" },
+        .{ "const existing = try client.containers().list", "const existing = try scope.containers().list" },
+        .{ "const created = try client.networks().create", "const created = try scope.networks().create" },
+        .{ "const created = try client.containers().create", "const created = try scope.containers().create" },
+        .{ "try client.containers().stop(entry.backup.id,", "try scope.containers().stop(entry.backup.id," },
+        .{ "try client.containers().rename(entry.backup.id, entry.backup.backup_name)", "try scope.containers().rename(entry.backup.id, entry.backup.backup_name)" },
+        .{ "const engine = client.containers();", "const engine = scope.containers();" },
+        .{
+            "                if (fatal) return err;",
+            \\                if (fatal) return err;
+            \\                if (scope.diagnostic) |out| out.deinit();
+            ,
+        },
+        .{ "        const target = plans[index];", "        const target = &plans[index];" },
+        .{
+            "fn resolveExternalNetworkModes(\n    client: *Client,",
+            "fn resolveExternalNetworkModes(\n    scope: @import(\"../../engine/client.zig\").RequestScope,",
+        },
+        .{ "const donor = client.containers().get(reference)", "const donor = scope.containers().get(reference)" },
+        .{
+            "        client.containers().remove(entry.backup.id, .{}) catch |err| {",
+            \\        const backup_scope = if (report.failure == null) scope else client.requestScope(null);
+            \\        backup_scope.containers().remove(entry.backup.id, .{}) catch |err| {
+            \\            if (err == error.NotFound) {
+            \\                if (backup_scope.diagnostic) |out| out.deinit();
+            \\            }
             ,
         },
         .{
             "    errdefer {\n        var index = report.created_containers.items.len;",
             \\    errdefer {
-            \\        // Give rollback time even when the main request budget was exhausted.
-            \\        if (client.operation_deadline != null)
+            \\        // Rollback has its own budget and must not overwrite the primary diagnostic.
+            \\        const deadline = client.operation_deadline;
+            \\        defer client.operation_deadline = deadline;
+            \\        const rollback_scope = client.requestScope(null);
+            \\        if (deadline != null)
             \\            client.operation_deadline = .fromNow(client.io, .{
             \\                .raw = .fromSeconds(30), .clock = .awake,
             \\            });
             \\        var index = report.created_containers.items.len;
             ,
         },
+        .{ "cleanup.removeContainer(client,", "cleanup.removeContainer(rollback_scope," },
+        .{ "cleanup.removeNetwork(client,", "cleanup.removeNetwork(rollback_scope," },
     });
     patchDockerz(b, dep, overlay, compose_root, &.{
         .{
@@ -616,6 +835,7 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             \\pub const FieldReporter = @import("loading/fields.zig").Reporter;
             \\pub const FieldRemoval = @import("loading/fields.zig").Removal;
             \\pub const effectiveContainerName = model.effectiveContainerName;
+            \\pub const imageReference = @import("execution/images.zig").imageReference;
             ,
         },
     });
@@ -625,22 +845,23 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             "    negotiated_version: ?Version,\n    operation_deadline: ?std.Io.Clock.Timestamp = null,",
         },
         .{
-            "        var response = try self.client.fetch(url, .{",
+            "        return self.client.fetch(url, .{",
             \\        const timeout = if (self.operation_deadline) |limit| bounded: {
             \\            if (limit.durationFromNow(self.io).raw.nanoseconds <= 0) return error.Timeout;
             \\            const requested = if (options.method != .get and options.method != .head and
-            \\                std.meta.eql(options.timeout, (RequestOptions{ .target = "" }).timeout))
+            \\                std.meta.eql(options.timeout, RequestOptions.default_timeout))
             \\                std.Io.Timeout{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } }
             \\            else options.timeout;
             \\            const until = requested.toTimestamp(self.io) orelse limit;
             \\            break :bounded std.Io.Timeout{ .deadline = if (until.compare(.lt, limit)) until else limit };
             \\        } else options.timeout;
-            \\        var response = try self.client.fetch(url, .{
+            \\        return self.client.fetch(url, .{
             ,
         },
         .{ "            .timeout = options.timeout,", "            .timeout = timeout," },
     });
     patchDockerz(b, dep, overlay, loader, &.{
+        .{ "const checkFields = @import(\"yaml.zig\").checkFields;", "const checkFields = @import(\"yaml.zig\").checkScopedFields;" },
         .{
             "pub const Options = struct {",
             \\pub const Options = struct {
@@ -701,6 +922,7 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
         },
     });
     patchDockerz(b, dep, overlay, networks, &.{
+        .{ "const checkFields = @import(\"yaml.zig\").checkFields;", "const checkFields = @import(\"yaml.zig\").checkScopedFields;" },
         .{
             \\    try checkFields(
             \\        map,
@@ -717,40 +939,127 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
         .{ "checkFields(attachment, &.{\"aliases\"})", "checkFields(attachment, .attachment)" },
     });
     patchDockerz(b, dep, overlay, ports, &.{
+        .{ "const checkFields = @import(\"yaml.zig\").checkFields;", "const checkFields = @import(\"yaml.zig\").checkScopedFields;" },
         .{
             "checkFields(map, &.{ \"target\", \"published\", \"host_ip\", \"protocol\" })",
             "checkFields(map, .port)",
         },
     });
+    patchDockerz(b, dep, overlay, env_file, &.{
+        .{
+            \\    if (file.path.len == 0 or std.mem.findScalar(u8, file.path, 0) != null) {
+            \\        return error.InvalidEnvFilePath;
+            \\    }
+            \\    const settings = options orelse return error.MissingEnvFileOptions;
+            \\    const bytes = settings.dir.readFileAlloc(
+            \\        settings.io,
+            \\        file.path,
+            \\        scratch,
+            \\        .limited(settings.max_file_bytes +| 1),
+            \\    ) catch |err| switch (err) {
+            \\        error.FileNotFound => if (file.required) return err else return,
+            \\        error.StreamTooLong => return error.EnvFileTooLarge,
+            \\        else => return err,
+            \\    };
+            ,
+            \\    if (!isConfinedRelativePath(file.path)) {
+            \\        return error.InvalidEnvFilePath;
+            \\    }
+            \\    const settings = options orelse return error.MissingEnvFileOptions;
+            \\    const opened = settings.dir.openFile(settings.io, file.path, .{
+            \\        .mode = .read_only,
+            \\        .allow_directory = false,
+            \\        .follow_symlinks = false,
+            \\    }) catch |err| switch (err) {
+            \\        error.FileNotFound => if (file.required) return err else return,
+            \\        else => return err,
+            \\    };
+            \\    defer opened.close(settings.io);
+            \\    var read_buf: [4096]u8 = undefined;
+            \\    var reader = opened.reader(settings.io, &read_buf);
+            \\    const bytes = reader.interface.allocRemaining(
+            \\        scratch,
+            \\        .limited(settings.max_file_bytes +| 1),
+            \\    ) catch |err| switch (err) {
+            \\        error.StreamTooLong => return error.EnvFileTooLarge,
+            \\        error.ReadFailed => return reader.err orelse err,
+            \\        else => return err,
+            \\    };
+            ,
+        },
+        .{
+            "fn withoutCarriageReturn(",
+            \\fn isConfinedRelativePath(path: []const u8) bool {
+            \\    if (path.len == 0 or path[0] == '/' or path[path.len - 1] == '/') return false;
+            \\    if (path.len >= 2 and path[1] == ':' and std.ascii.isAlphabetic(path[0])) return false;
+            \\    for (path) |byte| {
+            \\        if (byte == 0 or byte == '\\') return false;
+            \\    }
+            \\    var parts = std.mem.splitScalar(u8, path, '/');
+            \\    while (parts.next()) |part| {
+            \\        if (part.len == 0 or std.mem.eql(u8, part, "..")) return false;
+            \\    }
+            \\    return true;
+            \\}
+            \\
+            \\fn withoutCarriageReturn(
+            ,
+        },
+    });
     patchDockerz(b, dep, overlay, services, &.{
+        .{
+            "const checkFields = @import(\"yaml.zig\").checkFields;",
+            \\const checkFields = @import("yaml.zig").checkFields;
+            \\const checkScopedFields = @import("yaml.zig").checkScopedFields;
+            ,
+        },
         .{
             \\    try checkFields(
             \\        map,
-            \\        &.{
+            \\        &([_][]const u8{
             \\            "image",
+            \\            "build",
             \\            "container_name",
             \\            "command",
             \\            "network",
             \\            "environment",
+            \\            "env_file",
             \\            "networks",
             \\            "network_mode",
             \\            "restart",
             \\            "ports",
             \\            "volumes",
+            \\            "healthcheck",
             \\            "depends_on",
-            \\        },
+            \\        } ++ runtime.fields),
             \\    );
             ,
-            "    try checkFields(map, .service);",
+            "    try checkScopedFields(map, .service);",
         },
         .{
             "checkFields(options, &.{ \"condition\", \"required\", \"restart\" })",
-            "checkFields(options, .dependency)",
+            "checkScopedFields(options, .dependency)",
         },
     });
+    patchDockerz(b, dep, overlay, healthcheck, &.{
+        .{
+            \\    try yaml.checkFields(map, &.{
+            \\        "test", "disable", "interval", "timeout", "retries", "start_period", "start_interval",
+            \\    });
+            ,
+            "    try yaml.checkScopedFields(map, .healthcheck);",
+        },
+    });
+    patchDockerz(b, dep, overlay, runtime, &.{
+        .{ "yaml.checkFields(deploy, &.{\"resources\"})", "yaml.checkScopedFields(deploy, .deploy)" },
+        .{ "yaml.checkFields(config, &.{ \"limits\", \"reservations\" })", "yaml.checkScopedFields(config, .resources)" },
+        .{ "yaml.checkFields(limits, &.{ \"cpus\", \"memory\", \"pids\" })", "yaml.checkScopedFields(limits, .limits)" },
+        .{ "yaml.checkFields(reservations, &.{ \"cpus\", \"memory\" })", "yaml.checkScopedFields(reservations, .reservations)" },
+        .{ "yaml.checkFields(fields_map, &.{ \"soft\", \"hard\" })", "yaml.checkScopedFields(fields_map, .ulimit)" },
+    });
     patchDockerz(b, dep, overlay, compose_volumes, &.{
-        .{ "yaml.checkFields(map, &.{ \"external\", \"name\", \"driver\" })", "yaml.checkFields(map, .volume)" },
-        .{ "yaml.checkFields(map, &.{ \"type\", \"source\", \"target\", \"read_only\" })", "yaml.checkFields(map, .mount)" },
+        .{ "yaml.checkFields(map, &.{ \"external\", \"name\", \"driver\" })", "yaml.checkScopedFields(map, .volume)" },
+        .{ "yaml.checkFields(map, &.{ \"type\", \"source\", \"target\", \"read_only\" })", "yaml.checkScopedFields(map, .mount)" },
     });
     patchDockerz(b, dep, overlay, yaml, &.{
         .{
@@ -767,8 +1076,8 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
         },
         .{
             "pub fn checkFields(",
-            \\// Loading is synchronous and does not invoke caller callbacks. Scope diagnostics
-            \\// to this load, without passing a reporting parameter through every parser.
+            \\// Restore the previous diagnostic context when a load (including any
+            \\// synchronous call from a reporter) returns.
             \\pub threadlocal var field_context: ?struct {
             \\    root: *const Yaml.Value,
             \\    diagnostic: *interpolation.Diagnostic,
@@ -801,18 +1110,12 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             \\    return null;
             \\}
             \\
+            \\pub fn checkScopedFields(map: Yaml.Map, scope: @import("fields.zig").Scope) !void {
+            \\    return checkFields(map, scope.names());
+            \\}
+            \\
             \\pub fn checkFields(
             ,
-        },
-        .{ "    allowed: []const []const u8,", "    scope: @import(\"fields.zig\").Scope," },
-        .{
-            \\        if (std.mem.startsWith(u8, key, "x-")) continue;
-            \\
-            \\        for (allowed) |field| {
-            \\            if (std.mem.eql(u8, key, field)) break;
-            \\        } else {
-            ,
-            "        if (!scope.allows(key)) {",
         },
         .{
             "            return error.UnsupportedComposeField;",
@@ -829,7 +1132,15 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
     // Let editor inspection record unresolved names without changing deployment semantics.
     patchDockerz(b, dep, overlay, interpolation, &.{
         .{
-            "pub fn expand(",
+            \\pub fn expand(
+            \\    allocator: std.mem.Allocator,
+            \\    input: []const u8,
+            \\    environment: []const Variable,
+            \\    diagnostic: ?*Diagnostic,
+            \\) ![]const u8 {
+            \\    return expandWithLookup(allocator, input, VariableLookup{ .variables = environment }, diagnostic);
+            \\}
+            ,
             \\pub const Observer = struct {
             \\    context: *anyopaque,
             \\    visit: *const fn (*anyopaque, []const u8, bool, bool, ?[]const u8) anyerror!void,
@@ -851,11 +1162,37 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             \\}
             \\
             \\pub fn expandObserved(
+            \\    allocator: std.mem.Allocator,
+            \\    input: []const u8,
+            \\    environment: []const Variable,
+            \\    diagnostic: ?*Diagnostic,
+            \\    observer: ?*Observer,
+            \\) ![]const u8 {
+            \\    return expandWithObserver(allocator, input, VariableLookup{ .variables = environment }, diagnostic, observer);
+            \\}
             ,
         },
         .{
-            "    diagnostic: ?*Diagnostic,\n) ![]const u8 {\n    if (diagnostic)",
-            "    diagnostic: ?*Diagnostic,\n    observer: ?*Observer,\n) ![]const u8 {\n    if (diagnostic)",
+            \\    environment: anytype,
+            \\    diagnostic: ?*Diagnostic,
+            \\) ![]const u8 {
+            \\    if (diagnostic) |d| d.len = 0;
+            ,
+            \\    environment: anytype,
+            \\    diagnostic: ?*Diagnostic,
+            \\) ![]const u8 {
+            \\    return expandWithObserver(allocator, input, environment, diagnostic, null);
+            \\}
+            \\
+            \\fn expandWithObserver(
+            \\    allocator: std.mem.Allocator,
+            \\    input: []const u8,
+            \\    environment: anytype,
+            \\    diagnostic: ?*Diagnostic,
+            \\    observer: ?*Observer,
+            \\) ![]const u8 {
+            \\    if (diagnostic) |d| d.len = 0;
+            ,
         },
         .{ "        &output,\n        0,", "        observer,\n        &output,\n        0," },
         .{
@@ -863,7 +1200,7 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             "    observer: ?*Observer,\n    output: *std.ArrayList(u8),\n    depth: usize,",
         },
         .{
-            "            const resolved = value orelse {",
+            "            const resolved = value orelse if (@TypeOf(environment).missing_as_empty) \"\" else {",
             \\            if (observer) |scan| {
             \\                try scan.record(name, true, value == null, null);
             \\                if (value == null) {
@@ -871,7 +1208,7 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
             \\                    continue;
             \\                }
             \\            }
-            \\            const resolved = value orelse {
+            \\            const resolved = value orelse if (@TypeOf(environment).missing_as_empty) "" else {
             ,
         },
         .{
@@ -925,7 +1262,7 @@ fn dockerzModule(b: *std.Build, dep: *std.Build.Dependency) *std.Build.Module {
     // Dirty or oversized event frames must not grow the subscriber's memory.
     patchDockerz(b, dep, overlay, system, &.{
         .{
-            \\        var line: std.Io.Writer.Allocating = .init(self.client.allocator);
+            \\        var line: std.Io.Writer.Allocating = .init(self.scope.client.allocator);
             \\        defer line.deinit();
             ,
             "        var line_buffer: [16 * 1024]u8 = undefined;",

@@ -1,4 +1,5 @@
 const std = @import("std");
+const dockerz = @import("dockerz");
 const httpz = @import("httpz");
 const App = @import("../../../app.zig").App;
 const DockerService = @import("../../../features/docker/service.zig").Service;
@@ -116,7 +117,17 @@ pub fn pingService(service: *DockerService, _: *httpz.Request, res: *httpz.Respo
         http.fail(res, err, &diag);
         return;
     };
-    try http.writeJson(res, 200, .{ .ok = true });
+    const pool = &service.pool.?;
+    const version_policy = switch (pool.api_version) {
+        .negotiate => "negotiate",
+        .exact => "exact",
+    };
+    try http.writeJson(res, 200, .{
+        .ok = true,
+        .connection_source = pool.connectionSource(),
+        .context = pool.contextName(),
+        .api_version_policy = version_policy,
+    });
 }
 
 pub fn versionService(service: *DockerService, _: *httpz.Request, res: *httpz.Response) !void {
@@ -127,8 +138,10 @@ pub fn versionService(service: *DockerService, _: *httpz.Request, res: *httpz.Re
     };
     defer lease.release();
 
-    const parsed = lease.client.system().version() catch |err| {
-        const mapped = lease.captureError(err, &diag);
+    var diagnostic: dockerz.engine.RequestDiagnostic = .{};
+    defer diagnostic.deinit();
+    const parsed = lease.client.requestScope(&diagnostic).system().version() catch |err| {
+        const mapped = lease.captureScopedError(err, &diagnostic, &diag);
         http.fail(res, mapped, &diag);
         return;
     };
@@ -145,8 +158,10 @@ pub fn infoService(service: *DockerService, _: *httpz.Request, res: *httpz.Respo
     };
     defer lease.release();
 
-    const parsed = lease.client.system().info() catch |err| {
-        const mapped = lease.captureError(err, &diag);
+    var diagnostic: dockerz.engine.RequestDiagnostic = .{};
+    defer diagnostic.deinit();
+    const parsed = lease.client.requestScope(&diagnostic).system().info() catch |err| {
+        const mapped = lease.captureScopedError(err, &diagnostic, &diag);
         http.fail(res, mapped, &diag);
         return;
     };

@@ -198,7 +198,7 @@ fn checkFilesAndTerminal(service: *Service) !void {
     var snapshot: std.Io.Writer = .fixed(&output);
     _ = try session.reader().streamRemaining(&snapshot);
     try std.testing.expect(std.mem.find(u8, snapshot.buffered(), "fixture accepted") != null);
-    try std.testing.expectEqual(@as(i64, 7), try session.exitCode());
+    try std.testing.expectEqual(@as(i64, 7), try session.exitCode(null));
 }
 
 fn withParam(handler: anytype, service: *Service, key: []const u8, value: []const u8, status: u16) !void {
