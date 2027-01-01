@@ -1,4 +1,4 @@
-import { Button, Code, Group, NativeSelect, Paper, ScrollArea, SimpleGrid, Stack, Table, Text, Title } from '@mantine/core';
+import { Button, Code, Group, NativeSelect, Paper, ScrollArea, Stack, Table, Text, Title } from '@mantine/core';
 import { useQuery } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { useStorage } from './api';
@@ -9,6 +9,8 @@ type Sample = components['schemas']['DockerStatsSample'];
 type Metrics = { cpu?: number; memory?: number; received?: number; sent?: number };
 const interval = 2000;
 const percent = new Intl.NumberFormat(undefined, { style: 'percent', maximumFractionDigits: 1 });
+const kilobits = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+const megabits = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
 
 function delta(current?: number, previous?: number) {
   return current != null && previous != null && current >= previous ? current - previous : undefined;
@@ -36,6 +38,21 @@ function Trend({ values }: { values: (number | undefined)[] }) {
   return <svg aria-hidden="true" viewBox="0 0 120 30" preserveAspectRatio="none" width="100%" height="30">
     <path d={d} fill="none" stroke="var(--mantine-primary-color-filled)" strokeWidth="1.5" vectorEffect="non-scaling-stroke" />
   </svg>;
+}
+
+function NetworkRate({ direction, bytesPerSecond }: { direction: 'receive' | 'send'; bytesPerSecond?: number }) {
+  const bitsPerSecond = bytesPerSecond == null ? undefined : bytesPerSecond * 8;
+  const useMegabits = bitsPerSecond != null && bitsPerSecond >= 1_000_000;
+  return <div>
+    <Text component="dt" size="xs" c="dimmed">
+      <span className="docker-network-arrow" aria-hidden="true">{direction === 'receive' ? '↓' : '↑'}</span>{' '}
+      {direction === 'receive' ? 'Receive' : 'Send'}
+    </Text>
+    <Text component="dd" size="sm" fw={650}>{bitsPerSecond == null ? 'Unavailable' : <>
+      {useMegabits ? megabits.format(bitsPerSecond / 1_000_000) : kilobits.format(Math.floor(bitsPerSecond / 100) / 10)}{' '}
+      <Text component="span" size="xs" c="dimmed" fw={400}>{useMegabits ? 'Mbps' : 'kbps'}</Text>
+    </>}</Text>
+  </div>;
 }
 
 function ContainerUsage({ id }: { id: string }) {
@@ -69,7 +86,7 @@ function ContainerUsage({ id }: { id: string }) {
     </Group>
     <ErrorNotice error={usage.error} />
     {usage.isPending ? <Text role="status" size="sm">Waiting for Docker’s first sample…</Text> : latest &&
-      <SimpleGrid cols={{ base: 1, xs: 3 }} spacing="xs">
+      <div className="docker-usage-grid">
         <Paper withBorder p="sm"><Text size="sm" c="dimmed">CPU</Text>
           <Text fw={650}>{latest.cpu != null ? percent.format(latest.cpu) : history.length < 2 ? 'Waiting for second sample' : 'Unavailable'}</Text>
           <Trend values={history.map(point => point.values.cpu)} />
@@ -78,12 +95,16 @@ function ContainerUsage({ id }: { id: string }) {
           <Text fw={650}>{latest.memory == null ? 'Unavailable' : bytes(latest.memory)}{sample?.memory_limit_bytes != null ? ` / ${bytes(sample.memory_limit_bytes)}` : ''}</Text>
           <Trend values={history.map(point => point.values.memory)} />
         </Paper>
-        <Paper withBorder p="sm"><Text size="sm" c="dimmed">Network</Text>
-          <Text fw={650}>{latest.received == null && latest.sent == null ? history.length < 2 ? 'Waiting for second sample' : 'Unavailable' :
-            `↓ ${latest.received == null ? '—' : `${bytes(latest.received)}/s`} · ↑ ${latest.sent == null ? '—' : `${bytes(latest.sent)}/s`}`}</Text>
-          <Text size="xs" c="dimmed">Receive / send</Text>
+        <Paper withBorder p="sm" className="docker-network">
+          <Text size="sm" c="dimmed">Network</Text>
+          {latest.received == null && latest.sent == null
+            ? <Text size="sm" fw={650}>{history.length < 2 ? 'Waiting for second sample' : 'Unavailable'}</Text>
+            : <dl className="docker-network-rates">
+              <NetworkRate direction="receive" bytesPerSecond={latest.received} />
+              <NetworkRate direction="send" bytesPerSecond={latest.sent} />
+            </dl>}
         </Paper>
-      </SimpleGrid>}
+      </div>}
   </Stack>;
 }
 
